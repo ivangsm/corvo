@@ -97,7 +97,7 @@ export async function apiRequest<T = unknown>(path: string, opts: RequestOptions
   const headers: Record<string, string> = {
     Accept: 'application/json',
   }
-  const mutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
+  const mutating = method !== 'GET'
   if (mutating && csrfToken) headers['X-CSRF-Token'] = csrfToken
   const init: RequestInit = { method, headers, credentials: 'same-origin' }
   if (opts.body !== undefined) {

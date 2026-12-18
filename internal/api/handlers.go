@@ -95,8 +95,7 @@ func (s *server) authenticated(next http.HandlerFunc) http.HandlerFunc {
 				Kind:        auth.Principal.Kind,
 				Role:        auth.Principal.Role,
 			},
-			meta:      requestMeta(r),
-			viaCookie: viaCookie,
+			meta: requestMeta(r),
 		}
 		next(w, r.WithContext(withAuthContext(r.Context(), ac)))
 	}

@@ -50,6 +50,9 @@ type Store struct {
 	closeErr  error
 
 	migrateMu sync.Mutex
+
+	orgLockMu sync.Mutex
+	orgLocks  map[string]*orgLockEntry
 }
 
 // Open validates cfg, opens and authenticates PoolSize WebSocket connections,

@@ -20,7 +20,6 @@ import (
 	"github.com/ivangsm/corvo/internal/memory"
 	"github.com/ivangsm/corvo/internal/retrieval"
 	"github.com/ivangsm/corvo/internal/store"
-	"github.com/ivangsm/corvo/internal/web"
 	"github.com/ivangsm/corvo/internal/work"
 )
 
@@ -86,17 +85,11 @@ type Options struct {
 	// observe it and exit cleanly so http.Server.Shutdown does not block until
 	// its timeout.
 	ShutdownCtx context.Context
-	// Web is the optional legacy server-rendered web panel handler. It is not
-	// mounted by cmd/corvod, which uses SPA. Web and SPA are mutually exclusive;
-	// configuring both makes New fail fast with a controlled panic instead of
-	// silently colliding on legacy routes. When both are nil no panel routes are
-	// mounted; health/readiness and /v1/* routes are unaffected.
-	Web *web.Handler
 	// SPA is the optional single-page application panel handler served under
 	// /app/. When non-nil it is mounted under /app/ (the handler itself
 	// redirects /app to /app/ with 307), legacy panel URLs (/, /panel, /login)
 	// redirect to /app/ with 302, and health/readiness and /v1/* routes are
-	// unaffected. SPA and Web are mutually exclusive.
+	// unaffected. When nil no panel routes are mounted.
 	SPA http.Handler
 }
 
@@ -119,7 +112,6 @@ type server struct {
 	outboxStreamAuthRevalidateInterval time.Duration
 	outboxHub                          *outboxHub
 	shutdownCtx                        context.Context
-	web                                *web.Handler
 	spa                                http.Handler
 	metrics                            *httpapi.Metrics
 }
@@ -127,9 +119,6 @@ type server struct {
 // New returns the Corvo HTTP API handler with health/readiness and all domain
 // routes mounted.
 func New(opts Options) http.Handler {
-	if opts.SPA != nil && opts.Web != nil {
-		panic("api: Options.SPA and Options.Web are mutually exclusive; configure only one panel handler")
-	}
 	pollInterval := opts.OutboxStreamPollInterval
 	if pollInterval <= 0 {
 		pollInterval = defaultOutboxStreamPollInterval
@@ -160,7 +149,6 @@ func New(opts Options) http.Handler {
 		outboxStreamHeartbeatInterval:      heartbeatInterval,
 		outboxStreamAuthRevalidateInterval: authRevalidateInterval,
 		shutdownCtx:                        opts.ShutdownCtx,
-		web:                                opts.Web,
 		spa:                                opts.SPA,
 	}
 	s.metrics = httpapi.NewMetrics()
@@ -340,9 +328,6 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 
 	if s.spa != nil {
 		s.registerSPARoutes(mux)
-	}
-	if s.web != nil {
-		s.web.RegisterRoutes(mux)
 	}
 }
 

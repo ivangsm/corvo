@@ -34,10 +34,10 @@ type createSessionRequest struct {
 }
 
 type sessionResponse struct {
-	CSRFToken    string                   `json:"csrf_token"`
-	Principal    identity.Principal       `json:"principal"`
-	AgentProfile *identity.AgentProfile   `json:"agent_profile,omitempty"`
-	Token        identity.TokenMetadata   `json:"token"`
+	CSRFToken    string                 `json:"csrf_token"`
+	Principal    identity.Principal     `json:"principal"`
+	AgentProfile *identity.AgentProfile `json:"agent_profile,omitempty"`
+	Token        identity.TokenMetadata `json:"token"`
 }
 
 // requestSessionToken selects the credential for an API request. A valid

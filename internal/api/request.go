@@ -152,10 +152,9 @@ func bearerToken(h http.Header) (string, bool) {
 type authContextKey struct{}
 
 type authContext struct {
-	auth      identity.Authenticated
-	actor     events.Actor
-	meta      events.Meta
-	viaCookie bool
+	auth  identity.Authenticated
+	actor events.Actor
+	meta  events.Meta
 }
 
 func withAuthContext(ctx context.Context, ac authContext) context.Context {

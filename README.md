@@ -195,7 +195,7 @@ curl -sS http://127.0.0.1:8080/metrics \
 
 The endpoint includes `corvo_http_requests_total` counters labeled by normalized `method`, `route` (ServeMux pattern or a controlled `rate_limited`/`unmatched` label, never raw path IDs), and `status`; `corvo_http_request_duration_seconds` histograms per method/route with fixed buckets; `corvo_rate_limit_rejections_total`; `corvo_outbox_sse_subscribers_active` and `corvo_outbox_sse_subscribers_limit`; backup metrics `corvo_backup_enabled`, `corvo_backup_last_success_timestamp_seconds`, `corvo_backup_last_attempt_timestamp_seconds`, `corvo_backup_last_size_bytes`, and the counter `corvo_backup_runs_total{result="success|failure"}`; and runtime gauges (`corvo_runtime_goroutines`, `corvo_runtime_heap_alloc_bytes`, `corvo_runtime_heap_sys_bytes`, `corvo_runtime_heap_objects`).
 
-HTTP rate limiting uses an in-memory token bucket keyed by the SHA-256 hash of a syntactically valid Bearer token, or by the remote address host when no Bearer token is present. `X-Forwarded-For` is not trusted. `/healthz`, `/readyz`, and `OPTIONS` requests are exempt. Exceeding the limit returns `429` with the standard JSON error envelope (`code: "rate_limited"`, `retryable: true`), a `Retry-After` header, and increments the rejection counter. State is per process and resets on restart; it is not shared across multiple `corvod` replicas. Inactive buckets are swept periodically and the bucket map is capped to bound memory.
+HTTP rate limiting uses an in-memory token bucket keyed by the SHA-256 hash of a syntactically valid Bearer token; when no Bearer token is present, a non-empty `corvo_session` cookie is hashed as the key so SPA sessions do not share one bucket by IP, falling back to the remote address host otherwise. `X-Forwarded-For` is not trusted. `/healthz`, `/readyz`, and `OPTIONS` requests are exempt. Exceeding the limit returns `429` with the standard JSON error envelope (`code: "rate_limited"`, `retryable: true`), a `Retry-After` header, and increments the rejection counter. State is per process and resets on restart; it is not shared across multiple `corvod` replicas. Inactive buckets are swept periodically and the bucket map is capped to bound memory.
 
 ## CLI, MCP, and Panel
 
@@ -263,7 +263,7 @@ Example MCP client configuration:
 
 The embedded Vue SPA is served at `/app/`. `GET /app` without the trailing slash redirects with `307` to `/app/`; legacy entry points `GET /`, `/panel`, and `/login` redirect with `302` to `/app/`. It includes:
 
-- Token login (stored in browser `localStorage` and sent via `Authorization: Bearer`) and logout. Logout calls `DELETE /v1/tokens/{token_id}` to revoke the current token on the server and clears local state; if revocation fails the UI warns while signing out locally.
+- Cookie-based SPA sessions. `POST /v1/session` validates a `corvo_...` API token and sets `corvo_session` as an `HttpOnly`, `SameSite=Strict`, `Path=/` cookie (with `Secure` when the request is served over direct TLS; `Max-Age` capped at 7 days or the token expiry, whichever is sooner) plus a non-`HttpOnly` `corvo_csrf` double-submit cookie. The plaintext token is never persisted in browser storage or returned in the JSON response; the frontend keeps the CSRF token in memory only. `GET /v1/session` restores the session after reload, and mutating cookie-authenticated requests require the matching `X-CSRF-Token` header (with `SameSite=Strict` and same-origin `Sec-Fetch-Site`/`Origin` checks as defense in depth). Logout calls `DELETE /v1/session`, which revokes the token server-side (self-revoke is allowed for its owner) and expires both cookies; if revocation fails the UI warns while still clearing local state and cookies are cleared server-side. API, CLI, and MCP clients continue to authenticate with `Authorization: Bearer` and are unaffected by the SPA CSRF requirement.
 - CSP and `Cache-Control: no-store` on the HTML shell (hashed assets under `/app/assets/` are immutable and long-lived).
 - Top bar with workspace selector, navigation, global `⌘K` search, and profile menu.
 - Sidebar with project tree and counts; filters, expandable subtasks, and two List groupings: by workflow status (collapsible status groups with WIP counts and per-group quick add) or by subtasks (`Parent tasks`, `Standalone tasks`, and `Subtasks of hidden parents`). The Board view has one column per workflow status in workflow order with task counts, WIP badges, per-card subtask badges/counts, inline quick add, and drag-and-drop transitions with lease fencing.
@@ -277,6 +277,9 @@ Integration tests use a real SurrealDB server with `root`/`root` at `CORVO_TEST_
 ```bash
 # Full suite (with a test SurrealDB running root/root)
 CORVO_TEST_SURREAL_URL=ws://127.0.0.1:18000 go test -race -count=1 ./...
+
+# Frontend unit tests (Bun's built-in runner, no extra dependencies)
+cd web && bun test
 
 # Lint/unit and frontend checks
 go vet ./...
@@ -294,11 +297,10 @@ internal/
   agentmeta/        declared AgentParameters, provenance classes, validation/normalization
   api/              /v1 routes, auth, errors, list validation, outbox SSE + per-org hub
   apperr/           standardized application error codes and helpers
-  auditview/        audit/outbox read helpers used by the legacy server-rendered panel
   auth/             token cryptography (crypto/rand, SHA-256 hashing, display hints)
   httpapi/          HTTP foundation, request IDs, recovery, envelopes, health/readiness
   config/           fail-fast environment configuration
-  store/            SurrealDB pool, transactions, and embedded migrations (0001–0010)
+  store/            SurrealDB pool, transactions, and embedded migrations (0001–0011)
   events/           hash-chained audit (v1/v2) + transactional outbox
   identity/         organizations, workspaces, projects, principals, tokens, RBAC
   id/               prefixed opaque identifier generation
@@ -317,7 +319,6 @@ internal/
   cli/              CLI commands, agent parameter flags, and doctor
   mcp/              stdio JSON-RPC MCP protocol
   webui/            embedded SPA handler and assets
-  web/              legacy server-rendered panel (not mounted by corvod)
 web/                Vue 3 + TypeScript + Vite + Tailwind CSS SPA (Bun)
 Dockerfile          multi-stage build (Bun 1.4.5 + Go 1.27.5 + distroless runtime)
 docker-compose.yml  persistent SurrealDB (healthcheck) + corvod
@@ -334,8 +335,9 @@ LICENSE             Apache License 2.0
 - Capture dedupe is scoped by organization/project and a rolling 24-hour window after redaction; a duplicate returns the existing event with HTTP `200` and `deduplicated: true` instead of creating a new row. Creating a capture returns `201`.
 - Archiving a memory purges its search index synchronously in the API handler (an index purge error fails the request); restoring reindexes synchronously best-effort, with the `memory.restored` outbox event as the worker retry path.
 - Audit events written now use `corvo.audit.v2`, which includes `previous_hash` in the hash preimage; verification still accepts legacy `corvo.audit.v1` rows. Instruction acknowledgements are versioned.
+- Organization transactions (`Store.OrgTx`) combine a per-`Store` in-process lock with a per-organization SurrealDB lease row (`org_tx_lock`, migration 0011) held across the interactive transaction and released after commit, rollback, or cancellation; abandoned leases expire via a 15-second server-side TTL (`time::now()`), including after a crash. Services wrap domain, audit, and outbox writes in `OrgTx`, keeping `outbox_event.sequence` contiguous per organization and `audit_event.chain_seq` contiguous and hash-chained across multiple `corvod` replicas sharing a SurrealDB database. A transaction that outlives the 15-second lease may overlap with another writer; SurrealDB OCC and unique indexes reject the collision and the existing bounded retry loops handle it, so the lease reduces contention but is not the correctness backstop. Direct `Store.Tx` callers bypass the lease and rely on OCC retries.
 - Outbox streaming uses a shared per-organization poller over the durable outbox (default 500ms) that wakes SSE subscribers; it does not use SurrealDB `LIVE SELECT` notifications. It supports `after_sequence`/`Last-Event-ID`, emits heartbeats, revalidates token/principal state, enforces a per-organization subscriber limit (256), and exits cleanly on shutdown or token expiry.
-- The embedded Vue SPA stores its Bearer token in browser `localStorage`; restarting `corvod` preserves valid API tokens until explicitly revoked or expired (Log out revokes the token on the server and clears browser state).
+- The embedded Vue SPA exchanges its API token for an `HttpOnly`, `SameSite=Strict` session cookie and a double-submit CSRF cookie; the token is never persisted in browser storage. Cookie-authenticated mutations require `X-CSRF-Token`, and logout revokes the session token on the server and expires both cookies. Restarting `corvod` preserves valid API tokens until explicitly revoked or expired; API/CLI/MCP clients keep using `Authorization: Bearer`.
 - TLS is required for non-loopback SurrealDB (`wss://`) and embedding (`https://`) endpoints. The HTTP daemon itself does not terminate TLS.
 - Not implemented today: a distributed tracing exporter, offsite/encrypted backup replication (configure storage-backed offsite copies of the backup volume your policy requires), and automated restore orchestration. Treat the SurrealDB data volume, external reverse proxy, host-level snapshots, and restore drills as operator responsibilities.
 - Automated SurrealDB backups are implemented by the `corvod` backup worker and documented in [Backups and Restore](#backups-and-restore); keeping `CORVO_BACKUP_DIR` empty logs an explicit startup warning and disables the feature.

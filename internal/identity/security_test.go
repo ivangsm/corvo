@@ -139,3 +139,36 @@ func TestAdministrativeOperationsRequireHumanAdminActor(t *testing.T) {
 		t.Fatalf("CreateWorkspace admin: %v", err)
 	}
 }
+
+func TestNonAdminCanSelfRevokeOwnTokenOnly(t *testing.T) {
+	svc, s := newTestService(t, 2)
+	ctx := testContext(t)
+	boot := bootstrapFixture(t, svc, "Self Revoke Org", "owner@example.com")
+	orgID := boot.Organization.ID
+	owner := actorFor(boot.Owner, "owner")
+
+	memberID := mustID(t, "prn")
+	if err := s.Exec(ctx, `CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Member', role = 'member', status = 'active';`,
+		map[string]any{"id": memberID, "org_id": orgID}); err != nil {
+		t.Fatalf("create member principal: %v", err)
+	}
+	member := events.Actor{PrincipalID: memberID, OrgID: orgID, Kind: "human", Role: "member"}
+	issued, err := svc.IssueToken(ctx, owner, metaFor("issue_member_token"), orgID, memberID, "member-session", nil)
+	if err != nil {
+		t.Fatalf("IssueToken member: %v", err)
+	}
+	if err := svc.RevokeToken(ctx, member, metaFor("forbid_other_revoke"), orgID, boot.Token.Token.ID); !apperr.IsCode(err, apperr.CodeForbidden) {
+		t.Fatalf("non-admin RevokeToken other principal error = %v, want forbidden", err)
+	}
+	if err := svc.RevokeToken(ctx, member, metaFor("self_revoke"), orgID, issued.Token.ID); err != nil {
+		t.Fatalf("self RevokeToken: %v", err)
+	}
+	if _, err := svc.AuthenticateToken(ctx, issued.Plain); !isUnauthenticated(err) {
+		t.Fatalf("revoked own token AuthenticateToken error = %v, want unauthenticated", err)
+	}
+	rows := requireRows(t, s, `SELECT status, revoked_at FROM api_token WHERE record::id(id) = $id;`,
+		map[string]any{"id": issued.Token.ID})
+	if len(rows) != 1 || rows[0]["status"] != "revoked" || rows[0]["revoked_at"] == nil {
+		t.Fatalf("self-revoked token row = %#v", rows)
+	}
+}

@@ -722,7 +722,7 @@ export async function signIn(rawToken: string): Promise<boolean> {
     await loadAllAfterAuth()
     return sessionState.value === 'authenticated'
   } catch (err) {
-    clearSessionState()
+    api.setCsrfToken('')
     sessionState.value = 'guest'
     if (err instanceof ApiError && err.status === 401) {
       loginError.value = 'Invalid or expired token. Check the token and try again.'

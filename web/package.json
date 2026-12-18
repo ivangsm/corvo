@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "bun --bun vite",
     "build": "bun --bun vite build",
+    "test": "bun test",
     "typecheck": "bunx --bun vue-tsc --noEmit",
     "preview": "bun --bun vite preview"
   },

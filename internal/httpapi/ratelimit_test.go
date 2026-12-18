@@ -99,6 +99,28 @@ func TestRateLimitBearerTokensAreIsolated(t *testing.T) {
 	}
 }
 
+func TestRateLimitSessionCookiesAreIsolated(t *testing.T) {
+	h := New(pingRoutes(Options{RateLimitRPS: 1, RateLimitBurst: 1}))
+	cookieHeaders := func(session string) map[string]string {
+		return map[string]string{"Cookie": "corvo_session=" + session}
+	}
+	if rec := serve(h, http.MethodGet, "/v1/ping", cookieHeaders("session-a")); rec.Code != http.StatusOK {
+		t.Fatalf("session-a first status = %d, want 200", rec.Code)
+	}
+	if rec := serve(h, http.MethodGet, "/v1/ping", cookieHeaders("session-a")); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("session-a second status = %d, want 429", rec.Code)
+	}
+	if rec := serve(h, http.MethodGet, "/v1/ping", cookieHeaders("session-b")); rec.Code != http.StatusOK {
+		t.Fatalf("session-b status = %d, want 200", rec.Code)
+	}
+	if rec := serve(h, http.MethodGet, "/v1/ping", nil); rec.Code != http.StatusOK {
+		t.Fatalf("unauthenticated IP request status = %d, want 200", rec.Code)
+	}
+	if rec := serve(h, http.MethodGet, "/v1/ping", nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("unauthenticated IP second status = %d, want 429", rec.Code)
+	}
+}
+
 func TestRateLimitExemptsHealthAndReady(t *testing.T) {
 	h := New(Options{RateLimitRPS: 1, RateLimitBurst: 1})
 	for i := 0; i < 5; i++ {
