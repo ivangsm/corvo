@@ -1,0 +1,73 @@
+-- Corvo versioned memory and evidence graph.
+-- API-facing identifiers are opaque strings, never engine record links.
+
+DEFINE TABLE IF NOT EXISTS anchor SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON anchor TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON anchor TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON anchor TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON anchor TYPE string;
+DEFINE FIELD IF NOT EXISTS kind ON anchor TYPE string;
+DEFINE FIELD IF NOT EXISTS ref ON anchor TYPE string;
+DEFINE FIELD IF NOT EXISTS label ON anchor TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_at ON anchor TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON anchor TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS anchor_id_unique ON anchor FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS anchor_scope_kind_ref_unique ON anchor FIELDS org_id, project_id, kind, ref UNIQUE;
+DEFINE INDEX IF NOT EXISTS anchor_org_project_kind ON anchor FIELDS org_id, project_id, kind;
+
+DEFINE TABLE IF NOT EXISTS memory_entry SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS key ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS content ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS digest ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS head_hash ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS revision ON memory_entry TYPE int;
+DEFINE FIELD IF NOT EXISTS archived ON memory_entry TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS created_by ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS updated_by ON memory_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON memory_entry TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON memory_entry TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS memory_entry_id_unique ON memory_entry FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS memory_entry_scope_key_unique ON memory_entry FIELDS org_id, project_id, key UNIQUE;
+DEFINE INDEX IF NOT EXISTS memory_entry_org_project_archived ON memory_entry FIELDS org_id, project_id, archived;
+
+DEFINE TABLE IF NOT EXISTS memory_revision SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS memory_id ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS parent_hash ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS hash ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS content ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS digest ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS rationale ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS author_principal_id ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS author_kind ON memory_revision TYPE string;
+DEFINE FIELD IF NOT EXISTS seq ON memory_revision TYPE int;
+DEFINE FIELD IF NOT EXISTS forced ON memory_revision TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS links_json ON memory_revision TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_at ON memory_revision TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS memory_revision_id_unique ON memory_revision FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS memory_revision_memory_seq_unique ON memory_revision FIELDS memory_id, seq UNIQUE;
+DEFINE INDEX IF NOT EXISTS memory_revision_org_project_memory ON memory_revision FIELDS org_id, project_id, memory_id;
+
+DEFINE TABLE IF NOT EXISTS knowledge_edge SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS from_anchor_id ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS to_anchor_id ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS relation ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS evidence ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS source ON knowledge_edge TYPE string;
+DEFINE FIELD IF NOT EXISTS active ON knowledge_edge TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS created_at ON knowledge_edge TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON knowledge_edge TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS knowledge_edge_id_unique ON knowledge_edge FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS knowledge_edge_from_active ON knowledge_edge FIELDS org_id, project_id, from_anchor_id, active;
+DEFINE INDEX IF NOT EXISTS knowledge_edge_to_active ON knowledge_edge FIELDS org_id, project_id, to_anchor_id, active;
