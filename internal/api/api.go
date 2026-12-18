@@ -59,37 +59,59 @@ type Options struct {
 	Pinger httpapi.Pinger
 	// ReadinessTimeout bounds GET /readyz. Zero selects the httpapi default.
 	ReadinessTimeout time.Duration
+	// OutboxStreamPollInterval bounds how often GET /v1/outbox/stream polls the
+	// durable outbox for new events. Non-positive values select the 500ms
+	// default.
+	OutboxStreamPollInterval time.Duration
+	// OutboxStreamHeartbeatInterval is the idle interval after which
+	// GET /v1/outbox/stream emits an SSE heartbeat comment when no events have
+	// been written. Non-positive values select the 15s default.
+	OutboxStreamHeartbeatInterval time.Duration
 }
 
 type server struct {
-	identity            *identity.Service
-	memory              *memory.Service
-	retrieval           *retrieval.Service
-	work                *work.Service
-	instructions        *instructions.Service
-	governance          *governance.Service
-	learning            *learning.Service
-	context             *contextpack.Service
-	store               *store.Store
-	bootstrapDigest     [sha256.Size]byte
-	bootstrapConfigured bool
+	identity                      *identity.Service
+	memory                        *memory.Service
+	retrieval                     *retrieval.Service
+	work                          *work.Service
+	instructions                  *instructions.Service
+	governance                    *governance.Service
+	learning                      *learning.Service
+	context                       *contextpack.Service
+	store                         *store.Store
+	logger                        *slog.Logger
+	bootstrapDigest               [sha256.Size]byte
+	bootstrapConfigured           bool
+	outboxStreamPollInterval      time.Duration
+	outboxStreamHeartbeatInterval time.Duration
 }
 
 // New returns the Corvo HTTP API handler with health/readiness and all domain
 // routes mounted.
 func New(opts Options) http.Handler {
+	pollInterval := opts.OutboxStreamPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultOutboxStreamPollInterval
+	}
+	heartbeatInterval := opts.OutboxStreamHeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = defaultOutboxStreamHeartbeatInterval
+	}
 	s := &server{
-		identity:            opts.Identity,
-		memory:              opts.Memory,
-		retrieval:           opts.Retrieval,
-		work:                opts.Work,
-		instructions:        opts.Instructions,
-		governance:          opts.Governance,
-		learning:            opts.Learning,
-		context:             opts.Context,
-		store:               opts.Store,
-		bootstrapDigest:     sha256.Sum256([]byte(opts.BootstrapToken)),
-		bootstrapConfigured: opts.BootstrapToken != "",
+		identity:                      opts.Identity,
+		memory:                        opts.Memory,
+		retrieval:                     opts.Retrieval,
+		work:                          opts.Work,
+		instructions:                  opts.Instructions,
+		governance:                    opts.Governance,
+		learning:                      opts.Learning,
+		context:                       opts.Context,
+		store:                         opts.Store,
+		logger:                        opts.Logger,
+		bootstrapDigest:               sha256.Sum256([]byte(opts.BootstrapToken)),
+		bootstrapConfigured:           opts.BootstrapToken != "",
+		outboxStreamPollInterval:      pollInterval,
+		outboxStreamHeartbeatInterval: heartbeatInterval,
 	}
 	return httpapi.New(httpapi.Options{
 		Pinger:           opts.Pinger,
@@ -143,6 +165,7 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/projects/{project_id}/audit", s.authenticated(s.handleListAuditEvents))
 	mux.HandleFunc("POST /v1/projects/{project_id}/audit/verify", s.authenticated(s.handleVerifyAuditChain))
 	mux.HandleFunc("GET /v1/outbox", s.authenticated(s.handleListOutboxEvents))
+	mux.HandleFunc("GET /v1/outbox/stream", s.authenticated(s.handleStreamOutboxEvents))
 
 	// Instructions.
 	mux.HandleFunc("POST /v1/instructions", s.authenticated(s.handleCreateInstruction))

@@ -1,0 +1,283 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ivangsm/corvo/internal/apperr"
+	"github.com/ivangsm/corvo/internal/httpapi"
+)
+
+const (
+	defaultOutboxStreamPollInterval      = 500 * time.Millisecond
+	defaultOutboxStreamHeartbeatInterval = 15 * time.Second
+	outboxStreamBatchLimit               = 100
+
+	outboxStreamConnectedFrame = ": connected\n\n"
+	outboxStreamHeartbeatFrame = ": heartbeat\n\n"
+	outboxStreamErrorFrame     = "event: error\ndata: {\"error\":{\"code\":\"unavailable\",\"message\":\"outbox stream interrupted\",\"retryable\":true}}\n\n"
+)
+
+var errOutboxStreamWrite = errors.New("outbox stream write failed")
+
+type outboxStreamParams struct {
+	afterSequence int
+	projectID     string
+}
+
+// parseOutboxStreamParams validates GET /v1/outbox/stream query parameters and
+// the optional Last-Event-ID header before any SSE headers are written. The
+// effective cursor is the maximum of after_sequence and Last-Event-ID.
+func parseOutboxStreamParams(r *http.Request) (outboxStreamParams, error) {
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return outboxStreamParams{}, apperr.Invalid("invalid query string")
+	}
+	for key := range values {
+		switch key {
+		case "after_sequence", "project_id":
+		default:
+			return outboxStreamParams{}, apperr.Invalid(fmt.Sprintf("unknown query parameter %q", key))
+		}
+	}
+
+	afterSequence := 0
+	if raws, ok := values["after_sequence"]; ok {
+		if len(raws) != 1 {
+			return outboxStreamParams{}, apperr.Invalid("after_sequence must be provided at most once")
+		}
+		parsed, err := parseStreamCursor("after_sequence", raws[0])
+		if err != nil {
+			return outboxStreamParams{}, err
+		}
+		afterSequence = parsed
+	}
+
+	projectID := ""
+	if raws, ok := values["project_id"]; ok {
+		if len(raws) != 1 {
+			return outboxStreamParams{}, apperr.Invalid("project_id must be provided at most once")
+		}
+		projectID = strings.TrimSpace(raws[0])
+	}
+
+	lastEventID := 0
+	lastEventIDValues := r.Header.Values("Last-Event-ID")
+	if len(lastEventIDValues) > 1 {
+		return outboxStreamParams{}, apperr.Invalid("Last-Event-ID header must be provided at most once")
+	}
+	if len(lastEventIDValues) == 1 && lastEventIDValues[0] != "" {
+		parsed, err := parseStreamCursor("Last-Event-ID", lastEventIDValues[0])
+		if err != nil {
+			return outboxStreamParams{}, err
+		}
+		lastEventID = parsed
+	}
+	if lastEventID > afterSequence {
+		afterSequence = lastEventID
+	}
+
+	return outboxStreamParams{afterSequence: afterSequence, projectID: projectID}, nil
+}
+
+func parseStreamCursor(field, raw string) (int, error) {
+	if raw == "" {
+		return 0, apperr.Invalid(field + " must be a non-negative integer")
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, apperr.Invalid(field + " must be a non-negative integer")
+		}
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 0 {
+		return 0, apperr.Invalid(field + " must be a non-negative integer")
+	}
+	return value, nil
+}
+
+func (s *server) handleStreamOutboxEvents(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.store == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("outbox store unavailable"))
+		return
+	}
+	params, err := parseOutboxStreamParams(r)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	projectID := params.projectID
+	if projectID != "" {
+		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
+		if err != nil {
+			httpapi.WriteError(w, r, err)
+			return
+		}
+		projectID = project.ID
+	}
+
+	ctx := r.Context()
+	rc := http.NewResponseController(w)
+	// Long-lived streams clear the server write deadline; unsupported writers
+	// (for example httptest.ResponseRecorder) continue without a deadline.
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	header := w.Header()
+	header.Set("Content-Type", "text/event-stream")
+	header.Set("Cache-Control", "no-cache")
+	header.Set("Connection", "keep-alive")
+	header.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.WriteString(w, outboxStreamConnectedFrame); err != nil {
+		return
+	}
+	if !flushOutboxStream(w, rc) {
+		return
+	}
+
+	cursor := params.afterSequence
+	lastWrite := time.Now()
+	pollOnce := func() error {
+		for {
+			events, err := s.queryOutboxEvents(ctx, ac.actor.OrgID, projectID, cursor, outboxStreamBatchLimit)
+			if err != nil {
+				return err
+			}
+			if len(events) == 0 {
+				return nil
+			}
+			for _, event := range events {
+				if ctx.Err() != nil {
+					return errOutboxStreamWrite
+				}
+				if event.OrgID != ac.actor.OrgID || (projectID != "" && event.ProjectID != projectID) || event.Sequence <= cursor {
+					return fmt.Errorf("outbox stream scope or ordering violation")
+				}
+				data, err := json.Marshal(event)
+				if err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(w, "id: %d\nevent: outbox\ndata: %s\n\n", event.Sequence, data); err != nil {
+					return errOutboxStreamWrite
+				}
+				if !flushOutboxStream(w, rc) {
+					return errOutboxStreamWrite
+				}
+				cursor = event.Sequence
+				lastWrite = time.Now()
+			}
+		}
+	}
+
+	if err := pollOnce(); err != nil {
+		s.finishOutboxStream(w, r, rc, err)
+		return
+	}
+
+	pollTicker := time.NewTicker(s.outboxStreamPollInterval)
+	defer pollTicker.Stop()
+	heartbeatTicker := time.NewTicker(s.outboxStreamHeartbeatInterval)
+	defer heartbeatTicker.Stop()
+
+	sendHeartbeat := func() bool {
+		if _, err := io.WriteString(w, outboxStreamHeartbeatFrame); err != nil {
+			return false
+		}
+		if !flushOutboxStream(w, rc) {
+			return false
+		}
+		lastWrite = time.Now()
+		return true
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-pollTicker.C:
+			if err := pollOnce(); err != nil {
+				s.finishOutboxStream(w, r, rc, err)
+				return
+			}
+			if time.Since(lastWrite) >= s.outboxStreamHeartbeatInterval {
+				if !sendHeartbeat() {
+					return
+				}
+			}
+		case <-heartbeatTicker.C:
+			if time.Since(lastWrite) >= s.outboxStreamHeartbeatInterval {
+				if !sendHeartbeat() {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (s *server) finishOutboxStream(w http.ResponseWriter, r *http.Request, rc *http.ResponseController, err error) {
+	if errors.Is(err, errOutboxStreamWrite) || r.Context().Err() != nil {
+		return
+	}
+	if s.logger != nil {
+		s.logger.Warn("outbox stream interrupted",
+			"request_id", httpapi.RequestID(r.Context()),
+			"code", string(apperr.CodeUnavailable),
+		)
+	}
+	_, _ = io.WriteString(w, outboxStreamErrorFrame)
+	_ = flushOutboxStream(w, rc)
+}
+
+func flushOutboxStream(w http.ResponseWriter, rc *http.ResponseController) bool {
+	if err := rc.Flush(); err == nil {
+		return true
+	}
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+		return true
+	}
+	return false
+}
+
+func (s *server) queryOutboxEvents(ctx context.Context, orgID, projectID string, afterSequence, limit int) ([]outboxEvent, error) {
+	sql := `SELECT ` + outboxEventColumns + `
+		FROM outbox_event
+		WHERE org_id = $org_id AND sequence > $after_sequence`
+	vars := map[string]any{
+		"org_id":         orgID,
+		"after_sequence": afterSequence,
+		"limit":          limit,
+	}
+	if projectID != "" {
+		sql += ` AND project_id = $project_id`
+		vars["project_id"] = projectID
+	}
+	sql += ` ORDER BY sequence ASC LIMIT $limit;`
+
+	res, qerr := s.store.Query(ctx, sql, vars)
+	rows, err := decodeStoreRows(res, qerr)
+	if err != nil {
+		return nil, err
+	}
+	events := make([]outboxEvent, 0, len(rows))
+	for _, row := range rows {
+		event, err := decodeOutboxEventRow(row)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, nil
+}

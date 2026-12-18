@@ -103,6 +103,9 @@ func run() error {
 		Pinger:         st,
 	})
 
+	// writeTimeout stays bounded for normal responses; long-lived SSE handlers
+	// (GET /v1/outbox/stream) clear their own write deadline through
+	// http.ResponseController.SetWriteDeadline(time.Time{}).
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,

@@ -27,6 +27,28 @@ type listOutboxEventsResponse struct {
 	NextAfterSequence int           `json:"next_after_sequence"`
 }
 
+const outboxEventColumns = `record::id(id) AS id, org_id, workspace_id, project_id, sequence,
+			event_type, entity_type, entity_id, payload_json, type::string(created_at) AS created_at`
+
+func decodeOutboxEventRow(row map[string]any) (outboxEvent, error) {
+	sequence, ok := intRowValue(row["sequence"])
+	if !ok {
+		return outboxEvent{}, fmt.Errorf("unexpected sequence type %T", row["sequence"])
+	}
+	return outboxEvent{
+		ID:          stringRowValue(row["id"]),
+		OrgID:       stringRowValue(row["org_id"]),
+		WorkspaceID: stringRowValue(row["workspace_id"]),
+		ProjectID:   stringRowValue(row["project_id"]),
+		Sequence:    sequence,
+		EventType:   stringRowValue(row["event_type"]),
+		EntityType:  stringRowValue(row["entity_type"]),
+		EntityID:    stringRowValue(row["entity_id"]),
+		PayloadJSON: stringRowValue(row["payload_json"]),
+		CreatedAt:   stringRowValue(row["created_at"]),
+	}, nil
+}
+
 func (s *server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) {
 	ac, ok := requireAuthContext(w, r)
 	if !ok {
@@ -57,8 +79,7 @@ func (s *server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) 
 		projectID = project.ID
 	}
 
-	sql := `SELECT record::id(id) AS id, org_id, workspace_id, project_id, sequence,
-			event_type, entity_type, entity_id, payload_json, type::string(created_at) AS created_at
+	sql := `SELECT ` + outboxEventColumns + `
 		FROM outbox_event
 		WHERE org_id = $org_id AND sequence > $after_sequence`
 	vars := map[string]any{
@@ -81,24 +102,13 @@ func (s *server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) 
 	records := make([]outboxEvent, 0, len(rows))
 	nextAfterSequence := afterSequence
 	for _, row := range rows {
-		sequence, ok := intRowValue(row["sequence"])
-		if !ok {
-			httpapi.WriteError(w, r, apperr.Internal("failed to decode outbox events").WithCause(fmt.Errorf("unexpected sequence type %T", row["sequence"])))
+		record, err := decodeOutboxEventRow(row)
+		if err != nil {
+			httpapi.WriteError(w, r, apperr.Internal("failed to decode outbox events").WithCause(err))
 			return
 		}
-		records = append(records, outboxEvent{
-			ID:          stringRowValue(row["id"]),
-			OrgID:       stringRowValue(row["org_id"]),
-			WorkspaceID: stringRowValue(row["workspace_id"]),
-			ProjectID:   stringRowValue(row["project_id"]),
-			Sequence:    sequence,
-			EventType:   stringRowValue(row["event_type"]),
-			EntityType:  stringRowValue(row["entity_type"]),
-			EntityID:    stringRowValue(row["entity_id"]),
-			PayloadJSON: stringRowValue(row["payload_json"]),
-			CreatedAt:   stringRowValue(row["created_at"]),
-		})
-		nextAfterSequence = sequence
+		records = append(records, record)
+		nextAfterSequence = record.Sequence
 	}
 	httpapi.WriteJSON(w, http.StatusOK, listOutboxEventsResponse{
 		Events:            records,
