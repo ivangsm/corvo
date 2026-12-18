@@ -1,0 +1,121 @@
+-- Corvo identity core: organizations, workspaces, projects, principals,
+-- agent profiles, API tokens, audit events, and durable outbox events.
+-- API-facing identifiers are opaque strings, never engine record links.
+
+DEFINE TABLE IF NOT EXISTS organization SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON organization TYPE string;
+DEFINE FIELD IF NOT EXISTS name ON organization TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON organization TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON organization TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS organization_id_unique ON organization FIELDS id UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS workspace SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON workspace TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON workspace TYPE string;
+DEFINE FIELD IF NOT EXISTS name ON workspace TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON workspace TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON workspace TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS workspace_id_unique ON workspace FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS workspace_org_id ON workspace FIELDS org_id;
+
+DEFINE TABLE IF NOT EXISTS project SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON project TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON project TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON project TYPE string;
+DEFINE FIELD IF NOT EXISTS name ON project TYPE string;
+DEFINE FIELD IF NOT EXISTS description ON project TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_at ON project TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON project TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS project_id_unique ON project FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS project_org_workspace ON project FIELDS org_id, workspace_id;
+
+DEFINE TABLE IF NOT EXISTS principal SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON principal TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON principal TYPE string;
+DEFINE FIELD IF NOT EXISTS kind ON principal TYPE string ASSERT $value IN ['human', 'agent'];
+DEFINE FIELD IF NOT EXISTS display_name ON principal TYPE string;
+DEFINE FIELD IF NOT EXISTS email ON principal TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS role ON principal TYPE string;
+DEFINE FIELD IF NOT EXISTS status ON principal TYPE string DEFAULT 'active';
+DEFINE FIELD IF NOT EXISTS created_at ON principal TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON principal TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS principal_id_unique ON principal FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS principal_org_kind ON principal FIELDS org_id, kind;
+
+DEFINE TABLE IF NOT EXISTS agent_profile SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON agent_profile TYPE string;
+DEFINE FIELD IF NOT EXISTS principal_id ON agent_profile TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON agent_profile TYPE string;
+DEFINE FIELD IF NOT EXISTS provider ON agent_profile TYPE string;
+DEFINE FIELD IF NOT EXISTS model ON agent_profile TYPE string;
+DEFINE FIELD IF NOT EXISTS model_version ON agent_profile TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS reasoning_mode ON agent_profile TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS reasoning_effort ON agent_profile TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS harness ON agent_profile TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS harness_version ON agent_profile TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS client_version ON agent_profile TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS execution_mode ON agent_profile TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS parameters_json ON agent_profile TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_at ON agent_profile TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON agent_profile TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS agent_profile_id_unique ON agent_profile FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS agent_profile_principal_id_unique ON agent_profile FIELDS principal_id UNIQUE;
+DEFINE INDEX IF NOT EXISTS agent_profile_org_id ON agent_profile FIELDS org_id;
+
+DEFINE TABLE IF NOT EXISTS api_token SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS principal_id ON api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS token_hash ON api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS token_hint ON api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS label ON api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS status ON api_token TYPE string DEFAULT 'active';
+DEFINE FIELD IF NOT EXISTS expires_at ON api_token TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_at ON api_token TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS last_used_at ON api_token TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS revoked_at ON api_token TYPE option<datetime> DEFAULT NONE;
+DEFINE INDEX IF NOT EXISTS api_token_id_unique ON api_token FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS api_token_hash_unique ON api_token FIELDS token_hash UNIQUE;
+DEFINE INDEX IF NOT EXISTS api_token_principal_status ON api_token FIELDS principal_id, status;
+DEFINE INDEX IF NOT EXISTS api_token_org_id ON api_token FIELDS org_id;
+
+DEFINE TABLE IF NOT EXISTS audit_event SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON audit_event TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS project_id ON audit_event TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS chain_id ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS chain_seq ON audit_event TYPE int;
+DEFINE FIELD IF NOT EXISTS actor_principal_id ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS actor_kind ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS action ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS resource_type ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS resource_id ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS outcome ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS request_id ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS trace_id ON audit_event TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS before_hash ON audit_event TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS after_hash ON audit_event TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS metadata_json ON audit_event TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS previous_hash ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS hash ON audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON audit_event TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS audit_event_id_unique ON audit_event FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS audit_event_chain_seq_unique ON audit_event FIELDS chain_id, chain_seq UNIQUE;
+DEFINE INDEX IF NOT EXISTS audit_event_org_created ON audit_event FIELDS org_id, created_at;
+DEFINE INDEX IF NOT EXISTS audit_event_project_created ON audit_event FIELDS project_id, created_at;
+
+DEFINE TABLE IF NOT EXISTS outbox_event SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON outbox_event TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON outbox_event TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON outbox_event TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS project_id ON outbox_event TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS sequence ON outbox_event TYPE int;
+DEFINE FIELD IF NOT EXISTS event_type ON outbox_event TYPE string;
+DEFINE FIELD IF NOT EXISTS entity_type ON outbox_event TYPE string;
+DEFINE FIELD IF NOT EXISTS entity_id ON outbox_event TYPE string;
+DEFINE FIELD IF NOT EXISTS payload_json ON outbox_event TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON outbox_event TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS outbox_event_id_unique ON outbox_event FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS outbox_event_org_sequence_unique ON outbox_event FIELDS org_id, sequence UNIQUE;
+DEFINE INDEX IF NOT EXISTS outbox_event_org_created ON outbox_event FIELDS org_id, created_at;
