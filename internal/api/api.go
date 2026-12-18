@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ivangsm/corvo/internal/contextpack"
 	"github.com/ivangsm/corvo/internal/governance"
 	"github.com/ivangsm/corvo/internal/httpapi"
 	"github.com/ivangsm/corvo/internal/identity"
@@ -16,6 +17,7 @@ import (
 	"github.com/ivangsm/corvo/internal/learning"
 	"github.com/ivangsm/corvo/internal/memory"
 	"github.com/ivangsm/corvo/internal/retrieval"
+	"github.com/ivangsm/corvo/internal/store"
 	"github.com/ivangsm/corvo/internal/work"
 )
 
@@ -42,6 +44,12 @@ type Options struct {
 	// Learning is the capture, feedback, mistake, and lesson service. A nil
 	// service fails closed with 503 on its routes.
 	Learning *learning.Service
+	// Context is the budgeted context bundle composer. A nil service fails
+	// closed with 503 on its route.
+	Context *contextpack.Service
+	// Store backs audit chain inspection/verification and outbox reading. A
+	// nil store fails closed with 503 on its routes.
+	Store *store.Store
 	// BootstrapToken is the shared secret that authorizes POST /v1/bootstrap.
 	// An empty value disables bootstrap (503) rather than bypassing auth.
 	BootstrapToken string
@@ -61,6 +69,8 @@ type server struct {
 	instructions        *instructions.Service
 	governance          *governance.Service
 	learning            *learning.Service
+	context             *contextpack.Service
+	store               *store.Store
 	bootstrapDigest     [sha256.Size]byte
 	bootstrapConfigured bool
 }
@@ -76,6 +86,8 @@ func New(opts Options) http.Handler {
 		instructions:        opts.Instructions,
 		governance:          opts.Governance,
 		learning:            opts.Learning,
+		context:             opts.Context,
+		store:               opts.Store,
 		bootstrapDigest:     sha256.Sum256([]byte(opts.BootstrapToken)),
 		bootstrapConfigured: opts.BootstrapToken != "",
 	}
@@ -125,6 +137,12 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/projects/{project_id}/timers/start", s.authenticated(s.handleStartTimer))
 	mux.HandleFunc("POST /v1/projects/{project_id}/timers/{entry_id}/stop", s.authenticated(s.handleStopTimer))
 	mux.HandleFunc("GET /v1/projects/{project_id}/stats", s.authenticated(s.handleProjectStats))
+
+	// Context bundles, audit, outbox.
+	mux.HandleFunc("POST /v1/projects/{project_id}/context-bundle", s.authenticated(s.handleContextBundle))
+	mux.HandleFunc("GET /v1/projects/{project_id}/audit", s.authenticated(s.handleListAuditEvents))
+	mux.HandleFunc("POST /v1/projects/{project_id}/audit/verify", s.authenticated(s.handleVerifyAuditChain))
+	mux.HandleFunc("GET /v1/outbox", s.authenticated(s.handleListOutboxEvents))
 
 	// Instructions.
 	mux.HandleFunc("POST /v1/instructions", s.authenticated(s.handleCreateInstruction))

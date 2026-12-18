@@ -16,6 +16,8 @@ func TestNilDomainServicesFailClosed(t *testing.T) {
 		opts.Instructions = nil
 		opts.Governance = nil
 		opts.Learning = nil
+		opts.Context = nil
+		opts.Store = nil
 	})
 	fx := env.newProjectFixture("Nil Services")
 	base := "/v1/projects/" + fx.Project.ID
@@ -50,6 +52,10 @@ func TestNilDomainServicesFailClosed(t *testing.T) {
 		{http.MethodPost, base + "/timers/start", map[string]any{}},
 		{http.MethodPost, base + "/timers/entry_x/stop", nil},
 		{http.MethodGet, base + "/stats", nil},
+		{http.MethodPost, base + "/context-bundle", map[string]any{}},
+		{http.MethodGet, base + "/audit", nil},
+		{http.MethodPost, base + "/audit/verify", nil},
+		{http.MethodGet, "/v1/outbox", nil},
 		{http.MethodPost, "/v1/instructions", map[string]any{}},
 		{http.MethodPut, "/v1/instructions/ins_x", map[string]any{}},
 		{http.MethodGet, "/v1/instructions/effective", nil},

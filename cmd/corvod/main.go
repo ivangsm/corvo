@@ -15,6 +15,7 @@ import (
 
 	"github.com/ivangsm/corvo/internal/api"
 	"github.com/ivangsm/corvo/internal/config"
+	"github.com/ivangsm/corvo/internal/contextpack"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/governance"
 	"github.com/ivangsm/corvo/internal/identity"
@@ -86,6 +87,7 @@ func run() error {
 	instructionsSvc := instructions.New(st, writer)
 	governanceSvc := governance.New(st, writer)
 	learningSvc := learning.New(st, writer)
+	contextSvc := contextpack.New(retrievalSvc, instructionsSvc, learningSvc)
 	handler := api.New(api.Options{
 		Identity:       identitySvc,
 		Memory:         memorySvc,
@@ -94,6 +96,8 @@ func run() error {
 		Instructions:   instructionsSvc,
 		Governance:     governanceSvc,
 		Learning:       learningSvc,
+		Context:        contextSvc,
+		Store:          st,
 		BootstrapToken: cfg.BootstrapToken,
 		Logger:         logger,
 		Pinger:         st,

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ivangsm/corvo/internal/api"
+	"github.com/ivangsm/corvo/internal/contextpack"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/governance"
 	"github.com/ivangsm/corvo/internal/identity"
@@ -120,14 +121,19 @@ func newTestEnv(t *testing.T, configure func(*api.Options)) *testEnv {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	writer := events.NewWriter()
+	retrievalSvc := retrieval.New(st, writer, nil)
+	instructionsSvc := instructions.New(st, writer)
+	learningSvc := learning.New(st, writer)
 	opts := api.Options{
 		Identity:       identity.New(st, writer),
 		Memory:         memory.New(st, writer),
-		Retrieval:      retrieval.New(st, writer, nil),
+		Retrieval:      retrievalSvc,
 		Work:           work.New(st, writer),
-		Instructions:   instructions.New(st, writer),
+		Instructions:   instructionsSvc,
 		Governance:     governance.New(st, writer),
-		Learning:       learning.New(st, writer),
+		Learning:       learningSvc,
+		Context:        contextpack.New(retrievalSvc, instructionsSvc, learningSvc),
+		Store:          st,
 		BootstrapToken: defaultBootstrapToken,
 		Logger:         logger,
 		Pinger:         st,
