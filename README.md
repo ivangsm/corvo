@@ -220,4 +220,4 @@ docker-compose.yml  persistent SurrealDB + corvod
 
 ## License
 
-Corvo is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+Copyright 2026 Iván Salazar. Corvo is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
