@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ivangsm/corvo/internal/api"
+	"github.com/ivangsm/corvo/internal/auditview"
 	"github.com/ivangsm/corvo/internal/config"
 	"github.com/ivangsm/corvo/internal/contextpack"
 	"github.com/ivangsm/corvo/internal/events"
@@ -24,6 +25,7 @@ import (
 	"github.com/ivangsm/corvo/internal/memory"
 	"github.com/ivangsm/corvo/internal/retrieval"
 	"github.com/ivangsm/corvo/internal/store"
+	"github.com/ivangsm/corvo/internal/web"
 	"github.com/ivangsm/corvo/internal/work"
 )
 
@@ -88,6 +90,15 @@ func run() error {
 	governanceSvc := governance.New(st, writer)
 	learningSvc := learning.New(st, writer)
 	contextSvc := contextpack.New(retrievalSvc, instructionsSvc, learningSvc)
+	webHandler := web.New(web.Deps{
+		Identity:   identitySvc,
+		Memory:     memorySvc,
+		Retrieval:  retrievalSvc,
+		Work:       workSvc,
+		Governance: governanceSvc,
+		Learning:   learningSvc,
+		Audit:      auditview.New(st),
+	})
 	handler := api.New(api.Options{
 		Identity:       identitySvc,
 		Memory:         memorySvc,
@@ -101,6 +112,7 @@ func run() error {
 		BootstrapToken: cfg.BootstrapToken,
 		Logger:         logger,
 		Pinger:         st,
+		Web:            webHandler,
 	})
 
 	// writeTimeout stays bounded for normal responses; long-lived SSE handlers

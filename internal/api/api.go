@@ -18,6 +18,7 @@ import (
 	"github.com/ivangsm/corvo/internal/memory"
 	"github.com/ivangsm/corvo/internal/retrieval"
 	"github.com/ivangsm/corvo/internal/store"
+	"github.com/ivangsm/corvo/internal/web"
 	"github.com/ivangsm/corvo/internal/work"
 )
 
@@ -67,6 +68,9 @@ type Options struct {
 	// GET /v1/outbox/stream emits an SSE heartbeat comment when no events have
 	// been written. Non-positive values select the 15s default.
 	OutboxStreamHeartbeatInterval time.Duration
+	// Web is the optional server-rendered web panel handler. When nil no panel
+	// routes are mounted; health/readiness and /v1/* routes are unaffected.
+	Web *web.Handler
 }
 
 type server struct {
@@ -84,6 +88,7 @@ type server struct {
 	bootstrapConfigured           bool
 	outboxStreamPollInterval      time.Duration
 	outboxStreamHeartbeatInterval time.Duration
+	web                           *web.Handler
 }
 
 // New returns the Corvo HTTP API handler with health/readiness and all domain
@@ -112,6 +117,7 @@ func New(opts Options) http.Handler {
 		bootstrapConfigured:           opts.BootstrapToken != "",
 		outboxStreamPollInterval:      pollInterval,
 		outboxStreamHeartbeatInterval: heartbeatInterval,
+		web:                           opts.Web,
 	}
 	return httpapi.New(httpapi.Options{
 		Pinger:           opts.Pinger,
@@ -192,6 +198,10 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/lessons/{lesson_id}/review", s.authenticated(s.handleReviewLesson))
 	mux.HandleFunc("GET /v1/lessons/active", s.authenticated(s.handleListActiveLessons))
 	mux.HandleFunc("POST /v1/lessons/{lesson_id}/retire", s.authenticated(s.handleRetireLesson))
+
+	if s.web != nil {
+		s.web.RegisterRoutes(mux)
+	}
 }
 
 func (s *server) verifyBootstrapToken(provided string) bool {

@@ -1,0 +1,8 @@
+{{define "content"}}
+<section class="card narrow">
+  <p class="muted">HTTP {{.StatusCode}}</p>
+  <h1>{{.Heading}}</h1>
+  <p>{{.Message}}</p>
+  <p>{{if .LoggedIn}}<a href="/panel">Back to dashboard</a>{{else}}<a href="/login">Go to sign in</a>{{end}}</p>
+</section>
+{{end}}

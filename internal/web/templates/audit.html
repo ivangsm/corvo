@@ -1,0 +1,58 @@
+{{define "content"}}
+{{if not .HasProject}}
+<section class="card">
+  <h1>Audit</h1>
+  <p class="muted">Select a project in the navigation picker to inspect and verify its audit hash chain.</p>
+</section>
+{{else}}
+<section class="page-head">
+  <div>
+    <h1>{{.Project.Name}} · Audit</h1>
+    <p class="muted">Chain <code>{{.ChainID}}</code> · chain order (oldest first)</p>
+  </div>
+  <div class="actions">
+    <form method="post" action="/panel/audit/verify" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="project_id" value="{{.ProjectID}}">
+      <button type="submit">Verify chain</button>
+    </form>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Audit events <span class="badge">{{len .AuditEvents}}</span></h2>
+  <p class="muted">Verification runs over the complete chain and reports verified true or false in the flash message.</p>
+  {{if .AuditEvents}}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Seq</th><th>Created</th><th>Action</th><th>Actor</th><th>Resource</th><th>Outcome</th><th>Chain / Request</th><th>Hash</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .AuditEvents}}
+        <tr>
+          <td>{{.ChainSeq}}</td>
+          <td class="muted">{{.CreatedAt}}</td>
+          <td><strong>{{.Action}}</strong></td>
+          <td>{{.ActorPrincipalID}} <span class="muted">({{.ActorKind}})</span></td>
+          <td>{{.ResourceType}}<br><code>{{.ResourceID}}</code></td>
+          <td>{{.Outcome}}</td>
+          <td><span class="muted">{{.ChainID}}</span><br><code>{{.RequestID}}</code></td>
+          <td><code title="{{.Hash}}">{{short .Hash}}</code></td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <p class="empty">No audit events recorded for this project chain yet.</p>
+  {{end}}
+  <p class="pager">
+    {{if .HasPrevious}}<a href="/panel/audit?project_id={{urlquery .ProjectID}}">First page</a>{{end}}
+    {{if .HasMore}}<a href="/panel/audit?project_id={{urlquery .ProjectID}}&after_seq={{.NextAfterSeq}}">Next page (after seq {{.NextAfterSeq}})</a>{{end}}
+  </p>
+</section>
+{{end}}
+{{end}}

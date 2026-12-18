@@ -1464,6 +1464,46 @@ func (s *Service) ListPendingConflicts(ctx context.Context, actor events.Actor, 
 	return result, nil
 }
 
+// ListAwaitingConfirmations returns blocking destructive actions in state
+// awaiting_confirmation for orgID. When projectID is nonblank it must belong to
+// orgID and results are restricted to that project; blank returns all awaiting
+// confirmations in the organization. Results are ordered oldest first and the
+// slice is never nil.
+func (s *Service) ListAwaitingConfirmations(ctx context.Context, actor events.Actor, orgID, projectID string) ([]ConfirmationRecord, error) {
+	if err := requireOrgRead(actor, orgID); err != nil {
+		return nil, err
+	}
+	if s == nil || s.s == nil {
+		return nil, errors.New("governance: store is not configured")
+	}
+	project := strings.TrimSpace(projectID)
+	if err := validateProjectFilterRead(ctx, s.s, orgID, project); err != nil {
+		return nil, err
+	}
+	query := `SELECT ` + confirmationProjection + ` FROM confirmation_record
+		WHERE org_id = $org_id AND state = 'awaiting_confirmation' AND requires_blocking = true`
+	vars := map[string]any{"org_id": orgID}
+	if project != "" {
+		query += ` AND project_id = $project_id`
+		vars["project_id"] = project
+	}
+	query += `;`
+	rows, err := queryRows(ctx, s.s, query, vars)
+	if err != nil {
+		return nil, fmt.Errorf("governance: list awaiting confirmations: %w", err)
+	}
+	result := make([]ConfirmationRecord, 0, len(rows))
+	for _, row := range rows {
+		rec, err := decodeConfirmation(row)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, rec)
+	}
+	sortConfirmations(result)
+	return result, nil
+}
+
 // ListReviewQueue returns non-blocking recorded destructive actions awaiting
 // post-hoc review (state recorded_for_review, review_state pending_review) for
 // orgID. When projectID is nonblank it must belong to orgID and results are

@@ -1,0 +1,12 @@
+{{define "content"}}
+<section class="card narrow">
+  <h1>Sign in to Corvo</h1>
+  {{if .ErrorMessage}}<div class="flash flash-error" role="alert">{{.ErrorMessage}}</div>{{end}}
+  <p class="muted">Use an API token issued for your human or agent principal. Tokens are stored on the server only as a hash.</p>
+  <form method="post" action="/login" autocomplete="off">
+    <label for="token">API token</label>
+    <input id="token" name="token" type="password" autocomplete="off" required autofocus>
+    <button type="submit">Sign in</button>
+  </form>
+</section>
+{{end}}

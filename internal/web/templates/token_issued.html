@@ -1,0 +1,16 @@
+{{define "content"}}
+<section class="card narrow">
+  <h1>Token issued</h1>
+  <div class="flash flash-error" role="alert">Copy this token now. It is shown only once and cannot be retrieved again.</div>
+  <pre class="token-plain">{{.PlainToken}}</pre>
+  <dl class="detail-grid">
+    <div><dt>Token ID</dt><dd><code>{{.Token.ID}}</code></dd></div>
+    <div><dt>Hint</dt><dd><code>{{.Token.TokenHint}}</code></dd></div>
+    <div><dt>Label</dt><dd>{{.Token.Label}}</dd></div>
+    <div><dt>Principal</dt><dd><code>{{.Token.PrincipalID}}</code></dd></div>
+    <div><dt>Status</dt><dd>{{.Token.Status}}</dd></div>
+    <div><dt>Created</dt><dd>{{.Token.CreatedAt}}</dd></div>
+  </dl>
+  <p><a href="/panel/settings">Back to settings</a> · <a href="/panel">Dashboard</a></p>
+</section>
+{{end}}

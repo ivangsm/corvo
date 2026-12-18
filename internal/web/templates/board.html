@@ -1,0 +1,77 @@
+{{define "content"}}
+{{if not .HasProject}}
+<section class="card">
+  <h1>Board</h1>
+  <p class="muted">Select a project in the navigation picker to view its board and tasks.</p>
+</section>
+{{else}}
+<section class="page-head">
+  <div>
+    <h1>{{.Project.Name}} · Board</h1>
+    <p class="muted">{{.ProjectDescription}}</p>
+  </div>
+  <div class="actions">
+    <a class="button" href="{{href "/panel" .ProjectID}}">Dashboard</a>
+    <a class="button" href="{{href "/panel/queues" .ProjectID}}">Queues</a>
+  </div>
+</section>
+
+{{if not .HasWorkflow}}
+<section class="card">
+  <h2>No workflow configured</h2>
+  <p>This project has no workflow yet. Create a workflow through the API or CLI before creating or moving tasks; kanban columns are derived from the workflow states in order.</p>
+  <p><a href="{{href "/panel/settings" .ProjectID}}">Open project settings</a></p>
+</section>
+{{else}}
+<section class="card">
+  <h2>Create task</h2>
+  <form method="post" action="/panel/tasks/create" class="form-row">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <input type="hidden" name="project_id" value="{{.ProjectID}}">
+    <div class="field grow">
+      <label for="task-title">Title</label>
+      <input id="task-title" name="title" required maxlength="500">
+    </div>
+    <div class="field small">
+      <label for="task-priority">Priority</label>
+      <input id="task-priority" name="priority" type="number" value="0" step="1">
+    </div>
+    <div class="field grow">
+      <label for="task-description">Description (optional)</label>
+      <input id="task-description" name="description">
+    </div>
+    <div class="field submit-field">
+      <button type="submit">Create task</button>
+    </div>
+  </form>
+</section>
+
+<section class="kanban-wrap">
+  <p class="muted">Workflow <strong>{{.WorkflowName}}</strong> v{{.WorkflowVersion}} · {{.TaskCount}} task(s)</p>
+  <div class="kanban">
+    {{range .Columns}}
+    <div class="column">
+      <div class="column-head">
+        <h2>{{.Name}}</h2>
+        <span class="badge">{{len .Tasks}}</span>
+        {{if .WIPLabel}}<span class="tag">{{.WIPLabel}}</span>{{end}}
+      </div>
+      {{if .Tasks}}
+        {{$col := .}}
+        {{range .Tasks}}
+        <article class="task-card">
+          <a href="/panel/tasks/{{.ID}}?project_id={{urlquery $.ProjectID}}">{{.Title}}</a>
+          <div class="meta"><code>{{.ID}}</code> · priority {{.Priority}}</div>
+          {{if .LeaseID}}<span class="tag">claimed</span>{{end}}
+        </article>
+        {{end}}
+      {{else}}
+      <p class="empty">No tasks in {{.Name}}.</p>
+      {{end}}
+    </div>
+    {{end}}
+  </div>
+</section>
+{{end}}
+{{end}}
+{{end}}

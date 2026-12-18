@@ -1,0 +1,92 @@
+{{define "content"}}
+<section class="page-head">
+  <div>
+    <p class="muted"><a href="{{href "/panel/memory" .ProjectID}}">← {{.Project.Name}} memory</a></p>
+    <h1>Memory <code>{{.Key}}</code></h1>
+    <p class="muted">
+      {{if .Memory.Archived}}<span class="tag">archived</span>{{else}}<span class="tag ok">active</span>{{end}}
+      · {{.Project.Name}}
+    </p>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Current head</h2>
+  <dl class="detail-grid">
+    <div><dt>Memory ID</dt><dd><code>{{.Memory.ID}}</code></dd></div>
+    <div><dt>Revision</dt><dd>{{.Memory.Revision}}</dd></div>
+    <div><dt>Head hash</dt><dd><code class="hash">{{.Memory.HeadHash}}</code></dd></div>
+    <div><dt>Digest</dt><dd><code class="hash">{{.Memory.Digest}}</code></dd></div>
+    <div><dt>Created by</dt><dd>{{.Memory.CreatedBy}}</dd></div>
+    <div><dt>Updated by</dt><dd>{{.Memory.UpdatedBy}}</dd></div>
+    <div><dt>Created at</dt><dd>{{.Memory.CreatedAt}}</dd></div>
+    <div><dt>Updated at</dt><dd>{{.Memory.UpdatedAt}}</dd></div>
+  </dl>
+  <h3>Content</h3>
+  <pre class="memory-content">{{.Memory.Content}}</pre>
+</section>
+
+<section class="grid two">
+  <div class="card">
+    <h2>Archive / restore</h2>
+    {{if .Memory.Archived}}
+    <p class="muted">This memory is archived and hidden from the manifest.</p>
+    <form method="post" action="/panel/memory/restore">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="project_id" value="{{.ProjectID}}">
+      <input type="hidden" name="key" value="{{.Key}}">
+      <button type="submit">Restore memory</button>
+    </form>
+    {{else}}
+    <form method="post" action="/panel/memory/archive">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="project_id" value="{{.ProjectID}}">
+      <input type="hidden" name="key" value="{{.Key}}">
+      <label for="archive-reason">Archive reason</label>
+      <textarea id="archive-reason" name="reason" rows="2" required></textarea>
+      <button type="submit" class="danger">Archive memory</button>
+    </form>
+    {{end}}
+  </div>
+
+  <div class="card">
+    <h2>Index for search</h2>
+    <p class="muted">Index the current revision into the retrieval chunks used by lexical and hybrid search.</p>
+    <form method="post" action="/panel/memory/index">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <input type="hidden" name="project_id" value="{{.ProjectID}}">
+      <input type="hidden" name="key" value="{{.Key}}">
+      <button type="submit">Index current revision</button>
+    </form>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Revision history <span class="badge">{{len .Revisions}}</span></h2>
+  {{if .Revisions}}
+  <table>
+    <thead><tr><th>Seq</th><th>Hash</th><th>Author</th><th>Rationale</th><th>Forced</th><th>Created</th><th>Content</th></tr></thead>
+    <tbody>
+      {{range .Revisions}}
+      <tr>
+        <td>{{.Seq}}</td>
+        <td><code title="{{.Hash}}">{{short .Hash}}</code></td>
+        <td>{{.AuthorPrincipalID}} ({{.AuthorKind}})</td>
+        <td class="prewrap">{{.Rationale}}</td>
+        <td>{{if .Forced}}yes{{else}}no{{end}}</td>
+        <td class="muted">{{.CreatedAt}}</td>
+        <td>
+          <details>
+            <summary>view</summary>
+            <pre class="memory-content">{{.Content}}</pre>
+          </details>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="empty">No revisions found.</p>
+  {{end}}
+</section>
+{{end}}

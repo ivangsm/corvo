@@ -1,0 +1,41 @@
+{{define "content"}}
+<section class="page-head">
+  <div>
+    <h1>{{if .HasProject}}{{.Project.Name}} · {{end}}Outbox</h1>
+    <p class="muted">{{if .OrgWide}}Showing recent outbox events across the organization. Select a project to filter.{{else}}Recent outbox events for this project, newest sequence first.{{end}}</p>
+  </div>
+  <div class="actions">
+    <a class="button" href="{{href "/panel/audit" .ProjectID}}">Audit</a>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Outbox events <span class="badge">{{len .Events}}</span></h2>
+  {{if .Events}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Sequence</th><th>Event type</th><th>Entity</th><th>Project</th><th>Created</th><th>Payload</th></tr></thead>
+      <tbody>
+        {{range .Events}}
+        <tr>
+          <td>{{.Sequence}}</td>
+          <td><strong>{{.EventType}}</strong></td>
+          <td>{{.EntityType}}<br><code>{{.EntityID}}</code></td>
+          <td>{{if .ProjectID}}<code>{{.ProjectID}}</code>{{else}}<span class="muted">org/workspace</span>{{end}}</td>
+          <td class="muted">{{.CreatedAt}}</td>
+          <td>
+            <details>
+              <summary>payload</summary>
+              <pre class="memory-content">{{.PayloadJSON}}</pre>
+            </details>
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <p class="empty">No outbox events recorded.</p>
+  {{end}}
+</section>
+{{end}}

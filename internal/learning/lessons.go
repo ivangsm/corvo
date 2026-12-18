@@ -381,6 +381,54 @@ func (s *Service) ListActiveLessons(ctx context.Context, actor events.Actor, org
 	return out, nil
 }
 
+// ListProposedLessons returns lesson candidates in status "proposed" for orgID
+// ordered by created_at ASC then id ASC. When projectID is nonblank it must
+// belong to orgID and results are restricted to lessons scoped to that project;
+// blank returns all proposed lessons in the organization. The returned slice is
+// always non-nil.
+func (s *Service) ListProposedLessons(ctx context.Context, actor events.Actor, orgID, projectID string) ([]Lesson, error) {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return nil, err
+	}
+	cleanProjectID, err := cleanOptionalToken("project_id", projectID, maxTokenLength)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	if err := validateOrgExists(ctx, st, orgID); err != nil {
+		return nil, err
+	}
+	query := `SELECT ` + lessonProjection + ` FROM lesson_candidate
+		WHERE org_id = $org_id AND status = 'proposed'`
+	vars := map[string]any{"org_id": orgID}
+	if cleanProjectID != "" {
+		if _, err := validateProjectBelongsToOrg(ctx, st, orgID, cleanProjectID); err != nil {
+			return nil, err
+		}
+		query += ` AND project_id = $project_id`
+		vars["project_id"] = cleanProjectID
+	}
+	query += ` ORDER BY created_at ASC, id ASC;`
+	rows, err := queryRows(ctx, st, query, vars)
+	if err != nil {
+		return nil, fmt.Errorf("learning: list proposed lessons: %w", err)
+	}
+	out := make([]Lesson, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, decodeLesson(row))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 // RetireLesson retires an active lesson. Only active lessons can be retired;
 // proposed, rejected, already retired, or unknown-status lessons return
 // apperr.Conflict. The acting principal is recorded as reviewed_by, the
