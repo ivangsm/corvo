@@ -36,7 +36,7 @@ curl -sf http://127.0.0.1:8080/healthz
 curl -sf http://127.0.0.1:8080/readyz
 ```
 
-Bootstrap the first organization and owner (the resulting token is shown only once):
+Bootstrap an organization and owner (can also provision additional organizations when `CORVO_BOOTSTRAP_TOKEN` is presented; the resulting token is shown only once):
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/bootstrap \
@@ -130,7 +130,7 @@ corvo audit verify --project <prj_id>
 corvo outbox list --after-sequence 0 --limit 50
 ```
 
-`corvo --help` lists every command: identity, memory/graph, search/context, workflow/tasks/leases/handoffs/time/statistics, instructions, conflicts/confirmations, captures/feedback/mistakes/lessons, audit, and outbox.
+`corvo --help` lists every command: identity, memory/graph, search/context, workflow/tasks/leases/handoffs/time/stats, instructions, conflicts/confirmations, captures/feedback/mistakes/lessons, audit, and outbox.
 
 ### MCP
 
@@ -158,7 +158,7 @@ Example MCP client configuration:
 
 The SPA is served at `/app/` (and `/`, `/login`, `/panel` redirect to `/app/`). It includes:
 
-- Token login, in-memory session, CSRF protection, and logout.
+- Token login (stored in browser `localStorage` and sent via `Authorization: Bearer`) and logout.
 - Top bar with workspace selector, navigation, global `⌘K` search, and profile menu.
 - Sidebar with project tree and counts; List and Board views grouped by status or subtasks, filters, expandable subtasks, and drag-and-drop transitions with fencing.
 - Task detail drawer with claim, lease renewal, transition, handoff, subtasks, time entries, and timers.
@@ -215,7 +215,7 @@ docker-compose.yml  persistent SurrealDB + corvod
 
 - `corvo doctor` checks `health`, `ready`, and `auth` (when `CORVO_TOKEN` is set) and prints JSON; exit codes: `0` healthy, `1` failure, `2` usage/configuration error.
 - Secrets have no defaults; do not commit `.env` files or tokens to the repository.
-- Panel sessions live in process memory: restarting invalidates sessions, not data.
+- The embedded Vue SPA stores its Bearer token in browser `localStorage`; restarting `corvod` preserves valid API tokens until explicitly revoked or expired (use Log out in the panel to clear browser state).
 - The outbox SSE stream (`GET /v1/outbox/stream`) is durable by sequence and supports `after_sequence`/`Last-Event-ID`.
 
 ## License
