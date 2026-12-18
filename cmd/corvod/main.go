@@ -1,0 +1,133 @@
+// Command corvod runs the Corvo HTTP daemon.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ivangsm/corvo/internal/api"
+	"github.com/ivangsm/corvo/internal/config"
+	"github.com/ivangsm/corvo/internal/events"
+	"github.com/ivangsm/corvo/internal/identity"
+	"github.com/ivangsm/corvo/internal/store"
+)
+
+const (
+	startupTimeout    = 15 * time.Second
+	shutdownTimeout   = 10 * time.Second
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 30 * time.Second
+	writeTimeout      = 30 * time.Second
+	idleTimeout       = 120 * time.Second
+	maxHeaderBytes    = 1 << 20
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "corvod: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.LoadEnv()
+	if err != nil {
+		return err
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancelStartup()
+
+	st, err := store.Open(startupCtx, store.Config{
+		URL:       cfg.SurrealURL,
+		Username:  cfg.SurrealUsername,
+		Password:  cfg.SurrealPassword,
+		Namespace: cfg.SurrealNamespace,
+		Database:  cfg.SurrealDatabase,
+		PoolSize:  cfg.PoolSize,
+	})
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			logger.Error("close store failed", "error", err)
+		}
+	}()
+
+	if err := st.Ping(startupCtx); err != nil {
+		return fmt.Errorf("ping store: %w", err)
+	}
+	if err := st.ApplyMigrations(startupCtx); err != nil {
+		return fmt.Errorf("apply migrations: %w", err)
+	}
+
+	writer := events.NewWriter()
+	svc := identity.New(st, writer)
+	handler := api.New(api.Options{
+		Identity:       svc,
+		BootstrapToken: cfg.BootstrapToken,
+		Logger:         logger,
+		Pinger:         st,
+	})
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+
+	logger.Info("corvod listening",
+		"listen_addr", ln.Addr().String(),
+		"surreal_namespace", cfg.SurrealNamespace,
+		"surreal_database", cfg.SurrealDatabase,
+	)
+
+	select {
+	case serveErr := <-errCh:
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			return fmt.Errorf("http server: %w", serveErr)
+		}
+		return nil
+	case <-sigCtx.Done():
+	}
+
+	logger.Info("corvod shutting down")
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelShutdown()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = srv.Close()
+		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	if serveErr := <-errCh; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return fmt.Errorf("http server: %w", serveErr)
+	}
+	return nil
+}
