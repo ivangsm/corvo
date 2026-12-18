@@ -42,6 +42,9 @@ Commands:
   graph link|traverse|unlink
   search --project ID --query Q [--limit N] [--mode hybrid|lexical|vector]
   context --project ID --query Q [flags]
+  context-bundle --project ID [flags]
+  audit list|verify
+  outbox list [flags]
   workflow set|get
   tasks create|list|get|claim|renew|transition|handoff
   time add|start|stop
@@ -161,6 +164,12 @@ func (r *runner) dispatch(args []string) error {
 		return r.cmdSearch(rest)
 	case "context":
 		return r.cmdContext(rest)
+	case "context-bundle":
+		return r.cmdContextBundle(rest)
+	case "audit":
+		return r.dispatchAudit(rest)
+	case "outbox":
+		return r.dispatchOutbox(rest)
 	case "workflow":
 		return r.dispatchWorkflow(rest)
 	case "tasks":

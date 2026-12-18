@@ -424,3 +424,34 @@ func (c *Client) RetireLesson(ctx context.Context, lessonID, note string) (map[s
 	_, err := c.requestJSON(ctx, http.MethodPost, "/v1/lessons/"+seg(lessonID)+"/retire", nil, body, &out)
 	return out, err
 }
+
+// ContextBundle calls POST /v1/projects/{project_id}/context-bundle with the
+// supplied body (query, budget_tokens, max_memory_snippets).
+func (c *Client) ContextBundle(ctx context.Context, projectID string, body map[string]any) (map[string]any, error) {
+	var out map[string]any
+	_, err := c.requestJSON(ctx, http.MethodPost, "/v1/projects/"+seg(projectID)+"/context-bundle", nil, body, &out)
+	return out, err
+}
+
+// ListAudit calls GET /v1/projects/{project_id}/audit with params (limit,
+// after_seq) and returns the decoded events/next_after_seq object.
+func (c *Client) ListAudit(ctx context.Context, projectID string, params url.Values) (map[string]any, error) {
+	var out map[string]any
+	_, err := c.requestJSON(ctx, http.MethodGet, "/v1/projects/"+seg(projectID)+"/audit", nonEmpty(params), nil, &out)
+	return out, err
+}
+
+// VerifyAudit calls POST /v1/projects/{project_id}/audit/verify with no body.
+func (c *Client) VerifyAudit(ctx context.Context, projectID string) (map[string]any, error) {
+	var out map[string]any
+	_, err := c.requestJSON(ctx, http.MethodPost, "/v1/projects/"+seg(projectID)+"/audit/verify", nil, nil, &out)
+	return out, err
+}
+
+// ListOutbox calls GET /v1/outbox with params (after_sequence, limit,
+// project_id) and returns the decoded events/next_after_sequence object.
+func (c *Client) ListOutbox(ctx context.Context, params url.Values) (map[string]any, error) {
+	var out map[string]any
+	_, err := c.requestJSON(ctx, http.MethodGet, "/v1/outbox", nonEmpty(params), nil, &out)
+	return out, err
+}
