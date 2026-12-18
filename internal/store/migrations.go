@@ -170,7 +170,7 @@ func (s *Store) applyMigrations(ctx context.Context, migs []migration) error {
 	return nil
 }
 
-const maxMigrationRetries = 8
+const maxMigrationRetries = 25
 
 func (s *Store) ensureMigrationTable(ctx context.Context) error {
 	var lastErr error
@@ -243,7 +243,13 @@ func (s *Store) applyPendingMigration(ctx context.Context, m migration) error {
 }
 
 func migrationRetryDelay(attempt int) time.Duration {
-	span := int64(time.Duration(attempt) * 200 * time.Millisecond)
+	span := int64(time.Duration(attempt) * 100 * time.Millisecond)
+	if span > int64(time.Second) {
+		span = int64(time.Second)
+	}
+	if span < int64(50*time.Millisecond) {
+		span = int64(50 * time.Millisecond)
+	}
 	return time.Duration(span/2) + time.Duration(rand.Int64N(max(span/2, int64(time.Millisecond))))
 }
 
