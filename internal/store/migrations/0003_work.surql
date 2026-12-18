@@ -1,0 +1,105 @@
+-- Corvo work management: versioned per-project workflow, tasks, state
+-- transitions, handoffs, time entries, and claims with leases/fencing.
+-- API-facing identifiers are opaque strings, never engine record links.
+
+DEFINE TABLE IF NOT EXISTS workflow SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON workflow TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON workflow TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON workflow TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON workflow TYPE string;
+DEFINE FIELD IF NOT EXISTS name ON workflow TYPE string;
+DEFINE FIELD IF NOT EXISTS version ON workflow TYPE int;
+DEFINE FIELD IF NOT EXISTS definition_json ON workflow TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON workflow TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON workflow TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS workflow_id_unique ON workflow FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS workflow_org_project_unique ON workflow FIELDS org_id, project_id UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS workflow_version SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON workflow_version TYPE string;
+DEFINE FIELD IF NOT EXISTS workflow_id ON workflow_version TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON workflow_version TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON workflow_version TYPE string;
+DEFINE FIELD IF NOT EXISTS version ON workflow_version TYPE int;
+DEFINE FIELD IF NOT EXISTS definition_json ON workflow_version TYPE string;
+DEFINE FIELD IF NOT EXISTS created_by ON workflow_version TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON workflow_version TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS workflow_version_id_unique ON workflow_version FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS workflow_version_workflow_version_unique ON workflow_version FIELDS workflow_id, version UNIQUE;
+DEFINE INDEX IF NOT EXISTS workflow_version_org_project ON workflow_version FIELDS org_id, project_id;
+
+DEFINE TABLE IF NOT EXISTS task SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS workflow_id ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS workflow_version ON task TYPE int;
+DEFINE FIELD IF NOT EXISTS title ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS description ON task TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS status ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS priority ON task TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS parent_task_id ON task TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS assignee_principal_id ON task TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS due_at ON task TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS lease_id ON task TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS lease_owner_principal_id ON task TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS lease_expires_at ON task TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS attempts ON task TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS created_by ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON task TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON task TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS task_id_unique ON task FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS task_org_project_status_priority ON task FIELDS org_id, project_id, status, priority;
+DEFINE INDEX IF NOT EXISTS task_org_project_parent ON task FIELDS org_id, project_id, parent_task_id;
+DEFINE INDEX IF NOT EXISTS task_org_project_assignee ON task FIELDS org_id, project_id, assignee_principal_id;
+DEFINE INDEX IF NOT EXISTS task_parent ON task FIELDS parent_task_id;
+
+DEFINE TABLE IF NOT EXISTS task_transition SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON task_transition TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON task_transition TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON task_transition TYPE string;
+DEFINE FIELD IF NOT EXISTS task_id ON task_transition TYPE string;
+DEFINE FIELD IF NOT EXISTS from_status ON task_transition TYPE string;
+DEFINE FIELD IF NOT EXISTS to_status ON task_transition TYPE string;
+DEFINE FIELD IF NOT EXISTS actor_principal_id ON task_transition TYPE string;
+DEFINE FIELD IF NOT EXISTS lease_id ON task_transition TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS rationale ON task_transition TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_at ON task_transition TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS task_transition_id_unique ON task_transition FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS task_transition_org_project_task_created ON task_transition FIELDS org_id, project_id, task_id, created_at;
+DEFINE INDEX IF NOT EXISTS task_transition_org_project_status_created ON task_transition FIELDS org_id, project_id, to_status, created_at;
+
+DEFINE TABLE IF NOT EXISTS handoff SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS task_id ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS lease_id ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS author_principal_id ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS outcome ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS summary ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS evidence_json ON handoff TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON handoff TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS handoff_id_unique ON handoff FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS handoff_org_project_task_created ON handoff FIELDS org_id, project_id, task_id, created_at;
+
+DEFINE TABLE IF NOT EXISTS time_entry SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS id ON time_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS org_id ON time_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS workspace_id ON time_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS project_id ON time_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS task_id ON time_entry TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS actor_principal_id ON time_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS actor_kind ON time_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS source ON time_entry TYPE string;
+DEFINE FIELD IF NOT EXISTS started_at ON time_entry TYPE datetime;
+DEFINE FIELD IF NOT EXISTS ended_at ON time_entry TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS duration_seconds ON time_entry TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS notes ON time_entry TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_at ON time_entry TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON time_entry TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS time_entry_id_unique ON time_entry FIELDS id UNIQUE;
+DEFINE INDEX IF NOT EXISTS time_entry_org_project_task ON time_entry FIELDS org_id, project_id, task_id;
+DEFINE INDEX IF NOT EXISTS time_entry_org_project_started ON time_entry FIELDS org_id, project_id, started_at;
