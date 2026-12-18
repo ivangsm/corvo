@@ -20,10 +20,19 @@ const (
 	EnvPoolSize         = "CORVO_POOL_SIZE"
 	EnvBootstrapToken   = "CORVO_BOOTSTRAP_TOKEN"
 
+	EnvEmbeddingProvider = "CORVO_EMBEDDING_PROVIDER"
+	EnvEmbeddingBaseURL  = "CORVO_EMBEDDING_BASE_URL"
+	EnvEmbeddingModel    = "CORVO_EMBEDDING_MODEL"
+	EnvEmbeddingAPIKey   = "CORVO_EMBEDDING_API_KEY"
+
 	defaultListenAddr       = "127.0.0.1:8080"
 	defaultSurrealNamespace = "corvo"
 	defaultSurrealDatabase  = "corvo"
 	defaultPoolSize         = 8
+
+	defaultEmbeddingProvider      = "none"
+	embeddingProviderNone         = "none"
+	embeddingProviderOpenAICompat = "openai-compatible"
 
 	minPoolSize          = 1
 	maxPoolSize          = 64
@@ -32,14 +41,18 @@ const (
 
 // Config holds the server's runtime configuration.
 type Config struct {
-	ListenAddr       string
-	SurrealURL       string
-	SurrealUsername  string
-	SurrealPassword  string
-	SurrealNamespace string
-	SurrealDatabase  string
-	PoolSize         int
-	BootstrapToken   string
+	ListenAddr        string
+	SurrealURL        string
+	SurrealUsername   string
+	SurrealPassword   string
+	SurrealNamespace  string
+	SurrealDatabase   string
+	PoolSize          int
+	BootstrapToken    string
+	EmbeddingProvider string
+	EmbeddingBaseURL  string
+	EmbeddingModel    string
+	EmbeddingAPIKey   string
 }
 
 // LoadEnv loads configuration from the process environment using Load.
@@ -55,10 +68,11 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		ListenAddr:       defaultListenAddr,
-		SurrealNamespace: defaultSurrealNamespace,
-		SurrealDatabase:  defaultSurrealDatabase,
-		PoolSize:         defaultPoolSize,
+		ListenAddr:        defaultListenAddr,
+		SurrealNamespace:  defaultSurrealNamespace,
+		SurrealDatabase:   defaultSurrealDatabase,
+		PoolSize:          defaultPoolSize,
+		EmbeddingProvider: defaultEmbeddingProvider,
 	}
 
 	if raw := getenv(EnvListenAddr); raw != "" {
@@ -125,7 +139,75 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	cfg.BootstrapToken = rawToken
 
+	if err := loadEmbeddingConfig(getenv, &cfg); err != nil {
+		return Config{}, err
+	}
+
 	return cfg, nil
+}
+
+func loadEmbeddingConfig(getenv func(string) string, cfg *Config) error {
+	provider := defaultEmbeddingProvider
+	if raw := strings.TrimSpace(getenv(EnvEmbeddingProvider)); raw != "" {
+		provider = strings.ToLower(raw)
+	}
+	switch provider {
+	case embeddingProviderNone:
+		for _, envName := range []string{EnvEmbeddingBaseURL, EnvEmbeddingModel, EnvEmbeddingAPIKey} {
+			if strings.TrimSpace(getenv(envName)) != "" {
+				return fmt.Errorf("config: %s is only valid with %s=%s", envName, EnvEmbeddingProvider, embeddingProviderOpenAICompat)
+			}
+		}
+		cfg.EmbeddingProvider = embeddingProviderNone
+		return nil
+	case embeddingProviderOpenAICompat:
+		baseURL := strings.TrimSpace(getenv(EnvEmbeddingBaseURL))
+		if baseURL == "" {
+			return fmt.Errorf("config: %s is required when %s=%s", EnvEmbeddingBaseURL, EnvEmbeddingProvider, embeddingProviderOpenAICompat)
+		}
+		if err := validateEmbeddingBaseURL(baseURL); err != nil {
+			return err
+		}
+		model := strings.TrimSpace(getenv(EnvEmbeddingModel))
+		if model == "" {
+			return fmt.Errorf("config: %s is required when %s=%s", EnvEmbeddingModel, EnvEmbeddingProvider, embeddingProviderOpenAICompat)
+		}
+		apiKey := getenv(EnvEmbeddingAPIKey)
+		if strings.TrimSpace(apiKey) == "" {
+			return fmt.Errorf("config: %s is required when %s=%s", EnvEmbeddingAPIKey, EnvEmbeddingProvider, embeddingProviderOpenAICompat)
+		}
+		cfg.EmbeddingProvider = embeddingProviderOpenAICompat
+		cfg.EmbeddingBaseURL = baseURL
+		cfg.EmbeddingModel = model
+		cfg.EmbeddingAPIKey = apiKey
+		return nil
+	default:
+		return fmt.Errorf("config: %s must be %s or %s", EnvEmbeddingProvider, embeddingProviderNone, embeddingProviderOpenAICompat)
+	}
+}
+
+func validateEmbeddingBaseURL(raw string) error {
+	if strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("config: %s must not include a query or fragment", EnvEmbeddingBaseURL)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("config: %s must be a valid http:// or https:// URL", EnvEmbeddingBaseURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("config: %s must use the http or https scheme", EnvEmbeddingBaseURL)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("config: %s must include a host", EnvEmbeddingBaseURL)
+	}
+	if u.User != nil {
+		return fmt.Errorf("config: %s must not include userinfo", EnvEmbeddingBaseURL)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("config: %s must not include a query or fragment", EnvEmbeddingBaseURL)
+	}
+	return nil
 }
 
 func requiredSecret(getenv func(string) string, envName, label string) (string, error) {

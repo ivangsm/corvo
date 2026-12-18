@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/ivangsm/corvo/internal/api"
-	"github.com/ivangsm/corvo/internal/auditview"
 	"github.com/ivangsm/corvo/internal/config"
 	"github.com/ivangsm/corvo/internal/contextpack"
+	"github.com/ivangsm/corvo/internal/embeddings"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/governance"
 	"github.com/ivangsm/corvo/internal/identity"
@@ -25,8 +25,9 @@ import (
 	"github.com/ivangsm/corvo/internal/memory"
 	"github.com/ivangsm/corvo/internal/retrieval"
 	"github.com/ivangsm/corvo/internal/store"
-	"github.com/ivangsm/corvo/internal/web"
+	"github.com/ivangsm/corvo/internal/webui"
 	"github.com/ivangsm/corvo/internal/work"
+	"github.com/ivangsm/corvo/internal/worker"
 )
 
 const (
@@ -37,6 +38,7 @@ const (
 	writeTimeout      = 30 * time.Second
 	idleTimeout       = 120 * time.Second
 	maxHeaderBytes    = 1 << 20
+	embeddingTimeout  = 30 * time.Second
 )
 
 func main() {
@@ -84,21 +86,71 @@ func run() error {
 	writer := events.NewWriter()
 	identitySvc := identity.New(st, writer)
 	memorySvc := memory.New(st, writer)
-	retrievalSvc := retrieval.New(st, writer, nil)
+	var embedder retrieval.Embedder
+	if cfg.EmbeddingProvider == "openai-compatible" {
+		emb, err := embeddings.NewOpenAICompatible(embeddings.Config{
+			BaseURL:    cfg.EmbeddingBaseURL,
+			Model:      cfg.EmbeddingModel,
+			APIKey:     cfg.EmbeddingAPIKey,
+			Dimensions: retrieval.VectorDimensions,
+			Timeout:    embeddingTimeout,
+		})
+		if err != nil {
+			return fmt.Errorf("configure embedding provider: %w", err)
+		}
+		embedder = emb
+	}
+	retrievalSvc := retrieval.New(st, writer, embedder)
 	workSvc := work.New(st, writer)
 	instructionsSvc := instructions.New(st, writer)
 	governanceSvc := governance.New(st, writer)
 	learningSvc := learning.New(st, writer)
 	contextSvc := contextpack.New(retrievalSvc, instructionsSvc, learningSvc)
-	webHandler := web.New(web.Deps{
-		Identity:   identitySvc,
-		Memory:     memorySvc,
-		Retrieval:  retrievalSvc,
-		Work:       workSvc,
-		Governance: governanceSvc,
-		Learning:   learningSvc,
-		Audit:      auditview.New(st),
+	spa, err := webui.New()
+	if err != nil {
+		return fmt.Errorf("initialize web UI: %w", err)
+	}
+
+	indexer, err := worker.New(worker.Config{
+		Store:     st,
+		Memory:    memorySvc,
+		Retrieval: retrievalSvc,
+		Logger:    logger,
 	})
+	if err != nil {
+		return fmt.Errorf("initialize memory indexer: %w", err)
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	workerCtx, cancelWorker := context.WithCancel(sigCtx)
+	defer cancelWorker()
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- indexer.Run(workerCtx)
+	}()
+	workerStopped := false
+	waitWorker := func() {
+		if workerStopped {
+			return
+		}
+		cancelWorker()
+		timer := time.NewTimer(shutdownTimeout)
+		defer timer.Stop()
+		select {
+		case workerErr := <-workerDone:
+			workerStopped = true
+			if workerErr != nil {
+				logger.Error("memory indexer stopped with error", "error", workerErr)
+			}
+		case <-timer.C:
+			workerStopped = true
+			logger.Error("memory indexer shutdown timed out")
+		}
+	}
+	defer waitWorker()
+
 	handler := api.New(api.Options{
 		Identity:       identitySvc,
 		Memory:         memorySvc,
@@ -112,7 +164,7 @@ func run() error {
 		BootstrapToken: cfg.BootstrapToken,
 		Logger:         logger,
 		Pinger:         st,
-		Web:            webHandler,
+		SPA:            spa,
 	})
 
 	// writeTimeout stays bounded for normal responses; long-lived SSE handlers
@@ -132,9 +184,6 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
 	}
-
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -157,6 +206,7 @@ func run() error {
 	}
 
 	logger.Info("corvod shutting down")
+	cancelWorker()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -166,5 +216,6 @@ func run() error {
 	if serveErr := <-errCh; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return fmt.Errorf("http server: %w", serveErr)
 	}
+	waitWorker()
 	return nil
 }

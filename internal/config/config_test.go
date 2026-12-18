@@ -63,14 +63,15 @@ func TestLoadValidCustom(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	want := Config{
-		ListenAddr:       "0.0.0.0:9090",
-		SurrealURL:       "wss://db.example.com:8000",
-		SurrealUsername:  "admin",
-		SurrealPassword:  "s3cr3t-password-value",
-		SurrealNamespace: "ns1",
-		SurrealDatabase:  "db1",
-		PoolSize:         64,
-		BootstrapToken:   strings.Repeat("x", 32),
+		ListenAddr:        "0.0.0.0:9090",
+		SurrealURL:        "wss://db.example.com:8000",
+		SurrealUsername:   "admin",
+		SurrealPassword:   "s3cr3t-password-value",
+		SurrealNamespace:  "ns1",
+		SurrealDatabase:   "db1",
+		PoolSize:          64,
+		BootstrapToken:    strings.Repeat("x", 32),
+		EmbeddingProvider: "none",
 	}
 	if cfg != want {
 		t.Errorf("Load = %+v, want %+v", cfg, want)
