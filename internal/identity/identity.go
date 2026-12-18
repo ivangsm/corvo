@@ -2,7 +2,9 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/auth"
@@ -10,6 +12,24 @@ import (
 	"github.com/ivangsm/corvo/internal/id"
 	"github.com/ivangsm/corvo/internal/store"
 )
+
+var errBootstrapLockRace = errors.New("identity: bootstrap lock transaction conflict")
+
+func isBootstrapLockRace(err error) bool {
+	if err == nil {
+		return false
+	}
+	if store.IsConflict(err) {
+		return true
+	}
+	text := strings.ToLower(err.Error())
+	for _, marker := range []string{"already exists", "already contains", "unique"} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
 
 const (
 	organizationProjection = `record::id(id) AS id, name,
@@ -29,8 +49,11 @@ const (
 
 // Bootstrap creates the first organization, its owner human principal, and an
 // initial API token in one transaction together with the audit and outbox
-// events. The synthetic audit actor is PrincipalID "bootstrap", Kind "system".
-// The service does not verify the bootstrap secret; the HTTP layer does.
+// events. Bootstrap is single-use: a fixed-id system_lock row is created in the
+// same transaction so concurrent or subsequent attempts return apperr.Conflict
+// without creating any organization, principal, token, or event. The synthetic
+// audit actor is PrincipalID "bootstrap", Kind "system". The service does not
+// verify the bootstrap secret; the HTTP layer does.
 func (s *Service) Bootstrap(ctx context.Context, meta events.Meta, in BootstrapInput) (BootstrapResult, error) {
 	orgName, err := cleanRequired("organization_name", in.OrganizationName, maxNameLength)
 	if err != nil {
@@ -46,7 +69,30 @@ func (s *Service) Bootstrap(ctx context.Context, meta events.Meta, in BootstrapI
 	}
 
 	var result BootstrapResult
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, "", func(tx *store.Tx) error {
+		lockRows, err := queryRowsTx(ctx, tx,
+			`SELECT record::id(id) AS id FROM system_lock WHERE id = type::record('system_lock', 'bootstrap') LIMIT 1;`, nil)
+		if err != nil {
+			return fmt.Errorf("identity: read bootstrap lock: %w", err)
+		}
+		if len(lockRows) > 0 {
+			return apperr.Conflict("bootstrap has already been completed")
+		}
+		orgRows, err := queryRowsTx(ctx, tx,
+			`SELECT record::id(id) AS id FROM organization LIMIT 1;`, nil)
+		if err != nil {
+			return fmt.Errorf("identity: check existing organizations: %w", err)
+		}
+		if len(orgRows) > 0 {
+			return apperr.Conflict("bootstrap has already been completed")
+		}
+		if err := tx.Exec(ctx, `CREATE system_lock SET id = 'bootstrap';`, nil); err != nil {
+			if isBootstrapLockRace(err) {
+				return errBootstrapLockRace
+			}
+			return fmt.Errorf("identity: acquire bootstrap lock: %w", err)
+		}
+
 		orgID, err := newID(id.PrefixOrganization)
 		if err != nil {
 			return err
@@ -69,8 +115,8 @@ func (s *Service) Bootstrap(ctx context.Context, meta events.Meta, in BootstrapI
 			map[string]any{"id": orgID, "name": orgName}); err != nil {
 			return fmt.Errorf("identity: create organization: %w", err)
 		}
-		orgRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+organizationProjection+` FROM organization WHERE record::id(id) = $id LIMIT 1;`,
+		orgRows, err = queryRowsTx(ctx, tx,
+			`SELECT `+organizationProjection+` FROM organization WHERE id = type::record('organization', $id) LIMIT 1;`,
 			map[string]any{"id": orgID})
 		if err != nil {
 			return fmt.Errorf("identity: read organization: %w", err)
@@ -96,7 +142,7 @@ func (s *Service) Bootstrap(ctx context.Context, meta events.Meta, in BootstrapI
 			return fmt.Errorf("identity: create owner principal: %w", err)
 		}
 		principalRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+principalProjection+` FROM principal WHERE record::id(id) = $id LIMIT 1;`,
+			`SELECT `+principalProjection+` FROM principal WHERE id = type::record('principal', $id) LIMIT 1;`,
 			map[string]any{"id": ownerID})
 		if err != nil {
 			return fmt.Errorf("identity: read owner principal: %w", err)
@@ -122,7 +168,7 @@ func (s *Service) Bootstrap(ctx context.Context, meta events.Meta, in BootstrapI
 			return fmt.Errorf("identity: create bootstrap token: %w", err)
 		}
 		tokenRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+tokenProjection+` FROM api_token WHERE record::id(id) = $id LIMIT 1;`,
+			`SELECT `+tokenProjection+` FROM api_token WHERE id = type::record('api_token', $id) LIMIT 1;`,
 			map[string]any{"id": tokenID})
 		if err != nil {
 			return fmt.Errorf("identity: read bootstrap token: %w", err)
@@ -185,7 +231,7 @@ func (s *Service) Bootstrap(ctx context.Context, meta events.Meta, in BootstrapI
 // and that the organization exists. The audit event is written to the new
 // workspace's chain (workspace:<id>).
 func (s *Service) CreateWorkspace(ctx context.Context, actor events.Actor, meta events.Meta, orgID, name string) (Workspace, error) {
-	if err := requireActorOrg(actor, orgID); err != nil {
+	if err := requireAdminActor(actor, orgID); err != nil {
 		return Workspace{}, err
 	}
 	cleanName, err := cleanRequired("name", name, maxNameLength)
@@ -194,7 +240,7 @@ func (s *Service) CreateWorkspace(ctx context.Context, actor events.Actor, meta 
 	}
 
 	var result Workspace
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		exists, err := orgExistsTx(ctx, tx, orgID)
 		if err != nil {
 			return fmt.Errorf("identity: check organization: %w", err)
@@ -212,7 +258,7 @@ func (s *Service) CreateWorkspace(ctx context.Context, actor events.Actor, meta 
 			return fmt.Errorf("identity: create workspace: %w", err)
 		}
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+workspaceProjection+` FROM workspace WHERE record::id(id) = $id LIMIT 1;`,
+			`SELECT `+workspaceProjection+` FROM workspace WHERE id = type::record('workspace', $id) LIMIT 1;`,
 			map[string]any{"id": wsID})
 		if err != nil {
 			return fmt.Errorf("identity: read workspace: %w", err)
@@ -266,7 +312,7 @@ func (s *Service) CreateWorkspace(ctx context.Context, actor events.Actor, meta 
 // CreateProject creates a project in workspaceID under orgID. description is
 // optional; blank descriptions are stored as NONE and returned as nil.
 func (s *Service) CreateProject(ctx context.Context, actor events.Actor, meta events.Meta, orgID, workspaceID, name, description string) (Project, error) {
-	if err := requireActorOrg(actor, orgID); err != nil {
+	if err := requireAdminActor(actor, orgID); err != nil {
 		return Project{}, err
 	}
 	cleanName, err := cleanRequired("name", name, maxNameLength)
@@ -279,7 +325,7 @@ func (s *Service) CreateProject(ctx context.Context, actor events.Actor, meta ev
 	}
 
 	var result Project
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		exists, err := orgExistsTx(ctx, tx, orgID)
 		if err != nil {
 			return fmt.Errorf("identity: check organization: %w", err)
@@ -288,7 +334,7 @@ func (s *Service) CreateProject(ctx context.Context, actor events.Actor, meta ev
 			return apperr.NotFound("organization not found")
 		}
 		wsRows, err := queryRowsTx(ctx, tx,
-			`SELECT record::id(id) AS id, org_id FROM workspace WHERE record::id(id) = $workspace_id LIMIT 1;`,
+			`SELECT record::id(id) AS id, org_id FROM workspace WHERE id = type::record('workspace', $workspace_id) LIMIT 1;`,
 			map[string]any{"workspace_id": workspaceID})
 		if err != nil {
 			return fmt.Errorf("identity: read workspace: %w", err)
@@ -314,7 +360,7 @@ func (s *Service) CreateProject(ctx context.Context, actor events.Actor, meta ev
 			return fmt.Errorf("identity: create project: %w", err)
 		}
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+projectProjection+` FROM project WHERE record::id(id) = $id LIMIT 1;`,
+			`SELECT `+projectProjection+` FROM project WHERE id = type::record('project', $id) LIMIT 1;`,
 			map[string]any{"id": projectID})
 		if err != nil {
 			return fmt.Errorf("identity: read project: %w", err)
@@ -371,16 +417,17 @@ func (s *Service) CreateProject(ctx context.Context, actor events.Actor, meta ev
 // ListProjects returns projects in orgID ordered by created_at ASC then id ASC.
 // If workspaceID is nonempty, it must exist in orgID and results are filtered
 // to that workspace. The returned slice is always non-nil.
-func (s *Service) ListProjects(ctx context.Context, actor events.Actor, orgID, workspaceID string) ([]Project, error) {
+func (s *Service) ListProjects(ctx context.Context, actor events.Actor, orgID, workspaceID string, limit ...int) ([]Project, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return nil, err
 	}
 	if s == nil || s.s == nil {
 		return nil, fmt.Errorf("identity: store is not configured")
 	}
+	maxResults := normalizeListLimitArg(limit)
 	if workspaceID != "" {
 		wsRows, err := queryRows(ctx, s.s,
-			`SELECT record::id(id) AS id, org_id FROM workspace WHERE record::id(id) = $workspace_id LIMIT 1;`,
+			`SELECT record::id(id) AS id, org_id FROM workspace WHERE id = type::record('workspace', $workspace_id) LIMIT 1;`,
 			map[string]any{"workspace_id": workspaceID})
 		if err != nil {
 			return nil, fmt.Errorf("identity: read workspace: %w", err)
@@ -391,8 +438,8 @@ func (s *Service) ListProjects(ctx context.Context, actor events.Actor, orgID, w
 		rows, err := queryRows(ctx, s.s,
 			`SELECT `+projectProjection+` FROM project
 				WHERE org_id = $org_id AND workspace_id = $workspace_id
-				ORDER BY created_at ASC, id ASC;`,
-			map[string]any{"org_id": orgID, "workspace_id": workspaceID})
+				ORDER BY created_at ASC, id ASC LIMIT $limit;`,
+			map[string]any{"org_id": orgID, "workspace_id": workspaceID, "limit": maxResults})
 		if err != nil {
 			return nil, fmt.Errorf("identity: list projects: %w", err)
 		}
@@ -402,8 +449,8 @@ func (s *Service) ListProjects(ctx context.Context, actor events.Actor, orgID, w
 	rows, err := queryRows(ctx, s.s,
 		`SELECT `+projectProjection+` FROM project
 			WHERE org_id = $org_id
-			ORDER BY created_at ASC, id ASC;`,
-		map[string]any{"org_id": orgID})
+			ORDER BY created_at ASC, id ASC LIMIT $limit;`,
+		map[string]any{"org_id": orgID, "limit": maxResults})
 	if err != nil {
 		return nil, fmt.Errorf("identity: list projects: %w", err)
 	}

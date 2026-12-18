@@ -30,13 +30,19 @@ func testSurrealURL() string {
 
 func requireTestServer(t *testing.T, rawURL string) {
 	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if strings.TrimSpace(os.Getenv("CORVO_TEST_REQUIRE_SURREAL")) == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		t.Skipf("invalid test SurrealDB URL %q", rawURL)
+		failOrSkip("invalid test SurrealDB URL %q", rawURL)
 	}
 	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
 	if err != nil {
-		t.Skipf("test SurrealDB server at %s is unreachable: %v", rawURL, err)
+		failOrSkip("test SurrealDB server at %s is unreachable: %v", rawURL, err)
 	}
 	_ = conn.Close()
 }
@@ -216,8 +222,11 @@ type fixture struct {
 	otherWSID      string
 	otherProj      string
 	human          events.Actor
+	reviewer       events.Actor
+	member         events.Actor
 	agent          events.Actor
 	otherActor     events.Actor
+	otherReviewer  events.Actor
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -239,8 +248,11 @@ func newFixture(t *testing.T) *fixture {
 		otherProj:      mustID(t, id.PrefixProject),
 	}
 	humanID := mustID(t, id.PrefixPrincipal)
+	reviewerID := mustID(t, id.PrefixPrincipal)
+	memberID := mustID(t, id.PrefixPrincipal)
 	agentID := mustID(t, id.PrefixPrincipal)
 	otherID := mustID(t, id.PrefixPrincipal)
+	otherReviewerID := mustID(t, id.PrefixPrincipal)
 
 	statements := []struct {
 		sql  string
@@ -257,15 +269,41 @@ func newFixture(t *testing.T) *fixture {
 			map[string]any{"id": f.ws2ProjectID, "org_id": f.orgID, "workspace_id": f.ws2ID}},
 		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Ada', role = 'owner';`,
 			map[string]any{"id": humanID, "org_id": f.orgID}},
+		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Grace', role = 'admin';`,
+			map[string]any{"id": reviewerID, "org_id": f.orgID}},
+		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Mia', role = 'member';`,
+			map[string]any{"id": memberID, "org_id": f.orgID}},
 		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'agent', display_name = 'Scout', role = 'agent';`,
 			map[string]any{"id": agentID, "org_id": f.orgID}},
+		{`CREATE task SET id = 'tsk_feedback_target', org_id = $org_id, workspace_id = $ws_id, project_id = $project_id,
+			workflow_id = 'wf_fixture', workflow_version = 1, title = 'Feedback target', status = 'todo',
+			priority = 0, attempts = 0, created_by = $human_id;`,
+			map[string]any{"org_id": f.orgID, "ws_id": f.wsID, "project_id": f.projectID, "human_id": humanID}},
+		{`CREATE task SET id = 'tsk_mistake_1', org_id = $org_id, workspace_id = $ws_id, project_id = $project_id,
+			workflow_id = 'wf_fixture', workflow_version = 1, title = 'Mistake target', status = 'todo',
+			priority = 0, attempts = 0, created_by = $human_id;`,
+			map[string]any{"org_id": f.orgID, "ws_id": f.wsID, "project_id": f.projectID, "human_id": humanID}},
+		{`CREATE task SET id = 'tsk_validation', org_id = $org_id, workspace_id = $ws_id, project_id = $project_id,
+			workflow_id = 'wf_fixture', workflow_version = 1, title = 'Validation target', status = 'todo',
+			priority = 0, attempts = 0, created_by = $human_id;`,
+			map[string]any{"org_id": f.orgID, "ws_id": f.wsID, "project_id": f.projectID, "human_id": humanID}},
+		{`CREATE task SET id = 'tsk_rollback', org_id = $org_id, workspace_id = $ws_id, project_id = $project_id,
+			workflow_id = 'wf_fixture', workflow_version = 1, title = 'Rollback target', status = 'todo',
+			priority = 0, attempts = 0, created_by = $human_id;`,
+			map[string]any{"org_id": f.orgID, "ws_id": f.wsID, "project_id": f.projectID, "human_id": humanID}},
+		{`CREATE task SET id = 'tsk_other_project_target', org_id = $org_id, workspace_id = $ws_id, project_id = $project_id,
+			workflow_id = 'wf_fixture', workflow_version = 1, title = 'Other project target', status = 'todo',
+			priority = 0, attempts = 0, created_by = $human_id;`,
+			map[string]any{"org_id": f.orgID, "ws_id": f.wsID, "project_id": f.otherProjectID, "human_id": humanID}},
 		{`CREATE organization SET id = $id, name = 'Other';`, map[string]any{"id": f.otherOrgID}},
 		{`CREATE workspace SET id = $id, org_id = $org_id, name = 'OtherWS';`,
 			map[string]any{"id": f.otherWSID, "org_id": f.otherOrgID}},
 		{`CREATE project SET id = $id, org_id = $org_id, workspace_id = $workspace_id, name = 'OtherProj';`,
 			map[string]any{"id": f.otherProj, "org_id": f.otherOrgID, "workspace_id": f.otherWSID}},
-		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Other', role = 'owner';`,
+		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Other', role = 'admin';`,
 			map[string]any{"id": otherID, "org_id": f.otherOrgID}},
+		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Other Reviewer', role = 'admin';`,
+			map[string]any{"id": otherReviewerID, "org_id": f.otherOrgID}},
 	}
 	for _, stmt := range statements {
 		if err := s.Exec(ctx, stmt.sql, stmt.vars); err != nil {
@@ -273,8 +311,11 @@ func newFixture(t *testing.T) *fixture {
 		}
 	}
 	f.human = events.Actor{PrincipalID: humanID, OrgID: f.orgID, Kind: "human", Role: "owner"}
+	f.reviewer = events.Actor{PrincipalID: reviewerID, OrgID: f.orgID, Kind: "human", Role: "admin"}
+	f.member = events.Actor{PrincipalID: memberID, OrgID: f.orgID, Kind: "human", Role: "member"}
 	f.agent = events.Actor{PrincipalID: agentID, OrgID: f.orgID, Kind: "agent", Role: "agent"}
-	f.otherActor = events.Actor{PrincipalID: otherID, OrgID: f.otherOrgID, Kind: "human", Role: "owner"}
+	f.otherActor = events.Actor{PrincipalID: otherID, OrgID: f.otherOrgID, Kind: "human", Role: "admin"}
+	f.otherReviewer = events.Actor{PrincipalID: otherReviewerID, OrgID: f.otherOrgID, Kind: "human", Role: "admin"}
 	return f
 }
 

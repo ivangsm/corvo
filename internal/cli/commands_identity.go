@@ -2,9 +2,11 @@ package cli
 
 import (
 	"flag"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/ivangsm/corvo/internal/agentmeta"
 	"github.com/ivangsm/corvo/internal/client"
 )
 
@@ -19,18 +21,21 @@ Checks API readiness (GET /readyz). Requires no token.
 `
 	bootstrapUsage = `Usage: corvo bootstrap --organization NAME --owner NAME --email EMAIL
 
-Provisions an organization and owner (can create additional organizations when CORVO_BOOTSTRAP_TOKEN is set).
+Provisions the initial organization and owner. Single-use: succeeds only once, when no organization exists yet.
 `
 	meUsage = `Usage: corvo me
 
 Returns the authenticated principal (GET /v1/me).
 `
-	workspacesUsage = `Usage: corvo workspaces <create> [flags]
+	workspacesUsage = `Usage: corvo workspaces <create|list> [flags]
 
 Subcommands:
   create --name NAME
+  list [--limit N]
 `
 	workspacesCreateUsage = `Usage: corvo workspaces create --name NAME
+`
+	workspacesListUsage = `Usage: corvo workspaces list [--limit N]
 `
 	projectsUsage = `Usage: corvo projects <create|list> [flags]
 
@@ -42,29 +47,68 @@ Subcommands:
 `
 	projectsListUsage = `Usage: corvo projects list [--workspace ID]
 `
-	principalsUsage = `Usage: corvo principals <create> [flags]
+	principalsUsage = `Usage: corvo principals <create|list> [flags]
 
 Subcommands:
   create --kind human|agent --name NAME [flags]
+  list [--limit N]
 `
 	principalsCreateUsage = `Usage: corvo principals create --kind human|agent --name NAME [--email EMAIL] [--role ROLE]
-       [--provider P] [--model M] [--execution-mode MODE]
-       [--reasoning-effort E] [--temperature F]
+       [--provider P] [--model M] [--model-version V] [--reasoning-mode R]
+       [--reasoning-effort E] [--temperature F] [--top-p F] [--harness H]
+       [--harness-version V] [--client-version V] [--prompt-template-id ID]
+       [--session-id ID] [--run-id ID] [--execution-mode MODE] [--metadata JSON]
 
 Agent-only flags: --provider (required for agent), --model (required for agent),
---execution-mode, --reasoning-effort, --temperature.
+and the optional metadata flags --model-version, --reasoning-mode,
+--reasoning-effort, --temperature [0,2], --top-p (0,1], --harness,
+--harness-version, --client-version, --prompt-template-id, --session-id,
+--run-id, --execution-mode, and --metadata (JSON object of string values).
 `
-	tokensUsage = `Usage: corvo tokens <issue|revoke> [flags]
+	principalsListUsage = `Usage: corvo principals list [--limit N]
+`
+	tokensUsage = `Usage: corvo tokens <issue|revoke|list> [flags]
 
 Subcommands:
   issue --principal ID --label LABEL [--expires-at RFC3339]
   revoke --token-id ID
+  list [--limit N]
 `
 	tokensIssueUsage = `Usage: corvo tokens issue --principal ID --label LABEL [--expires-at RFC3339]
 `
 	tokensRevokeUsage = `Usage: corvo tokens revoke --token-id ID
 `
+	tokensListUsage = `Usage: corvo tokens list [--limit N]
+`
 )
+
+func parseListLimit(usage string, fs *flag.FlagSet, limit int) (url.Values, error) {
+	params := url.Values{}
+	if !wasSet(fs, "limit") {
+		return params, nil
+	}
+	if err := parseIntFlagRange(usage, "limit", limit, 1, 200); err != nil {
+		return nil, err
+	}
+	params.Set("limit", itoa(limit))
+	return params, nil
+}
+
+func parseMetadataFlag(usage, raw string) (map[string]string, error) {
+	obj, err := parseJSONObjectFlag(usage, "metadata", raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(obj))
+	for key, value := range obj {
+		str, ok := value.(string)
+		if !ok {
+			return nil, usagef(usage, "--metadata values must be strings")
+		}
+		out[key] = str
+	}
+	return out, nil
+}
 
 func (r *runner) cmdHealth(args []string) error {
 	fs := flag.NewFlagSet("health", flag.ContinueOnError)
@@ -154,9 +198,32 @@ func (r *runner) dispatchWorkspaces(args []string) error {
 	switch sub {
 	case "create":
 		return r.cmdWorkspacesCreate(rest)
+	case "list":
+		return r.cmdWorkspacesList(rest)
 	default:
 		return &usageError{msg: "unknown workspaces subcommand " + sub, usage: workspacesUsage}
 	}
+}
+
+func (r *runner) cmdWorkspacesList(args []string) error {
+	fs := flag.NewFlagSet("workspaces list", flag.ContinueOnError)
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	if err := parseFlags(fs, args, workspacesListUsage); err != nil {
+		return err
+	}
+	params, err := parseListLimit(workspacesListUsage, fs, *limit)
+	if err != nil {
+		return err
+	}
+	cl, err := r.newAPIClient(true)
+	if err != nil {
+		return err
+	}
+	res, err := cl.ListWorkspaces(r.ctx, params)
+	if err != nil {
+		return err
+	}
+	return r.writeJSON(res)
 }
 
 func (r *runner) cmdWorkspacesCreate(args []string) error {
@@ -244,9 +311,32 @@ func (r *runner) dispatchPrincipals(args []string) error {
 	switch sub {
 	case "create":
 		return r.cmdPrincipalsCreate(rest)
+	case "list":
+		return r.cmdPrincipalsList(rest)
 	default:
 		return &usageError{msg: "unknown principals subcommand " + sub, usage: principalsUsage}
 	}
+}
+
+func (r *runner) cmdPrincipalsList(args []string) error {
+	fs := flag.NewFlagSet("principals list", flag.ContinueOnError)
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	if err := parseFlags(fs, args, principalsListUsage); err != nil {
+		return err
+	}
+	params, err := parseListLimit(principalsListUsage, fs, *limit)
+	if err != nil {
+		return err
+	}
+	cl, err := r.newAPIClient(true)
+	if err != nil {
+		return err
+	}
+	res, err := cl.ListPrincipals(r.ctx, params)
+	if err != nil {
+		return err
+	}
+	return r.writeJSON(res)
 }
 
 func (r *runner) cmdPrincipalsCreate(args []string) error {
@@ -257,9 +347,19 @@ func (r *runner) cmdPrincipalsCreate(args []string) error {
 	role := fs.String("role", "", "role")
 	provider := fs.String("provider", "", "agent provider")
 	model := fs.String("model", "", "agent model")
-	executionMode := fs.String("execution-mode", "", "agent execution mode")
+	modelVersion := fs.String("model-version", "", "agent model version")
+	reasoningMode := fs.String("reasoning-mode", "", "agent reasoning mode")
 	reasoningEffort := fs.String("reasoning-effort", "", "agent reasoning effort")
-	temperature := fs.Float64("temperature", 0, "agent temperature")
+	temperature := fs.Float64("temperature", 0, "agent temperature in [0, 2]")
+	topP := fs.Float64("top-p", 0, "agent top_p in (0, 1]")
+	harness := fs.String("harness", "", "agent harness name")
+	harnessVersion := fs.String("harness-version", "", "agent harness version")
+	clientVersion := fs.String("client-version", "", "agent client version")
+	promptTemplateID := fs.String("prompt-template-id", "", "agent prompt template ID")
+	sessionID := fs.String("session-id", "", "agent session ID")
+	runID := fs.String("run-id", "", "agent run ID")
+	executionMode := fs.String("execution-mode", "", "agent execution mode")
+	metadataRaw := fs.String("metadata", "", "metadata JSON object of string values")
 	if err := parseFlags(fs, args, principalsCreateUsage); err != nil {
 		return err
 	}
@@ -269,7 +369,11 @@ func (r *runner) cmdPrincipalsCreate(args []string) error {
 	if err := requireFlag(principalsCreateUsage, "name", *name); err != nil {
 		return err
 	}
-	agentFlags := []string{"provider", "model", "execution-mode", "reasoning-effort", "temperature"}
+	agentFlags := []string{
+		"provider", "model", "model-version", "reasoning-mode", "reasoning-effort",
+		"temperature", "top-p", "harness", "harness-version", "client-version",
+		"prompt-template-id", "session-id", "run-id", "execution-mode", "metadata",
+	}
 	switch *kind {
 	case "human":
 		for _, name := range agentFlags {
@@ -298,20 +402,74 @@ func (r *runner) cmdPrincipalsCreate(args []string) error {
 		body["role"] = *role
 	}
 	if *kind == "agent" {
-		params := map[string]any{
-			"provider": *provider,
-			"model":    *model,
+		params := agentmeta.AgentParameters{
+			Provider:         *provider,
+			Model:            *model,
+			ModelVersion:     *modelVersion,
+			ReasoningMode:    *reasoningMode,
+			ReasoningEffort:  *reasoningEffort,
+			Harness:          *harness,
+			HarnessVersion:   *harnessVersion,
+			ClientVersion:    *clientVersion,
+			PromptTemplateID: *promptTemplateID,
+			SessionID:        *sessionID,
+			RunID:            *runID,
 		}
 		if strings.TrimSpace(*executionMode) != "" {
-			params["execution_mode"] = *executionMode
-		}
-		if strings.TrimSpace(*reasoningEffort) != "" {
-			params["reasoning_effort"] = *reasoningEffort
+			params.ExecutionMode = agentmeta.ExecutionMode(*executionMode)
 		}
 		if wasSet(fs, "temperature") {
-			params["temperature"] = *temperature
+			value := *temperature
+			params.Temperature = &value
 		}
-		body["agent_parameters"] = params
+		if wasSet(fs, "top-p") {
+			value := *topP
+			params.TopP = &value
+		}
+		if wasSet(fs, "metadata") {
+			metadata, err := parseMetadataFlag(principalsCreateUsage, *metadataRaw)
+			if err != nil {
+				return err
+			}
+			params.Metadata = metadata
+		}
+		if err := params.Validate(); err != nil {
+			return usagef(principalsCreateUsage, "%v", err)
+		}
+		normalized := params.Normalize()
+		payload := map[string]any{
+			"provider": normalized.Provider,
+			"model":    normalized.Model,
+		}
+		optionalStrings := map[string]string{
+			"model_version":      normalized.ModelVersion,
+			"reasoning_mode":     normalized.ReasoningMode,
+			"reasoning_effort":   normalized.ReasoningEffort,
+			"harness":            normalized.Harness,
+			"harness_version":    normalized.HarnessVersion,
+			"client_version":     normalized.ClientVersion,
+			"prompt_template_id": normalized.PromptTemplateID,
+			"session_id":         normalized.SessionID,
+			"run_id":             normalized.RunID,
+		}
+		for key, value := range optionalStrings {
+			if value != "" {
+				payload[key] = value
+			}
+		}
+		if strings.TrimSpace(*executionMode) != "" {
+			payload["execution_mode"] = string(normalized.ExecutionMode)
+		}
+		if normalized.Temperature != nil {
+			payload["temperature"] = *normalized.Temperature
+		}
+		if normalized.TopP != nil {
+			payload["top_p"] = *normalized.TopP
+		}
+		if len(normalized.Metadata) > 0 {
+			payload["metadata"] = normalized.Metadata
+		}
+		body["agent_parameters"] = payload
 	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {
@@ -334,6 +492,8 @@ func (r *runner) dispatchTokens(args []string) error {
 		return r.cmdTokensIssue(rest)
 	case "revoke":
 		return r.cmdTokensRevoke(rest)
+	case "list":
+		return r.cmdTokensList(rest)
 	default:
 		return &usageError{msg: "unknown tokens subcommand " + sub, usage: tokensUsage}
 	}
@@ -393,4 +553,25 @@ func (r *runner) cmdTokensRevoke(args []string) error {
 		return err
 	}
 	return r.writeJSON(map[string]any{"revoked": true, "token_id": *tokenID})
+}
+
+func (r *runner) cmdTokensList(args []string) error {
+	fs := flag.NewFlagSet("tokens list", flag.ContinueOnError)
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	if err := parseFlags(fs, args, tokensListUsage); err != nil {
+		return err
+	}
+	params, err := parseListLimit(tokensListUsage, fs, *limit)
+	if err != nil {
+		return err
+	}
+	cl, err := r.newAPIClient(true)
+	if err != nil {
+		return err
+	}
+	res, err := cl.ListTokens(r.ctx, params)
+	if err != nil {
+		return err
+	}
+	return r.writeJSON(res)
 }

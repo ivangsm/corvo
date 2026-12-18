@@ -500,9 +500,44 @@ func TestDecodeList(t *testing.T) {
 	}
 }
 
+func TestListPrincipalsPreservesRootAgentProfiles(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"principals":[{"id":"prn_1","kind":"agent"}],"agent_profiles":[{"id":"agp_1","principal_id":"prn_1","provider":"p","model":"m"}]}`)
+	})
+	cl, err := New(Config{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := cl.ListPrincipals(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListPrincipals: %v", err)
+	}
+	if len(res.Principals) != 1 || len(res.AgentProfiles) != 1 || res.AgentProfiles[0]["principal_id"] != "prn_1" {
+		t.Fatalf("ListPrincipals = %+v, want root principals and agent_profiles", res)
+	}
+	empty, err := func() (ListPrincipalsResponse, error) {
+		srv2 := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"principals":null}`)
+		})
+		cl2, err := New(Config{BaseURL: srv2.URL})
+		if err != nil {
+			return ListPrincipalsResponse{}, err
+		}
+		return cl2.ListPrincipals(context.Background(), nil)
+	}()
+	if err != nil {
+		t.Fatalf("ListPrincipals null: %v", err)
+	}
+	if empty.Principals == nil || empty.AgentProfiles == nil {
+		t.Fatalf("ListPrincipals null = %+v, want non-nil slices", empty)
+	}
+}
+
 func TestAllEndpointRoutes(t *testing.T) {
 	expires := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
-	responseBody := `{"projects":[{"id":"one"}],"memories":[{"id":"one"}],"revisions":[{"id":"one"}],"tasks":[{"id":"one"}],"instructions":[{"id":"one"}],"conflicts":[{"id":"one"}],"confirmations":[{"id":"one"}],"events":[{"id":"one"}],"lessons":[{"id":"one"}]}`
+	responseBody := `{"workspaces":[{"id":"one"}],"projects":[{"id":"one"}],"principals":[{"id":"one"}],"agent_profiles":[{"id":"one"}],"tokens":[{"id":"one"}],"memories":[{"id":"one"}],"revisions":[{"id":"one"}],"tasks":[{"id":"one"}],"instructions":[{"id":"one"}],"conflicts":[{"id":"one"}],"confirmations":[{"id":"one"}],"events":[{"id":"one"}],"lessons":[{"id":"one"}]}`
 
 	type routeCase struct {
 		name       string
@@ -525,6 +560,10 @@ func TestAllEndpointRoutes(t *testing.T) {
 			_, err := c.CreateWorkspace(ctx, "WS")
 			return err
 		}},
+		{name: "ListWorkspaces", method: http.MethodGet, path: "/v1/workspaces", query: url.Values{"limit": {"10"}}, call: func(ctx context.Context, c *Client) error {
+			_, err := c.ListWorkspaces(ctx, url.Values{"limit": {"10"}})
+			return err
+		}},
 		{name: "CreateProject", method: http.MethodPost, path: "/v1/projects", call: func(ctx context.Context, c *Client) error {
 			_, err := c.CreateProject(ctx, "wsp_1", "P", "D")
 			return err
@@ -535,6 +574,14 @@ func TestAllEndpointRoutes(t *testing.T) {
 		}},
 		{name: "CreatePrincipal", method: http.MethodPost, path: "/v1/principals", call: func(ctx context.Context, c *Client) error {
 			_, err := c.CreatePrincipal(ctx, map[string]any{"kind": "human"})
+			return err
+		}},
+		{name: "ListPrincipals", method: http.MethodGet, path: "/v1/principals", query: url.Values{"limit": {"5"}}, call: func(ctx context.Context, c *Client) error {
+			_, err := c.ListPrincipals(ctx, url.Values{"limit": {"5"}})
+			return err
+		}},
+		{name: "ListTokens", method: http.MethodGet, path: "/v1/tokens", call: func(ctx context.Context, c *Client) error {
+			_, err := c.ListTokens(ctx, nil)
 			return err
 		}},
 		{name: "IssueToken", method: http.MethodPost, path: "/v1/principals/prn_1/tokens", call: func(ctx context.Context, c *Client) error {
@@ -687,6 +734,10 @@ func TestAllEndpointRoutes(t *testing.T) {
 			_, err := c.ListReviewQueue(ctx, url.Values{"project_id": {"prj_1"}})
 			return err
 		}},
+		{name: "ListPendingConfirmations", method: http.MethodGet, path: "/v1/confirmations/pending", query: url.Values{"project_id": {"prj_1"}, "limit": {"20"}}, call: func(ctx context.Context, c *Client) error {
+			_, err := c.ListPendingConfirmations(ctx, url.Values{"project_id": {"prj_1"}, "limit": {"20"}})
+			return err
+		}},
 		{name: "RecordCapture", method: http.MethodPost, path: "/v1/projects/prj_1/captures", call: func(ctx context.Context, c *Client) error {
 			_, err := c.RecordCapture(ctx, "prj_1", map[string]any{"source": "cli"})
 			return err
@@ -717,6 +768,10 @@ func TestAllEndpointRoutes(t *testing.T) {
 		}},
 		{name: "ListActiveLessons", method: http.MethodGet, path: "/v1/lessons/active", query: url.Values{"workspace_id": {"wsp_1"}}, call: func(ctx context.Context, c *Client) error {
 			_, err := c.ListActiveLessons(ctx, url.Values{"workspace_id": {"wsp_1"}})
+			return err
+		}},
+		{name: "ListProposedLessons", method: http.MethodGet, path: "/v1/lessons/proposed", query: url.Values{"project_id": {"prj_1"}}, call: func(ctx context.Context, c *Client) error {
+			_, err := c.ListProposedLessons(ctx, url.Values{"project_id": {"prj_1"}})
 			return err
 		}},
 		{name: "RetireLesson", method: http.MethodPost, path: "/v1/lessons/les_1/retire", call: func(ctx context.Context, c *Client) error {

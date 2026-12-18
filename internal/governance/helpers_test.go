@@ -30,13 +30,19 @@ func testSurrealURL() string {
 
 func requireTestServer(t *testing.T, rawURL string) {
 	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if strings.TrimSpace(os.Getenv("CORVO_TEST_REQUIRE_SURREAL")) == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		t.Skipf("invalid test SurrealDB URL %q", rawURL)
+		failOrSkip("invalid test SurrealDB URL %q", rawURL)
 	}
 	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
 	if err != nil {
-		t.Skipf("test SurrealDB server at %s is unreachable: %v", rawURL, err)
+		failOrSkip("test SurrealDB server at %s is unreachable: %v", rawURL, err)
 	}
 	_ = conn.Close()
 }
@@ -181,7 +187,10 @@ type fixture struct {
 	project2ID   string
 	project3ID   string
 	human        events.Actor
+	member       events.Actor
 	agent        events.Actor
+	autoAgent    events.Actor
+	unknownAgent events.Actor
 	reviewer     events.Actor
 	otherOrgID   string
 	otherWSID    string
@@ -209,6 +218,9 @@ func newFixturePool(t *testing.T, poolSize int) *fixture {
 	humanID := mustID(t, id.PrefixPrincipal)
 	agentID := mustID(t, id.PrefixPrincipal)
 	reviewerID := mustID(t, id.PrefixPrincipal)
+	memberID := mustID(t, id.PrefixPrincipal)
+	autoAgentID := mustID(t, id.PrefixPrincipal)
+	unknownAgentID := mustID(t, id.PrefixPrincipal)
 	otherID := mustID(t, id.PrefixPrincipal)
 	for _, stmt := range []struct {
 		sql  string
@@ -222,7 +234,14 @@ func newFixturePool(t *testing.T, poolSize int) *fixture {
 		{`CREATE project SET id = $id, org_id = $org_id, workspace_id = $workspace_id, name = 'Labs1';`, map[string]any{"id": f.project3ID, "org_id": f.orgID, "workspace_id": f.ws2ID}},
 		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Ada', role = 'owner';`, map[string]any{"id": humanID, "org_id": f.orgID}},
 		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'agent', display_name = 'Scout', role = 'agent';`, map[string]any{"id": agentID, "org_id": f.orgID}},
-		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Grace', role = 'reviewer';`, map[string]any{"id": reviewerID, "org_id": f.orgID}},
+		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Grace', role = 'admin';`, map[string]any{"id": reviewerID, "org_id": f.orgID}},
+		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Mia', role = 'member';`, map[string]any{"id": memberID, "org_id": f.orgID}},
+		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'agent', display_name = 'Auto Scout', role = 'agent';`, map[string]any{"id": autoAgentID, "org_id": f.orgID}},
+		{`CREATE principal SET id = $id, org_id = $org_id, kind = 'agent', display_name = 'Unknown Scout', role = 'agent';`, map[string]any{"id": unknownAgentID, "org_id": f.orgID}},
+		{`CREATE agent_profile SET id = $id, principal_id = $principal_id, org_id = $org_id, provider = 'test', model = 'test-model', execution_mode = 'turbo';`,
+			map[string]any{"id": mustID(t, id.PrefixAgentProfile), "principal_id": agentID, "org_id": f.orgID}},
+		{`CREATE agent_profile SET id = $id, principal_id = $principal_id, org_id = $org_id, provider = 'test', model = 'test-model', execution_mode = 'auto';`,
+			map[string]any{"id": mustID(t, id.PrefixAgentProfile), "principal_id": autoAgentID, "org_id": f.orgID}},
 		{`CREATE organization SET id = $id, name = 'Other';`, map[string]any{"id": f.otherOrgID}},
 		{`CREATE workspace SET id = $id, org_id = $org_id, name = 'OtherWS';`, map[string]any{"id": f.otherWSID, "org_id": f.otherOrgID}},
 		{`CREATE project SET id = $id, org_id = $org_id, workspace_id = $workspace_id, name = 'OtherProj';`, map[string]any{"id": f.otherProject, "org_id": f.otherOrgID, "workspace_id": f.otherWSID}},
@@ -234,7 +253,10 @@ func newFixturePool(t *testing.T, poolSize int) *fixture {
 	}
 	f.human = events.Actor{PrincipalID: humanID, OrgID: f.orgID, Kind: "human", Role: "owner"}
 	f.agent = events.Actor{PrincipalID: agentID, OrgID: f.orgID, Kind: "agent", Role: "agent"}
-	f.reviewer = events.Actor{PrincipalID: reviewerID, OrgID: f.orgID, Kind: "human", Role: "reviewer"}
+	f.member = events.Actor{PrincipalID: memberID, OrgID: f.orgID, Kind: "human", Role: "member"}
+	f.autoAgent = events.Actor{PrincipalID: autoAgentID, OrgID: f.orgID, Kind: "agent", Role: "agent"}
+	f.unknownAgent = events.Actor{PrincipalID: unknownAgentID, OrgID: f.orgID, Kind: "agent", Role: "agent"}
+	f.reviewer = events.Actor{PrincipalID: reviewerID, OrgID: f.orgID, Kind: "human", Role: "admin"}
 	f.otherActor = events.Actor{PrincipalID: otherID, OrgID: f.otherOrgID, Kind: "human", Role: "owner"}
 	return f
 }

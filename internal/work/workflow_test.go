@@ -106,7 +106,7 @@ func TestWorkflowCreateUpdateAndVersioning(t *testing.T) {
 			{From: "review", To: "done"},
 		},
 	}
-	wf2, err := f.svc.CreateOrUpdateWorkflow(ctx, f.agent, metaFor("wf_update"), f.orgID, "", f.projectID, "Updated", defV2)
+	wf2, err := f.svc.CreateOrUpdateWorkflow(ctx, f.human, metaFor("wf_update"), f.orgID, "", f.projectID, "Updated", defV2)
 	if err != nil {
 		t.Fatalf("CreateOrUpdateWorkflow update: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestWorkflowCreateUpdateAndVersioning(t *testing.T) {
 	if versionRows[0]["definition_json"] != stringValue(versionRows[0]["definition_json"]) || versionRows[0]["definition_json"] == versionRows[1]["definition_json"] {
 		t.Fatalf("workflow_version v1 was not retained immutably")
 	}
-	if v, _ := intValue(versionRows[1]["version"]); v != 2 || versionRows[1]["created_by"] != f.agent.PrincipalID {
+	if v, _ := intValue(versionRows[1]["version"]); v != 2 || versionRows[1]["created_by"] != f.human.PrincipalID {
 		t.Fatalf("workflow_version v2 mismatch: %#v", versionRows[1])
 	}
 	var retainedV1 WorkflowDefinition

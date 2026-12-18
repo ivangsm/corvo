@@ -9,9 +9,13 @@ import (
 
 func (h *Handler) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 	if sess, ok := h.currentSession(r); ok {
-		_ = sess
-		redirectSeeOther(w, "/panel")
-		return
+		if h.revalidateSession(r.Context(), sess) {
+			redirectSeeOther(w, "/panel")
+			return
+		}
+		h.sessions.delete(sess.ID)
+		h.tokenResults.deleteSession(sess.ID)
+		h.clearSessionCookie(w, r)
 	}
 	if h.deps.Identity == nil {
 		h.renderUnavailable(w, r, nil, "Identity")
@@ -61,7 +65,7 @@ func (h *Handler) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 		h.sessions.delete(oldSessionID)
 		h.tokenResults.deleteSession(oldSessionID)
 	}
-	setSessionCookie(w, r, sess.ID)
+	h.setSessionCookie(w, r, sess.ID)
 	redirectSeeOther(w, "/panel")
 }
 
@@ -75,6 +79,6 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	h.sessions.delete(sess.ID)
 	h.tokenResults.deleteSession(sess.ID)
-	clearSessionCookie(w, r)
+	h.clearSessionCookie(w, r)
 	redirectSeeOther(w, "/login")
 }

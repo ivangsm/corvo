@@ -33,8 +33,24 @@ export interface Principal {
   status: string
   created_at: string
   updated_at: string
-  agent_profile?: AgentProfile | null
-  profile?: AgentProfile | null
+}
+
+export interface AgentParameters {
+  provider: string
+  model: string
+  model_version?: string
+  reasoning_mode?: string
+  reasoning_effort?: string
+  temperature?: number
+  top_p?: number
+  harness?: string
+  harness_version?: string
+  client_version?: string
+  prompt_template_id?: string
+  session_id?: string
+  run_id?: string
+  execution_mode?: string
+  metadata?: Record<string, string>
 }
 
 export interface AgentProfile {
@@ -55,6 +71,11 @@ export interface AgentProfile {
   updated_at: string
 }
 
+export interface ListPrincipalsResponse {
+  principals: Principal[]
+  agent_profiles: AgentProfile[]
+}
+
 export interface TokenMetadata {
   id: string
   org_id: string
@@ -73,7 +94,8 @@ export interface IssuedToken {
   token: TokenMetadata
 }
 
-export interface MeResponse {
+export interface SessionResponse {
+  csrf_token: string
   principal: Principal
   agent_profile?: AgentProfile | null
   token: TokenMetadata

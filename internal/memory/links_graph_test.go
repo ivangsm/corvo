@@ -16,9 +16,9 @@ func TestStoreLinksPreserveReplaceClearAndSnapshot(t *testing.T) {
 
 	in := baseStoreInput(f, "links/key", "v1", "sha256:v1")
 	in.Links = []LinkInput{
-		{ToKind: "doc", ToRef: "design", Relation: "supports", Evidence: "EV1"},
-		{ToKind: "doc", ToRef: "design", Relation: "supports", Evidence: "EV2"},
-		{ToKind: "ticket", ToRef: "T-1", Relation: "custom:depends-on", Evidence: "EV3"},
+		{ToKind: " FILE ", ToRef: "design", Relation: "supports", Evidence: "EV1"},
+		{ToKind: "file", ToRef: "design", Relation: "supports", Evidence: "EV2"},
+		{ToKind: "artifact", ToRef: "T-1", Relation: "custom:depends-on", Evidence: "EV3"},
 	}
 	res1, err := svc.Store(ctx, f.Actor, metaFor("links_create"), in)
 	if err != nil {
@@ -27,9 +27,13 @@ func TestStoreLinksPreserveReplaceClearAndSnapshot(t *testing.T) {
 	if len(res1.Links) != 2 {
 		t.Fatalf("links after create = %d, want 2: %+v", len(res1.Links), res1.Links)
 	}
-	const expectedSnapshot1 = `[{"to_kind":"doc","to_ref":"design","relation":"supports","evidence":"EV2"},{"to_kind":"ticket","to_ref":"T-1","relation":"custom:depends-on","evidence":"EV3"}]`
+	const expectedSnapshot1 = `[{"to_kind":"artifact","to_ref":"T-1","relation":"custom:depends-on","evidence":"EV3"},{"to_kind":"file","to_ref":"design","relation":"supports","evidence":"EV2"}]`
 	if res1.Revision.LinksJSON == nil || *res1.Revision.LinksJSON != expectedSnapshot1 {
-		t.Fatalf("links_json = %v, want %s", res1.Revision.LinksJSON, expectedSnapshot1)
+		got := "<nil>"
+		if res1.Revision.LinksJSON != nil {
+			got = *res1.Revision.LinksJSON
+		}
+		t.Fatalf("links_json = %s, want %s", got, expectedSnapshot1)
 	}
 	for i, edge := range res1.Links {
 		if !edge.Active || edge.Source != memoryEdgeSource || edge.OrgID != f.OrgID || edge.ProjectID != f.ProjectID {
@@ -60,7 +64,7 @@ func TestStoreLinksPreserveReplaceClearAndSnapshot(t *testing.T) {
 
 	// An edge created through LinkEdge from the memory anchor is included by a nil update.
 	manualEdge, err := svc.LinkEdge(ctx, f.Actor, metaFor("manual_link"), f.OrgID, f.ProjectID,
-		AnchorRef{Kind: "memory", Ref: "links/key"}, AnchorRef{Kind: "issue", Ref: "9"},
+		AnchorRef{Kind: "memory", Ref: "links/key"}, AnchorRef{Kind: "SERVICE", Ref: "9"},
 		"relates_to", "manual evidence", "manual")
 	if err != nil {
 		t.Fatalf("LinkEdge from memory anchor: %v", err)
@@ -77,7 +81,7 @@ func TestStoreLinksPreserveReplaceClearAndSnapshot(t *testing.T) {
 	if len(res3.Links) != 3 {
 		t.Fatalf("links after preserving manual edge = %d, want 3", len(res3.Links))
 	}
-	const expectedSnapshot3 = `[{"to_kind":"doc","to_ref":"design","relation":"supports","evidence":"EV2"},{"to_kind":"issue","to_ref":"9","relation":"relates_to","evidence":"manual evidence"},{"to_kind":"ticket","to_ref":"T-1","relation":"custom:depends-on","evidence":"EV3"}]`
+	const expectedSnapshot3 = `[{"to_kind":"artifact","to_ref":"T-1","relation":"custom:depends-on","evidence":"EV3"},{"to_kind":"file","to_ref":"design","relation":"supports","evidence":"EV2"},{"to_kind":"service","to_ref":"9","relation":"relates_to","evidence":"manual evidence"}]`
 	if res3.Revision.LinksJSON == nil || *res3.Revision.LinksJSON != expectedSnapshot3 {
 		t.Fatalf("links_json after manual edge = %v, want %s", res3.Revision.LinksJSON, expectedSnapshot3)
 	}
@@ -87,8 +91,8 @@ func TestStoreLinksPreserveReplaceClearAndSnapshot(t *testing.T) {
 	in4 := baseStoreInput(f, "links/key", "v4", "sha256:v4")
 	in4.ExpectedParentHash = strPtr(res3.Memory.HeadHash)
 	in4.Links = []LinkInput{
-		{ToKind: "doc", ToRef: "design", Relation: "supports", Evidence: "EV2-updated"},
-		{ToKind: "spec", ToRef: "S-9", Relation: "derived_from", Evidence: "EV4"},
+		{ToKind: "file", ToRef: "design", Relation: "supports", Evidence: "EV2-updated"},
+		{ToKind: "symbol", ToRef: "S-9", Relation: "derived_from", Evidence: "EV4"},
 	}
 	res4, err := svc.Store(ctx, f.Actor, metaFor("links_replace"), in4)
 	if err != nil {
@@ -97,7 +101,7 @@ func TestStoreLinksPreserveReplaceClearAndSnapshot(t *testing.T) {
 	if len(res4.Links) != 2 {
 		t.Fatalf("replaced active links = %d, want 2", len(res4.Links))
 	}
-	const expectedSnapshot4 = `[{"to_kind":"doc","to_ref":"design","relation":"supports","evidence":"EV2-updated"},{"to_kind":"spec","to_ref":"S-9","relation":"derived_from","evidence":"EV4"}]`
+	const expectedSnapshot4 = `[{"to_kind":"file","to_ref":"design","relation":"supports","evidence":"EV2-updated"},{"to_kind":"symbol","to_ref":"S-9","relation":"derived_from","evidence":"EV4"}]`
 	if res4.Revision.LinksJSON == nil || *res4.Revision.LinksJSON != expectedSnapshot4 {
 		t.Fatalf("replaced links_json = %v, want %s", res4.Revision.LinksJSON, expectedSnapshot4)
 	}
@@ -176,7 +180,7 @@ func TestGraphLinkRetireAndTraverse(t *testing.T) {
 	a := AnchorRef{Kind: "task", Ref: "A"}
 	b := AnchorRef{Kind: "task", Ref: "B"}
 	c := AnchorRef{Kind: "task", Ref: "C"}
-	d := AnchorRef{Kind: "doc", Ref: "D"}
+	d := AnchorRef{Kind: "file", Ref: "D"}
 	e := AnchorRef{Kind: "task", Ref: "E"}
 
 	link := func(from, to AnchorRef, relation, evidence, source string) Edge {

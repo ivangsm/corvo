@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ivangsm/corvo/internal/apperr"
@@ -96,7 +97,7 @@ func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta ev
 	}
 
 	var result Lesson
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
 			return err
 		}
@@ -104,7 +105,7 @@ func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta ev
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx,
+		rows, err := queryRowsTx(ctx, tx,
 			`CREATE lesson_candidate SET
 				id = $id,
 				org_id = $org_id,
@@ -119,7 +120,7 @@ func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta ev
 				proposed_by = $proposed_by,
 				reviewed_by = NONE,
 				review_note = NONE,
-				expires_at = IF $has_expires THEN $expires_at ELSE NONE END;`,
+				expires_at = IF $has_expires THEN $expires_at ELSE NONE END RETURN AFTER;`,
 			map[string]any{
 				"id":               lessonID,
 				"org_id":           in.OrgID,
@@ -133,21 +134,14 @@ func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta ev
 				"proposed_by":      actor.PrincipalID,
 				"has_expires":      hasExpires,
 				"expires_at":       expiresValue,
-			}); err != nil {
-			return fmt.Errorf("learning: create lesson candidate: %w", err)
-		}
-
-		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+lessonProjection+` FROM lesson_candidate
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
-			map[string]any{"id": lessonID, "org_id": in.OrgID})
+			})
 		if err != nil {
-			return fmt.Errorf("learning: read lesson candidate: %w", err)
+			return fmt.Errorf("learning: create lesson candidate: %w", err)
 		}
 		if len(rows) != 1 {
 			return fmt.Errorf("learning: lesson candidate %s not found after create", lessonID)
 		}
-		lesson := decodeLesson(rows[0])
+		lesson := decodeLesson(store.NormalizeRow(rows[0]))
 
 		auditMeta := map[string]any{
 			"organization_id": in.OrgID,
@@ -200,7 +194,7 @@ func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta ev
 // stored as review_note (NONE when blank) and is never copied into audit or
 // outbox metadata.
 func (s *Service) ReviewLesson(ctx context.Context, actor events.Actor, meta events.Meta, in ReviewLessonInput) (Lesson, error) {
-	if err := requireActorOrg(actor, in.OrgID); err != nil {
+	if err := requireAdminActor(actor, in.OrgID); err != nil {
 		return Lesson{}, err
 	}
 	lessonID, err := cleanRequiredToken("lesson_id", in.LessonID, maxTokenLength)
@@ -226,13 +220,13 @@ func (s *Service) ReviewLesson(ctx context.Context, actor events.Actor, meta eve
 	}
 
 	var result Lesson
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		if err := validateOrgExists(ctx, tx, in.OrgID); err != nil {
 			return err
 		}
 		rows, err := queryRowsTx(ctx, tx,
 			`SELECT `+lessonProjection+` FROM lesson_candidate
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+				WHERE id = type::record('lesson_candidate', $id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"id": lessonID, "org_id": in.OrgID})
 		if err != nil {
 			return fmt.Errorf("learning: read lesson candidate: %w", err)
@@ -249,33 +243,30 @@ func (s *Service) ReviewLesson(ctx context.Context, actor events.Actor, meta eve
 		if existing.Status != "proposed" {
 			return apperr.Conflict(fmt.Sprintf("lesson cannot be reviewed from status %s", existing.Status))
 		}
-		if err := tx.Exec(ctx,
+		if strings.EqualFold(strings.TrimSpace(actor.PrincipalID), strings.TrimSpace(existing.ProposedBy)) {
+			return apperr.Forbidden("lesson proposer cannot review their own lesson")
+		}
+		updatedRows, err := queryRowsTx(ctx, tx,
 			`UPDATE lesson_candidate SET
 				status = $status,
 				reviewed_by = $reviewed_by,
 				review_note = IF $review_note = '' THEN NONE ELSE $review_note END,
 				updated_at = time::now()
-			WHERE record::id(id) = $id AND org_id = $org_id;`,
+			WHERE id = type::record('lesson_candidate', $id) AND org_id = $org_id RETURN AFTER;`,
 			map[string]any{
 				"id":          lessonID,
 				"org_id":      in.OrgID,
 				"status":      newStatus,
 				"reviewed_by": actor.PrincipalID,
 				"review_note": note,
-			}); err != nil {
-			return fmt.Errorf("learning: review lesson candidate: %w", err)
-		}
-		updatedRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+lessonProjection+` FROM lesson_candidate
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
-			map[string]any{"id": lessonID, "org_id": in.OrgID})
+			})
 		if err != nil {
-			return fmt.Errorf("learning: read reviewed lesson candidate: %w", err)
+			return fmt.Errorf("learning: review lesson candidate: %w", err)
 		}
 		if len(updatedRows) != 1 {
 			return fmt.Errorf("learning: lesson candidate %s not found after review", lessonID)
 		}
-		updated := decodeLesson(updatedRows[0])
+		updated := decodeLesson(store.NormalizeRow(updatedRows[0]))
 
 		auditMeta := map[string]any{
 			"organization_id": in.OrgID,
@@ -328,6 +319,16 @@ func (s *Service) ReviewLesson(ctx context.Context, actor events.Actor, meta eve
 // (project, workspace, org), then created_at ASC, then id ASC. The returned
 // slice is always non-nil.
 func (s *Service) ListActiveLessons(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string) ([]Lesson, error) {
+	return s.listActiveLessons(ctx, actor, orgID, workspaceID, projectID, defaultListLimit)
+}
+
+// ListActiveLessonsWithLimit is ListActiveLessons with an explicit bounded
+// result limit (default 200, capped at 200).
+func (s *Service) ListActiveLessonsWithLimit(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string, limit int) ([]Lesson, error) {
+	return s.listActiveLessons(ctx, actor, orgID, workspaceID, projectID, normalizeListLimitArg([]int{limit}))
+}
+
+func (s *Service) listActiveLessons(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string, limit int) ([]Lesson, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return nil, err
 	}
@@ -355,11 +356,13 @@ func (s *Service) ListActiveLessons(ctx context.Context, actor events.Actor, org
 				scope = 'org'
 				OR (scope = 'workspace' AND $workspace_id != '' AND workspace_id = $workspace_id)
 				OR (scope = 'project' AND $project_id != '' AND project_id = $project_id)
-			);`,
+			)
+			LIMIT $limit;`,
 		map[string]any{
 			"org_id":       orgID,
 			"workspace_id": cleanWorkspaceID,
 			"project_id":   cleanProjectID,
+			"limit":        limit,
 		})
 	if err != nil {
 		return nil, fmt.Errorf("learning: list active lessons: %w", err)
@@ -385,8 +388,8 @@ func (s *Service) ListActiveLessons(ctx context.Context, actor events.Actor, org
 // ordered by created_at ASC then id ASC. When projectID is nonblank it must
 // belong to orgID and results are restricted to lessons scoped to that project;
 // blank returns all proposed lessons in the organization. The returned slice is
-// always non-nil.
-func (s *Service) ListProposedLessons(ctx context.Context, actor events.Actor, orgID, projectID string) ([]Lesson, error) {
+// always non-nil. An optional limit defaults to 200 and is capped at 200.
+func (s *Service) ListProposedLessons(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]Lesson, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return nil, err
 	}
@@ -403,7 +406,7 @@ func (s *Service) ListProposedLessons(ctx context.Context, actor events.Actor, o
 	}
 	query := `SELECT ` + lessonProjection + ` FROM lesson_candidate
 		WHERE org_id = $org_id AND status = 'proposed'`
-	vars := map[string]any{"org_id": orgID}
+	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
 	if cleanProjectID != "" {
 		if _, err := validateProjectBelongsToOrg(ctx, st, orgID, cleanProjectID); err != nil {
 			return nil, err
@@ -411,7 +414,7 @@ func (s *Service) ListProposedLessons(ctx context.Context, actor events.Actor, o
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = cleanProjectID
 	}
-	query += ` ORDER BY created_at ASC, id ASC;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
 	rows, err := queryRows(ctx, st, query, vars)
 	if err != nil {
 		return nil, fmt.Errorf("learning: list proposed lessons: %w", err)
@@ -448,13 +451,13 @@ func (s *Service) RetireLesson(ctx context.Context, actor events.Actor, meta eve
 	}
 
 	var result Lesson
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		if err := validateOrgExists(ctx, tx, orgID); err != nil {
 			return err
 		}
 		rows, err := queryRowsTx(ctx, tx,
 			`SELECT `+lessonProjection+` FROM lesson_candidate
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+				WHERE id = type::record('lesson_candidate', $id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"id": cleanLessonID, "org_id": orgID})
 		if err != nil {
 			return fmt.Errorf("learning: read lesson candidate: %w", err)
@@ -471,32 +474,26 @@ func (s *Service) RetireLesson(ctx context.Context, actor events.Actor, meta eve
 		if existing.Status != "active" {
 			return apperr.Conflict(fmt.Sprintf("lesson cannot be retired from status %s", existing.Status))
 		}
-		if err := tx.Exec(ctx,
+		updatedRows, err := queryRowsTx(ctx, tx,
 			`UPDATE lesson_candidate SET
 				status = 'retired',
 				reviewed_by = $reviewed_by,
 				review_note = IF $review_note = '' THEN NONE ELSE $review_note END,
 				updated_at = time::now()
-			WHERE record::id(id) = $id AND org_id = $org_id;`,
+			WHERE id = type::record('lesson_candidate', $id) AND org_id = $org_id RETURN AFTER;`,
 			map[string]any{
 				"id":          cleanLessonID,
 				"org_id":      orgID,
 				"reviewed_by": actor.PrincipalID,
 				"review_note": cleanNote,
-			}); err != nil {
-			return fmt.Errorf("learning: retire lesson candidate: %w", err)
-		}
-		updatedRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+lessonProjection+` FROM lesson_candidate
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
-			map[string]any{"id": cleanLessonID, "org_id": orgID})
+			})
 		if err != nil {
-			return fmt.Errorf("learning: read retired lesson candidate: %w", err)
+			return fmt.Errorf("learning: retire lesson candidate: %w", err)
 		}
 		if len(updatedRows) != 1 {
 			return fmt.Errorf("learning: lesson candidate %s not found after retire", cleanLessonID)
 		}
-		updated := decodeLesson(updatedRows[0])
+		updated := decodeLesson(store.NormalizeRow(updatedRows[0]))
 
 		auditMeta := map[string]any{
 			"organization_id": orgID,

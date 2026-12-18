@@ -24,7 +24,7 @@ func TestCrossOrgScopeIsolationOnPagesAndActions(t *testing.T) {
 	conflict2 := env.openConflict(org2, org2.Owner, "instruction")
 	awaiting1 := env.requestAction(org1, org1.Owner, "file.delete", "interactive")
 	awaiting2 := env.requestAction(org2, org2.Owner, "file.delete", "interactive")
-	review2 := env.requestAction(org2, org2.Owner, "cache.purge", "turbo")
+	review2 := env.requestAction(org2, env.createTurboAgent(org2, "Org2 Turbo"), "cache.purge", "turbo")
 	lesson1 := env.proposeLesson(org1, "Alpha Lesson")
 	lesson2 := env.proposeLesson(org2, "Beta Lesson")
 

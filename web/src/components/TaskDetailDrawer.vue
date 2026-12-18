@@ -316,8 +316,13 @@ async function recordHandoff() {
     localError('Lease ID is required to record a handoff.')
     return
   }
-  if (!handoffOutcome.value) {
+  const outcome = handoffOutcome.value.trim()
+  if (!outcome) {
     localError('Outcome is required.')
+    return
+  }
+  if (Array.from(outcome).length > 50) {
+    localError('Outcome must be at most 50 characters.')
     return
   }
   if (!summary) {
@@ -336,7 +341,7 @@ async function recordHandoff() {
   const target = handoffToStatus.value
   const body: Record<string, unknown> = {
     lease_id: leaseId,
-    outcome: handoffOutcome.value,
+    outcome,
     summary,
     evidence: evidenceLines,
     complete: completing,
@@ -752,10 +757,21 @@ function openTask(id: string) {
             </div>
             <div>
               <label for="drawer-handoff-outcome" class="label">Outcome</label>
-              <select id="drawer-handoff-outcome" v-model="handoffOutcome" class="input input-sm" :disabled="busy">
-                <option value="PASS">PASS</option>
-                <option value="FAIL">FAIL</option>
-              </select>
+              <input
+                id="drawer-handoff-outcome"
+                v-model="handoffOutcome"
+                type="text"
+                class="input input-sm"
+                list="drawer-handoff-outcome-options"
+                maxlength="50"
+                placeholder="PASS"
+                autocomplete="off"
+                :disabled="busy"
+              />
+              <datalist id="drawer-handoff-outcome-options">
+                <option value="PASS"></option>
+                <option value="FAIL"></option>
+              </datalist>
             </div>
           </div>
           <div>

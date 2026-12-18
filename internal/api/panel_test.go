@@ -29,8 +29,9 @@ func TestPanelListEndpoints(t *testing.T) {
 		"kind":         "agent",
 		"display_name": "Panel Agent",
 		"agent_parameters": map[string]any{
-			"provider": "test",
-			"model":    "test-model",
+			"provider":       "test",
+			"model":          "test-model",
+			"execution_mode": "turbo",
 		},
 	}), http.StatusCreated).Principal
 	agentIssued := decodeBodyAt[identity.IssuedToken](t, env.doWithToken(http.MethodPost, "/v1/principals/"+agentPrincipal.ID+"/tokens", fx.Token, map[string]any{
@@ -222,15 +223,15 @@ func TestPanelListEndpoints(t *testing.T) {
 			"execution_mode": "interactive",
 		}), http.StatusCreated)
 		// Recorded-for-review (turbo) confirmations must not appear in pending.
-		decodeBodyAt[governance.ConfirmationRecord](t, env.doWithToken(http.MethodPost, "/v1/confirmations", fx.Token, map[string]any{
+		decodeBodyAt[governance.ConfirmationRecord](t, env.doWithToken(http.MethodPost, "/v1/confirmations", agentIssued.Plain, map[string]any{
 			"project_id":     fx.Project.ID,
 			"action_type":    "drop_table",
 			"action_digest":  "sha256:turbo-review",
 			"target_type":    "table",
 			"target_id":      "sessions",
 			"target_version": "1",
-			"execution_mode": "turbo",
-			"mode_source":    "verified",
+			"execution_mode": "interactive",
+			"mode_source":    "declared",
 		}), http.StatusCreated)
 		decodeBodyAt[governance.ConfirmationRecord](t, env.doWithToken(http.MethodPost, "/v1/confirmations", fxB.Token, map[string]any{
 			"project_id":     fxB.Project.ID,
@@ -297,7 +298,8 @@ func TestPanelListEndpoints(t *testing.T) {
 		rejectedA = decodeBodyAt[learning.Lesson](t, env.doWithToken(http.MethodPost, "/v1/projects/"+fx.Project.ID+"/lessons", fx.Token, map[string]any{
 			"title": "Alpha rejected", "rule": "r3", "condition": "c3", "evidence": []string{"e3"},
 		}), http.StatusCreated)
-		decodeBodyAt[learning.Lesson](t, env.doWithToken(http.MethodPost, "/v1/lessons/"+rejectedA.ID+"/review", fx.Token, map[string]any{
+		_, panelReviewerToken := env.createHumanTokenWithRole(fx.Token, "Panel Reviewer", "admin")
+		decodeBodyAt[learning.Lesson](t, env.doWithToken(http.MethodPost, "/v1/lessons/"+rejectedA.ID+"/review", panelReviewerToken, map[string]any{
 			"decision": "reject", "note": "not useful",
 		}), http.StatusOK)
 		betaLesson := decodeBodyAt[learning.Lesson](t, env.doWithToken(http.MethodPost, "/v1/projects/"+fxB.Project.ID+"/lessons", fxB.Token, map[string]any{
@@ -347,7 +349,8 @@ func TestPanelListEndpoints(t *testing.T) {
 		foreignReverse := env.doWithToken(http.MethodGet, "/v1/lessons/proposed?project_id="+fx.Project.ID, fxB.Token, nil)
 		assertError(t, foreignReverse, http.StatusNotFound, "not_found", "")
 
-		decodeBodyAt[learning.Lesson](t, env.doWithToken(http.MethodPost, "/v1/lessons/"+betaLesson.ID+"/review", fxB.Token, map[string]any{
+		_, betaReviewerToken := env.createHumanTokenWithRole(fxB.Token, "Beta Panel Reviewer", "admin")
+		decodeBodyAt[learning.Lesson](t, env.doWithToken(http.MethodPost, "/v1/lessons/"+betaLesson.ID+"/review", betaReviewerToken, map[string]any{
 			"decision": "reject", "note": "none",
 		}), http.StatusOK)
 		emptyRec := env.doWithToken(http.MethodGet, "/v1/lessons/proposed", fxB.Token, nil)
@@ -363,7 +366,7 @@ func TestPanelListEndpoints(t *testing.T) {
 		}{
 			{"/v1/workspaces?foo=bar", fx.Token},
 			{"/v1/principals?workspace_id=" + fx.Workspace.ID, fx.Token},
-			{"/v1/tokens?limit=10", fx.Token},
+			{"/v1/tokens?limit=0", fx.Token},
 			{"/v1/confirmations/pending?foo=bar", fx.Token},
 			{"/v1/confirmations/pending?project_id=%zz", fx.Token},
 			{"/v1/confirmations/pending?project_id=a&project_id=b", fx.Token},

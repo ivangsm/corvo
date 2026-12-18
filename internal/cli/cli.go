@@ -31,14 +31,13 @@ Commands:
   doctor
   health
   ready
+  backup
   bootstrap --organization NAME --owner NAME --email EMAIL
   me
-  workspaces create --name NAME
-  projects create --workspace ID --name NAME [--description TEXT]
-  projects list [--workspace ID]
-  principals create --kind human|agent --name NAME [flags]
-  tokens issue --principal ID --label LABEL [--expires-at RFC3339]
-  tokens revoke --token-id ID
+  workspaces create|list
+  projects create|list
+  principals create|list
+  tokens issue|revoke|list
   memories put|get|list|history|archive|restore|index
   graph link|traverse|unlink
   search --project ID --query Q [--limit N] [--mode hybrid|lexical|vector]
@@ -52,11 +51,11 @@ Commands:
   stats --project ID
   instructions create|update|effective|ack
   conflicts open|resolve|list
-  confirmations request|decide|review|queue
+  confirmations request|decide|review|queue|pending
   captures record|list
   feedback record
   mistakes record|status
-  lessons propose|review|active|retire
+  lessons propose|review|active|retire|proposed
 
 Environment:
   CORVO_URL              API base URL (default http://127.0.0.1:8080)
@@ -189,6 +188,8 @@ func (r *runner) dispatch(args []string) error {
 		return r.cmdBootstrap(rest)
 	case "me":
 		return r.cmdMe(rest)
+	case "backup":
+		return r.cmdBackup(rest)
 	case "workspaces":
 		return r.dispatchWorkspaces(rest)
 	case "projects":

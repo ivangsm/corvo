@@ -14,7 +14,9 @@ package contextpack
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/ivangsm/corvo/internal/apperr"
@@ -197,19 +199,63 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 		return Bundle{}, err
 	}
 
-	// 1. Instructions.
-	if s.instructions == nil {
-		bundle.Warnings = append(bundle.Warnings, "contextpack: instructions dependency is not configured; instruction listing skipped")
-		bundle.Degraded = true
-	} else {
-		items, err := s.instructions.ListEffective(ctx, actor, orgID, workspaceID, projectID)
-		if err != nil {
-			return Bundle{}, err
+	// Instructions and lessons are independent reads: fetch them concurrently,
+	// cancel sibling work on the first error, and still apply the deterministic
+	// instruction-then-lesson budget precedence below. Memory retrieval stays
+	// dependent on the remaining budget after both are accounted for.
+	var (
+		instrItems  []instructions.EffectiveInstruction
+		lessonItems []learning.Lesson
+		instrErr    error
+		lessonErr   error
+	)
+	instrMissing := s.instructions == nil
+	lessonMissing := s.lessons == nil
+	if !instrMissing || !lessonMissing {
+		childCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		if !instrMissing {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				instrItems, instrErr = s.instructions.ListEffective(childCtx, actor, orgID, workspaceID, projectID)
+				if instrErr != nil {
+					cancel()
+				}
+			}()
 		}
+		if !lessonMissing {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				lessonItems, lessonErr = s.lessons.ListActiveLessons(childCtx, actor, orgID, workspaceID, projectID)
+				if lessonErr != nil {
+					cancel()
+				}
+			}()
+		}
+		wg.Wait()
+		cancel()
 		if err := ctx.Err(); err != nil {
 			return Bundle{}, err
 		}
-		for _, item := range items {
+		if instrErr != nil {
+			if errors.Is(instrErr, context.Canceled) && lessonErr != nil && !errors.Is(lessonErr, context.Canceled) {
+				return Bundle{}, lessonErr
+			}
+			return Bundle{}, instrErr
+		}
+		if lessonErr != nil {
+			return Bundle{}, lessonErr
+		}
+	}
+
+	// 1. Instructions.
+	if instrMissing {
+		bundle.Warnings = append(bundle.Warnings, "contextpack: instructions dependency is not configured; instruction listing skipped")
+		bundle.Degraded = true
+	} else {
+		for _, item := range instrItems {
 			cost := EstimateTokens(item.Instruction.Title) + EstimateTokens(item.Instruction.Body)
 			if cost > totalTokens-bundle.UsedTokens {
 				bundle.OmittedInstructions++
@@ -224,18 +270,11 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 	if err := ctx.Err(); err != nil {
 		return Bundle{}, err
 	}
-	if s.lessons == nil {
+	if lessonMissing {
 		bundle.Warnings = append(bundle.Warnings, "contextpack: lessons dependency is not configured; lesson listing skipped")
 		bundle.Degraded = true
 	} else {
-		items, err := s.lessons.ListActiveLessons(ctx, actor, orgID, workspaceID, projectID)
-		if err != nil {
-			return Bundle{}, err
-		}
-		if err := ctx.Err(); err != nil {
-			return Bundle{}, err
-		}
-		for _, item := range items {
+		for _, item := range lessonItems {
 			cost := EstimateTokens(item.Title) + EstimateTokens(item.Rule) + EstimateTokens(item.Condition)
 			if cost > totalTokens-bundle.UsedTokens {
 				bundle.OmittedLessons++
@@ -251,6 +290,9 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 		return Bundle{}, err
 	}
 	if strings.TrimSpace(query) == "" {
+		bundle.Truncated = bundle.OmittedInstructions > 0 ||
+			bundle.OmittedLessons > 0 ||
+			bundle.OmittedCitations > 0
 		return bundle, nil
 	}
 	if s.retriever == nil {
@@ -260,6 +302,11 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 	}
 
 	remaining := totalTokens - bundle.UsedTokens
+	if remaining <= 0 {
+		bundle.Warnings = append(bundle.Warnings, "contextpack: no token budget remaining for memory retrieval; memory retrieval skipped")
+		bundle.Truncated = true
+		return bundle, nil
+	}
 	limit := max(minRetrievalLimit, maxSnippets*2)
 	if limit > retrievalMaxLimit {
 		limit = retrievalMaxLimit

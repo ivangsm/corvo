@@ -69,6 +69,12 @@ func (c *Client) CreateWorkspace(ctx context.Context, name string) (map[string]a
 	return out, err
 }
 
+// ListWorkspaces calls GET /v1/workspaces with optional query parameters
+// (limit).
+func (c *Client) ListWorkspaces(ctx context.Context, params url.Values) ([]map[string]any, error) {
+	return c.getList(ctx, "/v1/workspaces", nonEmpty(params), "workspaces")
+}
+
 // CreateProject calls POST /v1/projects.
 func (c *Client) CreateProject(ctx context.Context, workspaceID, name, description string) (map[string]any, error) {
 	body := map[string]any{
@@ -99,6 +105,30 @@ func (c *Client) CreatePrincipal(ctx context.Context, body map[string]any) (map[
 	return out, err
 }
 
+// ListPrincipalsResponse is the GET /v1/principals envelope: principals are at
+// the root alongside their agent_profiles.
+type ListPrincipalsResponse struct {
+	Principals    []map[string]any `json:"principals"`
+	AgentProfiles []map[string]any `json:"agent_profiles"`
+}
+
+// ListPrincipals calls GET /v1/principals with optional query parameters
+// (limit) and preserves the root agent_profiles collection.
+func (c *Client) ListPrincipals(ctx context.Context, params url.Values) (ListPrincipalsResponse, error) {
+	var out ListPrincipalsResponse
+	_, err := c.requestJSON(ctx, http.MethodGet, "/v1/principals", nonEmpty(params), nil, &out)
+	if err != nil {
+		return ListPrincipalsResponse{}, err
+	}
+	if out.Principals == nil {
+		out.Principals = []map[string]any{}
+	}
+	if out.AgentProfiles == nil {
+		out.AgentProfiles = []map[string]any{}
+	}
+	return out, nil
+}
+
 // IssueToken calls POST /v1/principals/{principal_id}/tokens.
 func (c *Client) IssueToken(ctx context.Context, principalID, label string, expiresAt *time.Time) (map[string]any, error) {
 	body := map[string]any{"label": label}
@@ -114,6 +144,11 @@ func (c *Client) IssueToken(ctx context.Context, principalID, label string, expi
 func (c *Client) RevokeToken(ctx context.Context, tokenID string) error {
 	_, err := c.requestJSON(ctx, http.MethodDelete, "/v1/tokens/"+seg(tokenID), nil, nil, nil)
 	return err
+}
+
+// ListTokens calls GET /v1/tokens with optional query parameters (limit).
+func (c *Client) ListTokens(ctx context.Context, params url.Values) ([]map[string]any, error) {
+	return c.getList(ctx, "/v1/tokens", nonEmpty(params), "tokens")
 }
 
 // StoreMemory calls POST /v1/projects/{project_id}/memories and returns the
@@ -364,6 +399,12 @@ func (c *Client) ListReviewQueue(ctx context.Context, params url.Values) ([]map[
 	return c.getList(ctx, "/v1/confirmations/review-queue", nonEmpty(params), "confirmations")
 }
 
+// ListPendingConfirmations calls GET /v1/confirmations/pending with optional
+// query parameters (project_id, limit).
+func (c *Client) ListPendingConfirmations(ctx context.Context, params url.Values) ([]map[string]any, error) {
+	return c.getList(ctx, "/v1/confirmations/pending", nonEmpty(params), "confirmations")
+}
+
 // RecordCapture calls POST /v1/projects/{project_id}/captures.
 func (c *Client) RecordCapture(ctx context.Context, projectID string, body map[string]any) (map[string]any, error) {
 	var out map[string]any
@@ -417,6 +458,12 @@ func (c *Client) ListActiveLessons(ctx context.Context, params url.Values) ([]ma
 	return c.getList(ctx, "/v1/lessons/active", nonEmpty(params), "lessons")
 }
 
+// ListProposedLessons calls GET /v1/lessons/proposed with optional query
+// parameters (project_id, limit).
+func (c *Client) ListProposedLessons(ctx context.Context, params url.Values) ([]map[string]any, error) {
+	return c.getList(ctx, "/v1/lessons/proposed", nonEmpty(params), "lessons")
+}
+
 // RetireLesson calls POST /v1/lessons/{lesson_id}/retire.
 func (c *Client) RetireLesson(ctx context.Context, lessonID, note string) (map[string]any, error) {
 	body := map[string]any{"note": note}
@@ -453,5 +500,20 @@ func (c *Client) VerifyAudit(ctx context.Context, projectID string) (map[string]
 func (c *Client) ListOutbox(ctx context.Context, params url.Values) (map[string]any, error) {
 	var out map[string]any
 	_, err := c.requestJSON(ctx, http.MethodGet, "/v1/outbox", nonEmpty(params), nil, &out)
+	return out, err
+}
+
+// BackupResult is the metadata returned by POST /v1/admin/backups.
+type BackupResult struct {
+	Filename  string    `json:"filename"`
+	Bytes     int64     `json:"bytes"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// TriggerBackup calls POST /v1/admin/backups to run an immediate synchronous
+// backup. It requires a token belonging to an administrative human principal.
+func (c *Client) TriggerBackup(ctx context.Context) (BackupResult, error) {
+	var out BackupResult
+	_, err := c.requestJSON(ctx, http.MethodPost, "/v1/admin/backups", nil, nil, &out)
 	return out, err
 }

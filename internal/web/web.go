@@ -54,6 +54,10 @@ type Deps struct {
 	// Now supplies the current time for session and one-time result expiry.
 	// Nil selects time.Now.
 	Now func() time.Time
+	// TrustProxy enables trusting X-Forwarded-Proto from a reverse proxy in
+	// front of the panel when deciding whether the session cookie is Secure.
+	// Leave false when the server is directly reachable to avoid spoofing.
+	TrustProxy bool
 }
 
 // Handler serves the server-rendered web panel routes.
@@ -378,28 +382,60 @@ func (h *Handler) currentSession(r *http.Request) (*session, bool) {
 	return h.sessions.get(cookie.Value, h.now())
 }
 
+func (h *Handler) revalidateSession(ctx context.Context, sess *session) bool {
+	if h.deps.Identity == nil || sess == nil {
+		return false
+	}
+	_, err := h.deps.Identity.RevalidateToken(ctx, sess.Token.ID, sess.OrgID)
+	return err == nil
+}
+
 func (h *Handler) requireSession(w http.ResponseWriter, r *http.Request) (*session, bool) {
 	sess, ok := h.currentSession(r)
 	if !ok {
-		clearSessionCookie(w, r)
+		h.clearSessionCookie(w, r)
+		redirectSeeOther(w, "/login")
+		return nil, false
+	}
+	if !h.revalidateSession(r.Context(), sess) {
+		h.sessions.delete(sess.ID)
+		h.tokenResults.deleteSession(sess.ID)
+		h.clearSessionCookie(w, r)
 		redirectSeeOther(w, "/login")
 		return nil, false
 	}
 	return sess, true
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, value string) {
+func (h *Handler) secureCookie(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !h.deps.TrustProxy {
+		return false
+	}
+	raw := r.Header.Get("X-Forwarded-Proto")
+	if idx := strings.IndexByte(raw, ','); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.EqualFold(strings.TrimSpace(raw), "https")
+}
+
+func (h *Handler) setSessionCookie(w http.ResponseWriter, r *http.Request, value string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    value,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
+		Secure:   h.secureCookie(r),
 	})
 }
 
-func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -408,7 +444,7 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Unix(1, 0),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
+		Secure:   h.secureCookie(r),
 	})
 }
 

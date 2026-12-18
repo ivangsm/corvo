@@ -327,8 +327,9 @@ func TestPanelCriticalFlowEndToEnd(t *testing.T) {
 		t.Fatalf("memory after restore = %+v err=%v", restored, err)
 	}
 
-	// Conflict open then resolve via panel.
-	conflict := env.openConflict(fx, fx.Owner, "instruction")
+	// Conflict open by another principal then resolve via panel as owner.
+	conflictProposer := env.createAgent(fx, "Conflict Proposer")
+	conflict := env.openConflict(fx, conflictProposer, "instruction")
 	rec = c.get("/panel?project_id=" + url.QueryEscape(project.ID))
 	assertStatus(t, rec, http.StatusOK)
 	assertContains(t, rec, conflict.ID)
@@ -355,9 +356,10 @@ func TestPanelCriticalFlowEndToEnd(t *testing.T) {
 
 	// Confirmation queues: self-approval denied visibly; agent-requested approved.
 	agent := env.createAgent(fx, "Worker Agent")
+	turboAgent := env.createTurboAgent(fx, "Turbo Agent")
 	agentConfirmation := env.requestAction(fx, agent, "file.delete", "interactive")
 	selfConfirmation := env.requestAction(fx, fx.Owner, "db.drop", "interactive")
-	reviewConfirmation := env.requestAction(fx, agent, "cache.purge", "turbo")
+	reviewConfirmation := env.requestAction(fx, turboAgent, "cache.purge", "turbo")
 
 	rec = c.get("/panel/queues?project_id=" + url.QueryEscape(project.ID))
 	assertStatus(t, rec, http.StatusOK)
@@ -415,7 +417,8 @@ func TestPanelCriticalFlowEndToEnd(t *testing.T) {
 	}
 
 	// Lesson propose via service, approve then retire via panel.
-	lesson := env.proposeLesson(fx, "Always run tests")
+	proposer := env.createAgent(fx, "Lesson Proposer")
+	lesson := env.proposeLessonAs(fx, proposer, "Always run tests")
 	rec = c.get("/panel/queues?project_id=" + url.QueryEscape(project.ID))
 	assertStatus(t, rec, http.StatusOK)
 	assertContains(t, rec, lesson.ID)

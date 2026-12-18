@@ -4,10 +4,13 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -19,20 +22,35 @@ const (
 	EnvSurrealDatabase  = "CORVO_SURREAL_DATABASE"
 	EnvPoolSize         = "CORVO_POOL_SIZE"
 	EnvBootstrapToken   = "CORVO_BOOTSTRAP_TOKEN"
+	EnvRateLimitRPS     = "CORVO_RATE_LIMIT_RPS"
+	EnvRateLimitBurst   = "CORVO_RATE_LIMIT_BURST"
 
 	EnvEmbeddingProvider = "CORVO_EMBEDDING_PROVIDER"
 	EnvEmbeddingBaseURL  = "CORVO_EMBEDDING_BASE_URL"
 	EnvEmbeddingModel    = "CORVO_EMBEDDING_MODEL"
 	EnvEmbeddingAPIKey   = "CORVO_EMBEDDING_API_KEY"
 
+	EnvBackupDir       = "CORVO_BACKUP_DIR"
+	EnvBackupInterval  = "CORVO_BACKUP_INTERVAL"
+	EnvBackupRetention = "CORVO_BACKUP_RETENTION"
+	EnvBackupPrefix    = "CORVO_BACKUP_PREFIX"
+
 	defaultListenAddr       = "127.0.0.1:8080"
 	defaultSurrealNamespace = "corvo"
 	defaultSurrealDatabase  = "corvo"
 	defaultPoolSize         = 8
+	defaultRateLimitRPS     = 500.0
+	defaultRateLimitBurst   = 2000
 
 	defaultEmbeddingProvider      = "none"
 	embeddingProviderNone         = "none"
 	embeddingProviderOpenAICompat = "openai-compatible"
+
+	defaultBackupInterval  = 24 * time.Hour
+	minBackupInterval      = time.Minute
+	defaultBackupRetention = 7
+	defaultBackupPrefix    = "corvo"
+	maxBackupPrefixLen     = 64
 
 	minPoolSize          = 1
 	maxPoolSize          = 64
@@ -49,10 +67,19 @@ type Config struct {
 	SurrealDatabase   string
 	PoolSize          int
 	BootstrapToken    string
+	RateLimitRPS      float64
+	RateLimitBurst    int
 	EmbeddingProvider string
 	EmbeddingBaseURL  string
 	EmbeddingModel    string
 	EmbeddingAPIKey   string
+
+	// BackupDir is the destination directory for automated backups. Empty
+	// disables backups and corvod logs that fact explicitly at startup.
+	BackupDir       string
+	BackupInterval  time.Duration
+	BackupRetention int
+	BackupPrefix    string
 }
 
 // LoadEnv loads configuration from the process environment using Load.
@@ -72,7 +99,12 @@ func Load(getenv func(string) string) (Config, error) {
 		SurrealNamespace:  defaultSurrealNamespace,
 		SurrealDatabase:   defaultSurrealDatabase,
 		PoolSize:          defaultPoolSize,
+		RateLimitRPS:      defaultRateLimitRPS,
+		RateLimitBurst:    defaultRateLimitBurst,
 		EmbeddingProvider: defaultEmbeddingProvider,
+		BackupInterval:    defaultBackupInterval,
+		BackupRetention:   defaultBackupRetention,
+		BackupPrefix:      defaultBackupPrefix,
 	}
 
 	if raw := getenv(EnvListenAddr); raw != "" {
@@ -130,20 +162,104 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.PoolSize = n
 	}
 
+	if raw := getenv(EnvRateLimitRPS); raw != "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return Config{}, fmt.Errorf("config: %s must be a positive number", EnvRateLimitRPS)
+		}
+		n, convErr := strconv.ParseFloat(trimmed, 64)
+		if convErr != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
+			return Config{}, fmt.Errorf("config: %s must be a positive number", EnvRateLimitRPS)
+		}
+		cfg.RateLimitRPS = n
+	}
+	if raw := getenv(EnvRateLimitBurst); raw != "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return Config{}, fmt.Errorf("config: %s must be a positive integer", EnvRateLimitBurst)
+		}
+		n, convErr := strconv.Atoi(trimmed)
+		if convErr != nil || n <= 0 {
+			return Config{}, fmt.Errorf("config: %s must be a positive integer", EnvRateLimitBurst)
+		}
+		cfg.RateLimitBurst = n
+	}
+
 	rawToken := getenv(EnvBootstrapToken)
-	if strings.TrimSpace(rawToken) == "" {
+	trimmedToken := strings.TrimSpace(rawToken)
+	if trimmedToken == "" {
 		return Config{}, fmt.Errorf("config: %s is required", EnvBootstrapToken)
 	}
-	if len(strings.TrimSpace(rawToken)) < minBootstrapTokenLen {
+	if rawToken != trimmedToken {
+		return Config{}, fmt.Errorf("config: %s must not have leading or trailing whitespace", EnvBootstrapToken)
+	}
+	if len(trimmedToken) < minBootstrapTokenLen {
 		return Config{}, fmt.Errorf("config: %s must be at least %d characters", EnvBootstrapToken, minBootstrapTokenLen)
+	}
+	if isDegenerateToken(trimmedToken) {
+		return Config{}, fmt.Errorf("config: %s must not be a degenerate repeated token", EnvBootstrapToken)
 	}
 	cfg.BootstrapToken = rawToken
 
 	if err := loadEmbeddingConfig(getenv, &cfg); err != nil {
 		return Config{}, err
 	}
+	if err := loadBackupConfig(getenv, &cfg); err != nil {
+		return Config{}, err
+	}
 
 	return cfg, nil
+}
+
+func loadBackupConfig(getenv func(string) string, cfg *Config) error {
+	if raw := getenv(EnvBackupDir); raw != "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return fmt.Errorf("config: %s must not be blank", EnvBackupDir)
+		}
+		if strings.ContainsRune(trimmed, 0) {
+			return fmt.Errorf("config: %s must not contain NUL bytes", EnvBackupDir)
+		}
+		cfg.BackupDir = trimmed
+	}
+	if raw := getenv(EnvBackupInterval); raw != "" {
+		trimmed := strings.TrimSpace(raw)
+		d, err := time.ParseDuration(trimmed)
+		if trimmed == "" || err != nil || d < minBackupInterval {
+			return fmt.Errorf("config: %s must be a Go duration of at least %s", EnvBackupInterval, minBackupInterval)
+		}
+		cfg.BackupInterval = d
+	}
+	if raw := getenv(EnvBackupRetention); raw != "" {
+		trimmed := strings.TrimSpace(raw)
+		n, err := strconv.Atoi(trimmed)
+		if trimmed == "" || err != nil || n < 1 {
+			return fmt.Errorf("config: %s must be an integer of at least 1", EnvBackupRetention)
+		}
+		cfg.BackupRetention = n
+	}
+	if raw := getenv(EnvBackupPrefix); raw != "" {
+		trimmed := strings.TrimSpace(raw)
+		if err := validateBackupPrefix(trimmed); err != nil {
+			return err
+		}
+		cfg.BackupPrefix = trimmed
+	}
+	return nil
+}
+
+func validateBackupPrefix(prefix string) error {
+	if prefix == "" || len(prefix) > maxBackupPrefixLen {
+		return fmt.Errorf("config: %s must be between 1 and %d characters", EnvBackupPrefix, maxBackupPrefixLen)
+	}
+	for i, r := range prefix {
+		alnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		allowed := alnum || (i > 0 && (r == '-' || r == '_' || r == '.'))
+		if !allowed {
+			return fmt.Errorf("config: %s must start with a letter or digit and contain only letters, digits, '.', '_' or '-'", EnvBackupPrefix)
+		}
+	}
+	return nil
 }
 
 func loadEmbeddingConfig(getenv func(string) string, cfg *Config) error {
@@ -207,7 +323,18 @@ func validateEmbeddingBaseURL(raw string) error {
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Errorf("config: %s must not include a query or fragment", EnvEmbeddingBaseURL)
 	}
+	if scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("config: %s must use https for non-loopback hosts", EnvEmbeddingBaseURL)
+	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(strings.TrimSpace(host), "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func requiredSecret(getenv func(string) string, envName, label string) (string, error) {
@@ -216,6 +343,23 @@ func requiredSecret(getenv func(string) string, envName, label string) (string, 
 		return "", fmt.Errorf("config: %s (%s) is required", envName, label)
 	}
 	return value, nil
+}
+
+func isDegenerateToken(value string) bool {
+	if value == "" {
+		return true
+	}
+	var first rune
+	for i, r := range value {
+		if i == 0 {
+			first = r
+			continue
+		}
+		if r != first {
+			return false
+		}
+	}
+	return true
 }
 
 func validateSurrealURL(raw string) error {
@@ -229,6 +373,9 @@ func validateSurrealURL(raw string) error {
 	}
 	if u.Host == "" {
 		return fmt.Errorf("config: %s must include a host", EnvSurrealURL)
+	}
+	if scheme == "ws" && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("config: %s must use wss for non-loopback hosts", EnvSurrealURL)
 	}
 	return nil
 }

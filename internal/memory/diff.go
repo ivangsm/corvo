@@ -101,8 +101,16 @@ func splitDiffLines(s string) []string {
 	return strings.Split(normalized, "\n")
 }
 
+// maxDiffDPCells bounds the LCS dynamic-programming matrix. Very large
+// documents use a deterministic prefix/suffix fallback instead of allocating an
+// unbounded N*M matrix.
+const maxDiffDPCells = 1_000_000
+
 func lcsDiffOps(a, b []string) []diffOp {
 	n, m := len(a), len(b)
+	if n > 0 && m > maxDiffDPCells/n {
+		return fallbackDiffOps(a, b)
+	}
 	dp := make([][]int, n+1)
 	for i := range dp {
 		dp[i] = make([]int, m+1)
@@ -141,6 +149,35 @@ func lcsDiffOps(a, b []string) []diffOp {
 	for j < m {
 		ops = append(ops, diffOp{kind: '+', line: b[j]})
 		j++
+	}
+	return ops
+}
+
+// fallbackDiffOps returns a deterministic diff for oversized inputs: shared
+// prefix and suffix are kept as context and the differing middle is emitted as
+// removed lines followed by added lines.
+func fallbackDiffOps(a, b []string) []diffOp {
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(a)-prefix && suffix < len(b)-prefix &&
+		a[len(a)-1-suffix] == b[len(b)-1-suffix] {
+		suffix++
+	}
+	ops := make([]diffOp, 0, prefix+len(a)-prefix+len(b)-prefix+suffix)
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, diffOp{kind: ' ', line: a[i]})
+	}
+	for i := prefix; i < len(a)-suffix; i++ {
+		ops = append(ops, diffOp{kind: '-', line: a[i]})
+	}
+	for i := prefix; i < len(b)-suffix; i++ {
+		ops = append(ops, diffOp{kind: '+', line: b[i]})
+	}
+	for i := len(a) - suffix; i < len(a); i++ {
+		ops = append(ops, diffOp{kind: ' ', line: a[i]})
 	}
 	return ops
 }

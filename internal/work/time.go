@@ -9,6 +9,7 @@ import (
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
 )
 
@@ -20,7 +21,7 @@ func validateTaskReferenceTx(ctx context.Context, tx *store.Tx, orgID, projectID
 	}
 	rows, err := queryRowsTx(ctx, tx,
 		`SELECT record::id(id) AS id FROM task
-			WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
+			WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
 		map[string]any{"task_id": taskID, "org_id": orgID, "project_id": projectID})
 	if err != nil {
 		return fmt.Errorf("work: read task reference: %w", err)
@@ -46,7 +47,8 @@ func (s *Service) AddTimeEntry(ctx context.Context, actor events.Actor, meta eve
 	if in.DurationSeconds <= 0 || in.DurationSeconds > maxTimeEntryDurationSeconds {
 		return TimeEntry{}, apperr.Invalid("duration_seconds must be positive and within ten years")
 	}
-	notes, err := cleanOptional("notes", in.Notes, maxNotesLength)
+	redactedNotes, _ := redact.String(in.Notes)
+	notes, err := cleanOptional("notes", redactedNotes, maxNotesLength)
 	if err != nil {
 		return TimeEntry{}, err
 	}
@@ -63,7 +65,7 @@ func (s *Service) AddTimeEntry(ctx context.Context, actor events.Actor, meta eve
 	}
 
 	var result TimeEntry
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		project, err := loadProjectTx(ctx, tx, in.OrgID, in.ProjectID)
 		if err != nil {
 			return err
@@ -175,7 +177,8 @@ func (s *Service) StartTimer(ctx context.Context, actor events.Actor, meta event
 	if err := requireActorOrg(actor, in.OrgID); err != nil {
 		return TimeEntry{}, err
 	}
-	notes, err := cleanOptional("notes", in.Notes, maxNotesLength)
+	redactedNotes, _ := redact.String(in.Notes)
+	notes, err := cleanOptional("notes", redactedNotes, maxNotesLength)
 	if err != nil {
 		return TimeEntry{}, err
 	}
@@ -185,7 +188,7 @@ func (s *Service) StartTimer(ctx context.Context, actor events.Actor, meta event
 	}
 
 	var result TimeEntry
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		project, err := loadProjectTx(ctx, tx, in.OrgID, in.ProjectID)
 		if err != nil {
 			return err
@@ -197,19 +200,30 @@ func (s *Service) StartTimer(ctx context.Context, actor events.Actor, meta event
 		if err := validateTaskReferenceTx(ctx, tx, in.OrgID, in.ProjectID, taskID, "task not found"); err != nil {
 			return err
 		}
-		activeRows, err := queryRowsTx(ctx, tx,
-			`SELECT record::id(id) AS id FROM time_entry
-				WHERE org_id = $org_id AND project_id = $project_id
-					AND actor_principal_id = $actor_principal_id AND ended_at = NONE LIMIT 1;`,
-			map[string]any{
-				"org_id":             in.OrgID,
-				"project_id":         in.ProjectID,
-				"actor_principal_id": actor.PrincipalID,
-			})
+		// Fast-path rejection keeps retries from contending on the project lock
+		// when an active timer already exists.
+		active, err := activeTimerTx(ctx, tx, in.OrgID, in.ProjectID, actor.PrincipalID)
 		if err != nil {
-			return fmt.Errorf("work: read active timer: %w", err)
+			return err
 		}
-		if len(activeRows) > 0 {
+		if active {
+			return apperr.Conflict("active timer already exists")
+		}
+		// Serialize timer starts for this project on the project row so two
+		// concurrent requests cannot both observe "no active timer" and insert
+		// separate active rows. The write is transactional; no lock row or
+		// cleanup state persists on stop or rollback.
+		if err := tx.Exec(ctx,
+			`UPDATE project SET updated_at = time::now()
+				WHERE id = type::record('project', $project_id) AND org_id = $org_id;`,
+			map[string]any{"project_id": in.ProjectID, "org_id": in.OrgID}); err != nil {
+			return fmt.Errorf("work: lock project for timer start: %w", err)
+		}
+		active, err = activeTimerTx(ctx, tx, in.OrgID, in.ProjectID, actor.PrincipalID)
+		if err != nil {
+			return err
+		}
+		if active {
 			return apperr.Conflict("active timer already exists")
 		}
 
@@ -314,7 +328,7 @@ func (s *Service) StopTimer(ctx context.Context, actor events.Actor, meta events
 	}
 
 	var result TimeEntry
-	err := s.withTx(ctx, func(tx *store.Tx) error {
+	err := s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		project, err := loadProjectTx(ctx, tx, orgID, projectID)
 		if err != nil {
 			return err
@@ -344,7 +358,7 @@ func (s *Service) StopTimer(ctx context.Context, actor events.Actor, meta events
 		if err := tx.Exec(ctx,
 			`UPDATE time_entry SET ended_at = $ended_at, duration_seconds = $duration_seconds,
 				updated_at = time::now()
-				WHERE record::id(id) = $entry_id AND org_id = $org_id AND project_id = $project_id
+				WHERE id = type::record('time_entry', $entry_id) AND org_id = $org_id AND project_id = $project_id
 					AND ended_at = NONE;`,
 			map[string]any{
 				"entry_id":         entryID,
@@ -428,10 +442,26 @@ func (s *Service) StopTimer(ctx context.Context, actor events.Actor, meta events
 	return result, nil
 }
 
+func activeTimerTx(ctx context.Context, tx *store.Tx, orgID, projectID, actorPrincipalID string) (bool, error) {
+	rows, err := queryRowsTx(ctx, tx,
+		`SELECT record::id(id) AS id FROM time_entry
+			WHERE org_id = $org_id AND project_id = $project_id
+				AND actor_principal_id = $actor_principal_id AND ended_at = NONE LIMIT 1;`,
+		map[string]any{
+			"org_id":             orgID,
+			"project_id":         projectID,
+			"actor_principal_id": actorPrincipalID,
+		})
+	if err != nil {
+		return false, fmt.Errorf("work: read active timer: %w", err)
+	}
+	return len(rows) > 0, nil
+}
+
 func selectTimeEntryTx(ctx context.Context, tx *store.Tx, orgID, projectID, entryID string) (TimeEntry, error) {
 	rows, err := queryRowsTx(ctx, tx,
 		`SELECT `+timeEntryProjection+` FROM time_entry
-			WHERE record::id(id) = $entry_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
+			WHERE id = type::record('time_entry', $entry_id) AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
 		map[string]any{"entry_id": entryID, "org_id": orgID, "project_id": projectID})
 	if err != nil {
 		return TimeEntry{}, fmt.Errorf("work: read time entry: %w", err)

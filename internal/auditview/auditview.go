@@ -119,7 +119,7 @@ func validateProject(ctx context.Context, st *store.Store, orgID, projectID stri
 	}
 	rows, err := queryRows(ctx, st,
 		`SELECT record::id(id) AS id FROM project
-			WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": cleanProjectID, "org_id": orgID})
 	if err != nil {
 		return "", fmt.Errorf("auditview: read project: %w", err)
@@ -265,9 +265,10 @@ func (s *Service) ListOutboxEvents(ctx context.Context, actor events.Actor, proj
 }
 
 // VerifyProjectChain verifies the project audit chain for the actor's
-// organization. Validation and project-scoping errors are returned as errors;
-// a chain integrity failure is reported as Verified=false with a sanitized
-// Reason and a nil error so callers can render the outcome directly.
+// organization. Validation, project-scoping, and operational verification
+// errors are returned as errors; only a chain integrity failure is reported as
+// Verified=false with a sanitized Reason and a nil error so callers can render
+// the outcome directly.
 func (s *Service) VerifyProjectChain(ctx context.Context, actor events.Actor, projectID string) (VerifyResult, error) {
 	if err := requireOrgActor(actor); err != nil {
 		return VerifyResult{}, err
@@ -282,7 +283,15 @@ func (s *Service) VerifyProjectChain(ctx context.Context, actor events.Actor, pr
 	}
 	chainID := events.ChainID(events.RecordParams{OrgID: actor.OrgID, ProjectID: cleanProjectID})
 	if err := events.VerifyChain(ctx, st, chainID); err != nil {
-		return VerifyResult{ChainID: chainID, Verified: false, Reason: sanitizeReason(err.Error())}, nil
+		if !errors.Is(err, events.ErrChainIntegrity) {
+			return VerifyResult{}, fmt.Errorf("auditview: verify audit chain %s: %w", chainID, err)
+		}
+		reason := "audit chain integrity violation"
+		var integrity *events.ChainIntegrityError
+		if errors.As(err, &integrity) && integrity.Reason != "" {
+			reason += ": " + integrity.Reason
+		}
+		return VerifyResult{ChainID: chainID, Verified: false, Reason: sanitizeReason(reason)}, nil
 	}
 	return VerifyResult{ChainID: chainID, Verified: true}, nil
 }

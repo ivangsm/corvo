@@ -31,13 +31,19 @@ func testSurrealURL() string {
 
 func requireTestServer(t *testing.T, rawURL string) {
 	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if strings.TrimSpace(os.Getenv("CORVO_TEST_REQUIRE_SURREAL")) == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		t.Skipf("invalid test SurrealDB URL %q", rawURL)
+		failOrSkip("invalid test SurrealDB URL %q", rawURL)
 	}
 	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
 	if err != nil {
-		t.Skipf("test SurrealDB server at %s is unreachable: %v", rawURL, err)
+		failOrSkip("test SurrealDB server at %s is unreachable: %v", rawURL, err)
 	}
 	_ = conn.Close()
 }

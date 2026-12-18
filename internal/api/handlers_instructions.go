@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/httpapi"
@@ -108,9 +109,13 @@ func (s *server) handleListEffectiveInstructions(w http.ResponseWriter, r *http.
 		httpapi.WriteError(w, r, apperr.Unavailable("instructions service unavailable"))
 		return
 	}
-	query := r.URL.Query()
+	query, err := parseListQuery(r, "workspace_id", "project_id")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	items, err := s.instructions.ListEffective(r.Context(), ac.actor, ac.actor.OrgID,
-		query.Get("workspace_id"), query.Get("project_id"))
+		strings.TrimSpace(query["workspace_id"]), strings.TrimSpace(query["project_id"]))
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -23,17 +24,34 @@ type Pinger interface {
 }
 
 // Options configures the HTTP API handler. Zero values select defaults:
-// a 2s readiness timeout, no logging, and a nil Pinger (which makes /readyz
-// fail closed with 503).
+// a 2s readiness timeout, no logging, a nil Pinger (which makes /readyz fail
+// closed with 503), and rate limits of 500 requests/second with a burst of 2000.
 type Options struct {
 	Pinger           Pinger
 	Logger           *slog.Logger
 	ReadinessTimeout time.Duration
+	// RateLimitRPS and RateLimitBurst configure the in-memory token bucket
+	// limiter. Non-positive values select the defaults (500 RPS, burst 2000).
+	RateLimitRPS   float64
+	RateLimitBurst int
+	// Metrics is the optional metrics registry to populate. Nil creates a new
+	// registry owned by the server.
+	Metrics *Metrics
+	// GaugeCollectors add scrape-time gauges to Metrics.
+	GaugeCollectors []GaugeCollector
+	// CounterCollectors add scrape-time counter families to Metrics.
+	CounterCollectors []CounterCollector
 	// RegisterRoutes is called after the built-in health/readiness routes are
 	// registered and before the fallback handlers. Extra routes registered here
 	// participate in the same request ID, logging, panic recovery and JSON
 	// error envelope behavior, including 404 and 405 responses.
 	RegisterRoutes func(*http.ServeMux)
+
+	// Test hooks; zero values select production defaults.
+	rateLimitNow           func() time.Time
+	rateLimitIdleTTL       time.Duration
+	rateLimitSweepInterval time.Duration
+	rateLimitMaxEntries    int
 }
 
 type server struct {
@@ -41,6 +59,8 @@ type server struct {
 	logger           *slog.Logger
 	readinessTimeout time.Duration
 	registerRoutes   func(*http.ServeMux)
+	metrics          *Metrics
+	limiter          *rateLimiter
 }
 
 type statusResponse struct {
@@ -58,16 +78,45 @@ func newServer(opts Options) *server {
 	if timeout <= 0 {
 		timeout = defaultReadinessTimeout
 	}
+	rps := opts.RateLimitRPS
+	if !(rps > 0) || math.IsInf(rps, 0) {
+		rps = defaultRateLimitRPS
+	}
+	burst := opts.RateLimitBurst
+	if burst <= 0 {
+		burst = defaultRateLimitBurst
+	}
+	metrics := opts.Metrics
+	if metrics == nil {
+		metrics = NewMetrics()
+	}
+	for _, collector := range opts.GaugeCollectors {
+		metrics.addGaugeCollector(collector)
+	}
+	for _, collector := range opts.CounterCollectors {
+		metrics.addCounterCollector(collector)
+	}
 	return &server{
 		pinger:           opts.Pinger,
 		logger:           opts.Logger,
 		readinessTimeout: timeout,
 		registerRoutes:   opts.RegisterRoutes,
+		metrics:          metrics,
+		limiter: newRateLimiter(rateLimitConfig{
+			rps:           rps,
+			burst:         float64(burst),
+			idleTTL:       opts.rateLimitIdleTTL,
+			sweepInterval: opts.rateLimitSweepInterval,
+			maxEntries:    opts.rateLimitMaxEntries,
+			now:           opts.rateLimitNow,
+		}),
 	}
 }
 
 func (s *server) middleware(next http.Handler) http.Handler {
-	h := s.recoverMiddleware(next)
+	h := s.rateLimitMiddleware(next)
+	h = s.recoverMiddleware(h)
+	h = s.metricsMiddleware(h)
 	h = s.loggingMiddleware(h)
 	return requestIDMiddleware(h)
 }

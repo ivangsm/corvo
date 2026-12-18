@@ -19,6 +19,7 @@ import (
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
 	surrealdb "github.com/surrealdb/surrealdb.go/v2"
 )
@@ -26,6 +27,9 @@ import (
 const (
 	maxTxAttempts      = 8
 	maxClaimTxAttempts = 32
+	autoClaimPageSize  = 200
+	defaultListLimit   = 200
+	maxListLimit       = 200
 
 	maxWorkflowNameLength = 200
 	maxStateNameLength    = 200
@@ -87,11 +91,11 @@ func New(s *store.Store, w *events.Writer) *Service {
 	return &Service{s: s, w: w}
 }
 
-func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error {
-	return s.withTxAttempts(ctx, maxTxAttempts, fn)
+func (s *Service) withTx(ctx context.Context, orgID string, fn func(tx *store.Tx) error) error {
+	return s.withTxAttempts(ctx, orgID, maxTxAttempts, fn)
 }
 
-func (s *Service) withTxAttempts(ctx context.Context, attempts int, fn func(tx *store.Tx) error) error {
+func (s *Service) withTxAttempts(ctx context.Context, orgID string, attempts int, fn func(tx *store.Tx) error) error {
 	if s == nil || s.s == nil {
 		return errors.New("work: store is not configured")
 	}
@@ -100,7 +104,7 @@ func (s *Service) withTxAttempts(ctx context.Context, attempts int, fn func(tx *
 	}
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		lastErr = s.s.Tx(ctx, fn)
+		lastErr = s.s.OrgTx(ctx, orgID, fn)
 		if lastErr == nil {
 			return nil
 		}
@@ -115,6 +119,16 @@ func (s *Service) withTxAttempts(ctx context.Context, attempts int, fn func(tx *
 		}
 	}
 	return apperr.Conflict("transaction conflict, please retry").WithCause(lastErr)
+}
+
+func normalizeListLimit(limit int) int {
+	if limit <= 0 {
+		return defaultListLimit
+	}
+	if limit > maxListLimit {
+		return maxListLimit
+	}
+	return limit
 }
 
 func (s *Service) requireStore() error {
@@ -159,6 +173,16 @@ func requireActorOrg(actor events.Actor, orgID string) error {
 	}
 	if strings.TrimSpace(actor.Kind) == "" {
 		return apperr.Forbidden("actor kind is required")
+	}
+	return nil
+}
+
+func requireAdminActor(actor events.Actor, orgID string) error {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return err
+	}
+	if !events.IsAdminActor(actor) {
+		return apperr.Forbidden("administrative human role (owner or admin) is required")
 	}
 	return nil
 }
@@ -212,7 +236,7 @@ func loadProjectTx(ctx context.Context, tx *store.Tx, orgID, projectID string) (
 	}
 	rows, err := queryRowsTx(ctx, tx,
 		`SELECT record::id(id) AS id, org_id, workspace_id FROM project
-			WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": projectID, "org_id": orgID})
 	if err != nil {
 		return projectInfo{}, fmt.Errorf("work: read project: %w", err)
@@ -233,7 +257,7 @@ func loadProject(ctx context.Context, s *store.Store, orgID, projectID string) (
 	}
 	rows, err := queryRows(ctx, s,
 		`SELECT record::id(id) AS id, org_id, workspace_id FROM project
-			WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": projectID, "org_id": orgID})
 	if err != nil {
 		return projectInfo{}, fmt.Errorf("work: read project: %w", err)
@@ -280,7 +304,8 @@ func validateEvidence(evidence []string) ([]string, []byte, error) {
 	}
 	cleaned := make([]string, 0, len(evidence))
 	for i, raw := range evidence {
-		value, err := cleanRequired(fmt.Sprintf("evidence[%d]", i), raw, maxEvidenceItemLength)
+		redacted, _ := redact.String(raw)
+		value, err := cleanRequired(fmt.Sprintf("evidence[%d]", i), redacted, maxEvidenceItemLength)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -480,6 +505,20 @@ func decodeTaskState(row map[string]any) (Task, bool, error) {
 		CreatedAt:           stringValue(row["created_at"]),
 		UpdatedAt:           stringValue(row["updated_at"]),
 	}, leaseActive, nil
+}
+
+func normalizeTaskAfterRow(row map[string]any) map[string]any {
+	store.NormalizeRow(row)
+	leaseActive := false
+	leaseID := optionalString(row, "lease_id")
+	expires := optionalString(row, "lease_expires_at")
+	if leaseID != nil && *leaseID != "" && expires != nil && *expires != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, *expires); err == nil && parsed.After(time.Now().UTC()) {
+			leaseActive = true
+		}
+	}
+	row["lease_active"] = leaseActive
+	return row
 }
 
 func decodeTask(row map[string]any) (Task, error) {

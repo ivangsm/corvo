@@ -19,7 +19,7 @@ import ProjectView from './views/ProjectView.vue'
 import QueuesView from './views/QueuesView.vue'
 import SettingsView from './views/SettingsView.vue'
 import { useRoute } from './lib/router'
-import { booting, bootstrap, me, token } from './lib/store'
+import { bootstrap, me, sessionState } from './lib/store'
 import { ui } from './lib/ui'
 
 const { route } = useRoute()
@@ -45,11 +45,11 @@ const currentView = computed(() => {
   }
 })
 
-const showLogin = computed(() => !me.value || !token.value)
+const showLogin = computed(() => sessionState.value === 'guest')
 
 onMounted(() => {
   // bootstrap() is idempotent; main.ts starts it immediately, this covers HMR remounts.
-  if (booting.value && !me.value) void bootstrap()
+  if (sessionState.value === 'loading' && !me.value) void bootstrap()
 })
 </script>
 
@@ -57,7 +57,7 @@ onMounted(() => {
   <div class="h-full">
     <!-- Boot splash -->
     <div
-      v-if="booting && !me"
+      v-if="sessionState === 'loading' && !me"
       class="flex h-full flex-col items-center justify-center gap-4 bg-ink-950 text-mist-300"
       role="status"
       aria-live="polite"

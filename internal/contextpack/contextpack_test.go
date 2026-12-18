@@ -390,7 +390,7 @@ func TestBuildExactFitIsIncluded(t *testing.T) {
 	}
 }
 
-func TestBuildZeroRemainingBudgetPassedToRetriever(t *testing.T) {
+func TestBuildZeroRemainingBudgetSkipsRetriever(t *testing.T) {
 	instr := []instructions.EffectiveInstruction{effItem("instr_1", "I1", strings.Repeat("a", 40), 1)}
 	cost := instructionCost(instr[0])
 	instrStub := &stubInstructions{items: instr}
@@ -401,14 +401,42 @@ func TestBuildZeroRemainingBudgetPassedToRetriever(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if !retStub.called {
-		t.Fatalf("retriever should be called for nonblank query")
+	if retStub.called {
+		t.Fatalf("retriever must not be called when remaining budget is zero")
 	}
-	if retStub.budget.MaxTokens != 0 {
-		t.Fatalf("remaining budget = %d, want 0", retStub.budget.MaxTokens)
+	if bundle.UsedTokens != cost || bundle.BudgetTokens != cost || bundle.UsedTokens > bundle.BudgetTokens {
+		t.Fatalf("unexpected bundle tokens: %+v", bundle)
 	}
-	if bundle.UsedTokens != cost || bundle.BudgetTokens != cost || bundle.Truncated {
-		t.Fatalf("unexpected bundle: %+v", bundle)
+	if !bundle.Truncated || len(bundle.Warnings) == 0 {
+		t.Fatalf("zero remaining budget should truncate with warning: %+v", bundle)
+	}
+	if bundle.Citations == nil || len(bundle.Citations) != 0 {
+		t.Fatalf("zero remaining budget citations = %#v, want empty non-nil", bundle.Citations)
+	}
+}
+
+func TestBuildBlankQueryTruncatedOnOmissions(t *testing.T) {
+	instr := []instructions.EffectiveInstruction{
+		effItem("instr_1", "I1", strings.Repeat("a", 40), 1),
+		effItem("instr_2", "I2", "will not fit", 2),
+	}
+	instrStub := &stubInstructions{items: instr}
+	lessonStub := &stubLessons{items: []learning.Lesson{}}
+	retStub := &stubRetriever{err: errors.New("must not be called")}
+	cost := instructionCost(instr[0])
+
+	bundle, err := New(retStub, instrStub, lessonStub).Build(context.Background(), events.Actor{}, "org", "", "proj", "", Budget{TotalTokens: cost})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if retStub.called {
+		t.Fatalf("retriever called for blank query")
+	}
+	if bundle.OmittedInstructions != 1 || !bundle.Truncated {
+		t.Fatalf("blank query omitted=%d truncated=%v, want omitted=1 truncated=true", bundle.OmittedInstructions, bundle.Truncated)
+	}
+	if bundle.UsedTokens > bundle.BudgetTokens {
+		t.Fatalf("used=%d exceeds budget=%d", bundle.UsedTokens, bundle.BudgetTokens)
 	}
 }
 
@@ -725,8 +753,8 @@ func TestBuildErrorPropagation(t *testing.T) {
 		if !reflect.DeepEqual(bundle, Bundle{}) {
 			t.Fatalf("bundle = %+v, want zero", bundle)
 		}
-		if lessonStub.called || retStub.called {
-			t.Fatalf("later dependencies called after instruction error")
+		if retStub.called {
+			t.Fatalf("retriever called after instruction error")
 		}
 	})
 
@@ -791,8 +819,8 @@ func TestBuildContextCancellationPropagates(t *testing.T) {
 		if !reflect.DeepEqual(bundle, Bundle{}) {
 			t.Fatalf("bundle = %+v, want zero", bundle)
 		}
-		if lessonStub.called || retStub.called {
-			t.Fatalf("later dependencies called after cancellation")
+		if retStub.called {
+			t.Fatalf("retriever called after cancellation")
 		}
 	})
 

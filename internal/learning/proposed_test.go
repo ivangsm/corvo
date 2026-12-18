@@ -88,7 +88,7 @@ func TestListProposedLessonsScopeReviewAndIsolation(t *testing.T) {
 		t.Fatalf("cross-org actor error = %v, want forbidden", err)
 	}
 
-	if _, err := f.svc.ReviewLesson(ctx, f.human, metaFor("proposed_review"), ReviewLessonInput{
+	if _, err := f.svc.ReviewLesson(ctx, f.reviewer, metaFor("proposed_review"), ReviewLessonInput{
 		OrgID: f.orgID, LessonID: first.ID, Decision: "approve",
 	}); err != nil {
 		t.Fatalf("ReviewLesson approve: %v", err)

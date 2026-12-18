@@ -3,13 +3,18 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ivangsm/corvo/internal/embeddings"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/retrieval"
 	"github.com/ivangsm/corvo/internal/store"
@@ -385,40 +390,47 @@ func TestWorkerDegradedEmbeddingsStillAdvanceAndLexicalWorks(t *testing.T) {
 	ctx := testContext(t)
 	f := seedTenant(t, s)
 
-	t.Run("failed embeddings", func(t *testing.T) {
+	t.Run("transient failed embeddings retry without advancing cursor", func(t *testing.T) {
 		failing := retrieval.New(s, events.NewWriter(), &failingEmbedder{err: errors.New("provider down")})
 		ff := f
 		ff.Retrieval = failing
 		w := ff.newWorker(t, failing)
 		storeMemory(t, ctx, ff, "docs/degraded", "lexicalonlytopic content for fallback", nil)
 		res, err := w.ProcessOnce(ctx)
-		if err != nil {
-			t.Fatalf("ProcessOnce: %v", err)
+		if err == nil {
+			t.Fatalf("ProcessOnce with failing provider succeeded, want transient error")
 		}
-		if res.MemoriesIndexed != 1 || res.Errors != 0 {
-			t.Fatalf("result = %+v", res)
+		if res.MemoriesIndexed != 0 || res.Errors != 1 || res.EventsProcessed != 0 {
+			t.Fatalf("failed cycle result = %+v", res)
 		}
-		chunks := requireRows(t, s, `SELECT embedding_status FROM memory_chunk WHERE memory_key = 'docs/degraded';`, nil)
-		if len(chunks) != 1 || chunks[0]["embedding_status"] != "failed" {
-			t.Fatalf("chunks = %#v", chunks)
+		if cursorFor(t, s, "memory_indexer", ff.OrgID) != 0 {
+			t.Fatalf("cursor advanced past failed event: %d", cursorFor(t, s, "memory_indexer", ff.OrgID))
+		}
+		if got := requireRows(t, s, `SELECT id FROM memory_chunk WHERE memory_key = 'docs/degraded';`, nil); len(got) != 0 {
+			t.Fatalf("chunks written on failed indexing: %#v", got)
 		}
 		if got := requireRows(t, s, `SELECT id FROM memory_chunk_vector WHERE memory_key = 'docs/degraded';`, nil); len(got) != 0 {
-			t.Fatalf("vectors = %#v, want none", got)
+			t.Fatalf("vectors written on failed indexing: %#v", got)
+		}
+
+		healthy := f.newWorker(t, f.Retrieval)
+		retry, err := healthy.ProcessOnce(ctx)
+		if err != nil {
+			t.Fatalf("retry ProcessOnce: %v", err)
+		}
+		if retry.MemoriesIndexed != 1 || retry.Errors != 0 || retry.EventsProcessed != 1 {
+			t.Fatalf("retry result = %+v", retry)
 		}
 		if cursorFor(t, s, "memory_indexer", ff.OrgID) != 1 {
-			t.Fatalf("cursor did not advance")
+			t.Fatalf("cursor after retry = %d, want 1", cursorFor(t, s, "memory_indexer", ff.OrgID))
 		}
-		lex := search(t, ctx, ff, "lexicalonlytopic", retrieval.ModeLexical)
+		lex := search(t, ctx, f, "lexicalonlytopic", retrieval.ModeLexical)
 		if len(lex.Hits) != 1 || lex.Hits[0].MemoryKey != "docs/degraded" {
-			t.Fatalf("lexical search = %+v", lex)
+			t.Fatalf("lexical search after retry = %+v", lex)
 		}
-		vec := search(t, ctx, ff, "lexicalonlytopic", retrieval.ModeVector)
-		if !vec.Degraded || len(vec.Hits) != 0 {
-			t.Fatalf("vector search = %+v", vec)
-		}
-		hyb := search(t, ctx, ff, "lexicalonlytopic", retrieval.ModeHybrid)
-		if !hyb.Degraded || len(hyb.Hits) != 1 || hyb.Hits[0].MemoryKey != "docs/degraded" {
-			t.Fatalf("hybrid search = %+v", hyb)
+		vec := search(t, ctx, f, "lexicalonlytopic", retrieval.ModeVector)
+		if vec.Degraded || len(vec.Hits) != 1 || vec.Hits[0].MemoryKey != "docs/degraded" {
+			t.Fatalf("vector search after retry = %+v", vec)
 		}
 	})
 
@@ -447,6 +459,128 @@ func TestWorkerDegradedEmbeddingsStillAdvanceAndLexicalWorks(t *testing.T) {
 			t.Fatalf("lexical search = %+v", lex)
 		}
 	})
+}
+
+func TestWorkerEmbeddingProvider500RetriesThen200(t *testing.T) {
+	s := newTestStore(t, 6)
+	ctx := testContext(t)
+	f := seedTenant(t, s)
+
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, `{"error":{"message":"provider overloaded"}}`, http.StatusInternalServerError)
+			return
+		}
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		vec := make([]float64, retrieval.VectorDimensions)
+		vec[0] = 1
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			data[i] = map[string]any{"embedding": vec, "index": i}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+
+	client, err := embeddings.NewOpenAICompatible(embeddings.Config{
+		BaseURL: srv.URL,
+		Model:   "test-embed",
+		APIKey:  "test-key",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatible: %v", err)
+	}
+	ret := retrieval.New(s, events.NewWriter(), client)
+	f.Retrieval = ret
+	w := f.newWorker(t, ret)
+	storeMemory(t, ctx, f, "docs/http-retry", "httpretrytopic webhook retry content", nil)
+
+	res, err := w.ProcessOnce(ctx)
+	if err == nil {
+		t.Fatal("first ProcessOnce should return transient provider error")
+	}
+	if res.Errors != 1 || res.EventsProcessed != 0 || res.MemoriesIndexed != 0 {
+		t.Fatalf("failed cycle result = %+v", res)
+	}
+	if cursorFor(t, s, "memory_indexer", f.OrgID) != 0 {
+		t.Fatalf("cursor advanced after 500: %d", cursorFor(t, s, "memory_indexer", f.OrgID))
+	}
+	if countRows(t, s, "memory_chunk") != 0 || countRows(t, s, "memory_chunk_vector") != 0 {
+		t.Fatalf("rows written after provider 500: chunks=%d vectors=%d",
+			countRows(t, s, "memory_chunk"), countRows(t, s, "memory_chunk_vector"))
+	}
+
+	res, err = w.ProcessOnce(ctx)
+	if err != nil {
+		t.Fatalf("retry ProcessOnce after provider recovery: %v", err)
+	}
+	if res.Errors != 0 || res.MemoriesIndexed != 1 || res.EventsProcessed != 1 {
+		t.Fatalf("recovery result = %+v", res)
+	}
+	if cursorFor(t, s, "memory_indexer", f.OrgID) != 1 {
+		t.Fatalf("cursor after recovery = %d, want 1", cursorFor(t, s, "memory_indexer", f.OrgID))
+	}
+	chunks := requireRows(t, s, `SELECT embedding_status FROM memory_chunk WHERE memory_key = 'docs/http-retry';`, nil)
+	if len(chunks) != 1 || chunks[0]["embedding_status"] != "ready" {
+		t.Fatalf("chunks after recovery = %#v", chunks)
+	}
+	if vectors := requireRows(t, s, `SELECT id FROM memory_chunk_vector WHERE memory_key = 'docs/http-retry';`, nil); len(vectors) != 1 {
+		t.Fatalf("vectors after recovery = %#v, want 1", vectors)
+	}
+}
+
+func TestWorkerDedupesMemoryEventsInBatch(t *testing.T) {
+	s := newTestStore(t, 6)
+	ctx := testContext(t)
+	f := seedTenant(t, s)
+	emb := &fakeEmbedder{}
+	ret := retrieval.New(s, events.NewWriter(), emb)
+	f.Retrieval = ret
+	first := storeMemory(t, ctx, f, "docs/dedupe", "dedupeold uniqueold token", nil)
+	updated := storeMemory(t, ctx, f, "docs/dedupe", "dedupenew uniquenew token", &first.Memory.HeadHash)
+
+	w := f.newWorker(t, ret)
+	res, err := w.ProcessOnce(ctx)
+	if err != nil {
+		t.Fatalf("ProcessOnce: %v", err)
+	}
+	if res.MemoriesIndexed != 1 || res.Skipped != 1 || res.EventsProcessed != 2 || res.Errors != 0 {
+		t.Fatalf("dedupe result = %+v", res)
+	}
+	if cursorFor(t, s, "memory_indexer", f.OrgID) != 2 {
+		t.Fatalf("cursor after dedupe = %d, want 2", cursorFor(t, s, "memory_indexer", f.OrgID))
+	}
+	if calls := emb.calls.Load(); calls != 1 {
+		t.Fatalf("embedding calls = %d, want 1 for superseded duplicate events", calls)
+	}
+	chunks := requireRows(t, s, `SELECT revision_hash, text FROM memory_chunk WHERE memory_id = $id;`,
+		map[string]any{"id": updated.Memory.ID})
+	if len(chunks) != 1 || chunks[0]["revision_hash"] != updated.Memory.HeadHash || chunks[0]["text"] != updated.Memory.Content {
+		t.Fatalf("chunks after dedupe = %#v", chunks)
+	}
+
+	// Rewinding the cursor replays events, but the up-to-date index check avoids
+	// redundant embedding/indexation writes.
+	requireExec(t, s, `UPDATE worker_cursor SET last_sequence = 0 WHERE worker = 'memory_indexer' AND org_id = $org_id;`,
+		map[string]any{"org_id": f.OrgID})
+	if _, err := w.ProcessOnce(ctx); err != nil {
+		t.Fatalf("replay ProcessOnce: %v", err)
+	}
+	if calls := emb.calls.Load(); calls != 1 {
+		t.Fatalf("embedding calls after replay = %d, want 1", calls)
+	}
+	if countRows(t, s, "memory_chunk") != 1 || countRows(t, s, "memory_chunk_vector") != 1 {
+		t.Fatalf("rows after replay: chunks=%d vectors=%d",
+			countRows(t, s, "memory_chunk"), countRows(t, s, "memory_chunk_vector"))
+	}
 }
 
 func TestWorkerTransientErrorRetainsCursorAndRetries(t *testing.T) {

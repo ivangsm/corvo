@@ -1,8 +1,10 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/ivangsm/corvo/internal/apperr"
@@ -11,6 +13,29 @@ import (
 	"github.com/ivangsm/corvo/internal/identity"
 	"github.com/ivangsm/corvo/internal/learning"
 )
+
+const (
+	defaultListLimit = 200
+	maxListLimit     = 200
+)
+
+// parseOptionalListLimit parses the optional limit query parameter for list
+// endpoints. Omitted values use defaultListLimit; explicit values must be an
+// integer between 1 and maxListLimit.
+func parseOptionalListLimit(query map[string]string) (int, error) {
+	raw := strings.TrimSpace(query["limit"])
+	if raw == "" {
+		return defaultListLimit, nil
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, apperr.Invalid("limit must be an integer")
+	}
+	if limit < 1 || limit > maxListLimit {
+		return 0, apperr.Invalid(fmt.Sprintf("limit must be between 1 and %d", maxListLimit))
+	}
+	return limit, nil
+}
 
 type listWorkspacesResponse struct {
 	Workspaces []identity.Workspace `json:"workspaces"`
@@ -60,11 +85,17 @@ func (s *server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("identity service unavailable"))
 		return
 	}
-	if _, err := parseListQuery(r); err != nil {
+	query, err := parseListQuery(r, "limit")
+	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	workspaces, err := s.identity.ListWorkspaces(r.Context(), ac.actor, ac.actor.OrgID)
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	workspaces, err := s.identity.ListWorkspaces(r.Context(), ac.actor, ac.actor.OrgID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -84,22 +115,23 @@ func (s *server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("identity service unavailable"))
 		return
 	}
-	if _, err := parseListQuery(r); err != nil {
+	query, err := parseListQuery(r, "limit")
+	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	principals, err := s.identity.ListPrincipals(r.Context(), ac.actor, ac.actor.OrgID)
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	principals, agentProfiles, err := s.identity.ListPrincipalsWithAgentProfiles(r.Context(), ac.actor, ac.actor.OrgID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
 	if principals == nil {
 		principals = []identity.Principal{}
-	}
-	agentProfiles, err := s.identity.ListAgentProfiles(r.Context(), ac.actor, ac.actor.OrgID)
-	if err != nil {
-		httpapi.WriteError(w, r, err)
-		return
 	}
 	if agentProfiles == nil {
 		agentProfiles = []identity.AgentProfile{}
@@ -119,11 +151,17 @@ func (s *server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("identity service unavailable"))
 		return
 	}
-	if _, err := parseListQuery(r); err != nil {
+	query, err := parseListQuery(r, "limit")
+	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	tokens, err := s.identity.ListTokens(r.Context(), ac.actor, ac.actor.OrgID)
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	tokens, err := s.identity.ListTokens(r.Context(), ac.actor, ac.actor.OrgID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -143,7 +181,12 @@ func (s *server) handleListPendingConfirmations(w http.ResponseWriter, r *http.R
 		httpapi.WriteError(w, r, apperr.Unavailable("governance service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "project_id")
+	query, err := parseListQuery(r, "project_id", "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -157,7 +200,7 @@ func (s *server) handleListPendingConfirmations(w http.ResponseWriter, r *http.R
 		}
 		projectID = project.ID
 	}
-	records, err := s.governance.ListAwaitingConfirmations(r.Context(), ac.actor, ac.actor.OrgID, projectID)
+	records, err := s.governance.ListAwaitingConfirmations(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -179,13 +222,26 @@ func (s *server) handleListProposedLessons(w http.ResponseWriter, r *http.Reques
 	}
 	// The learning service supports an optional project filter only; reject
 	// other query parameters rather than silently ignoring them.
-	query, err := parseListQuery(r, "project_id")
+	query, err := parseListQuery(r, "project_id", "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
 	projectID := strings.TrimSpace(query["project_id"])
-	lessons, err := s.learning.ListProposedLessons(r.Context(), ac.actor, ac.actor.OrgID, projectID)
+	if projectID != "" {
+		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
+		if err != nil {
+			httpapi.WriteError(w, r, err)
+			return
+		}
+		projectID = project.ID
+	}
+	lessons, err := s.learning.ListProposedLessons(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return

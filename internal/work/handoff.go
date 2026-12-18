@@ -8,6 +8,7 @@ import (
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
 )
 
@@ -34,11 +35,13 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 	if err != nil {
 		return Handoff{}, err
 	}
-	outcome, err := cleanRequired("outcome", in.Outcome, maxOutcomeLength)
+	redactedOutcome, _ := redact.String(in.Outcome)
+	outcome, err := cleanRequired("outcome", redactedOutcome, maxOutcomeLength)
 	if err != nil {
 		return Handoff{}, err
 	}
-	summary, err := cleanRequired("summary", in.Summary, maxHandoffSummaryLen)
+	redactedSummary, _ := redact.String(in.Summary)
+	summary, err := cleanRequired("summary", redactedSummary, maxHandoffSummaryLen)
 	if err != nil {
 		return Handoff{}, err
 	}
@@ -57,7 +60,7 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 	}
 
 	var result Handoff
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		project, err := loadProjectTx(ctx, tx, in.OrgID, in.ProjectID)
 		if err != nil {
 			return err
@@ -74,6 +77,10 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 		if err != nil {
 			return err
 		}
+		currentDef, err := loadCurrentWorkflowDefinitionTx(ctx, tx, in.OrgID, in.ProjectID, task.WorkflowID)
+		if err != nil {
+			return err
+		}
 		if isTerminalState(def, task.Status) {
 			return apperr.Conflict("task is in a terminal state")
 		}
@@ -81,23 +88,57 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 			task.LeaseOwner == nil || *task.LeaseOwner != actor.PrincipalID {
 			return apperr.Conflict("lease lost")
 		}
+		if !in.Complete {
+			// Incomplete handoffs do not change task status, but they still
+			// fence the presented lease: touch the task row conditionally and
+			// re-verify the lease/owner/state in the same transaction so a
+			// stale or concurrently lost lease cannot record a handoff.
+			if err := tx.Exec(ctx,
+				`UPDATE task SET updated_at = time::now()
+					WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id
+						AND status = $status AND lease_id = $lease_id
+						AND lease_owner_principal_id = $lease_owner
+						AND lease_expires_at != NONE AND lease_expires_at > time::now();`,
+				map[string]any{
+					"task_id":     taskID,
+					"org_id":      in.OrgID,
+					"project_id":  in.ProjectID,
+					"status":      task.Status,
+					"lease_id":    leaseID,
+					"lease_owner": actor.PrincipalID,
+				}); err != nil {
+				return fmt.Errorf("work: fence handoff lease: %w", err)
+			}
+			fenceRows, err := queryRowsTx(ctx, tx,
+				`SELECT `+taskProjection+` FROM task
+					WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
+				map[string]any{"task_id": taskID, "org_id": in.OrgID, "project_id": in.ProjectID})
+			if err != nil {
+				return fmt.Errorf("work: verify handoff lease: %w", err)
+			}
+			if len(fenceRows) != 1 {
+				return fmt.Errorf("work: task %s not found after lease fence", taskID)
+			}
+			fenced, fencedActive, err := decodeTaskState(fenceRows[0])
+			if err != nil {
+				return err
+			}
+			if fenced.Status != task.Status || fenced.LeaseID == nil || *fenced.LeaseID != leaseID ||
+				fenced.LeaseOwner == nil || *fenced.LeaseOwner != actor.PrincipalID || !fencedActive {
+				return fmt.Errorf("work: task %s handoff lease fencing raced with another writer: %w", taskID, errRetryTx)
+			}
+		}
 
 		var transitionID string
 		if in.Complete {
 			if !transitionAllowed(def, task.Status, toStatus) {
 				return apperr.Conflict(fmt.Sprintf("transition from %q to %q is not allowed", task.Status, toStatus))
 			}
-			destState, ok := stateDefinition(def, toStatus)
-			if !ok {
+			if _, ok := stateDefinition(def, toStatus); !ok {
 				return fmt.Errorf("work: destination state %q not found in workflow definition", toStatus)
 			}
-			if destState.WIPLimit != nil {
-				if err := lockWorkflowForWIPTx(ctx, tx, in.OrgID, in.ProjectID, task.WorkflowID); err != nil {
-					return err
-				}
-				if err := enforceWIPLimitTx(ctx, tx, in.OrgID, in.ProjectID, def, toStatus); err != nil {
-					return err
-				}
+			if err := enforceWIPLimitTx(ctx, tx, in.OrgID, in.ProjectID, task.WorkflowID, currentDef, def, toStatus); err != nil {
+				return err
 			}
 		}
 
@@ -105,11 +146,11 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx,
+		handoffRows, err := queryRowsTx(ctx, tx,
 			`CREATE handoff SET id = $id, org_id = $org_id, workspace_id = $workspace_id,
 				project_id = $project_id, task_id = $task_id, lease_id = $lease_id,
 				author_principal_id = $author_principal_id, outcome = $outcome,
-				summary = $summary, evidence_json = $evidence_json;`,
+				summary = $summary, evidence_json = $evidence_json RETURN AFTER;`,
 			map[string]any{
 				"id":                  handoffID,
 				"org_id":              in.OrgID,
@@ -121,17 +162,26 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 				"outcome":             outcome,
 				"summary":             summary,
 				"evidence_json":       string(evidenceJSON),
-			}); err != nil {
+			})
+		if err != nil {
 			return fmt.Errorf("work: create handoff: %w", err)
+		}
+		if len(handoffRows) != 1 {
+			return fmt.Errorf("work: handoff %s not found after create", handoffID)
+		}
+		handoff, err := decodeHandoff(store.NormalizeRow(handoffRows[0]))
+		if err != nil {
+			return err
 		}
 
 		if in.Complete {
-			if err := tx.Exec(ctx,
+			checkRows, err := queryRowsTx(ctx, tx,
 				`UPDATE task SET status = $to_status, lease_id = NONE,
 					lease_owner_principal_id = NONE, lease_expires_at = NONE, updated_at = time::now()
-					WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id
+					WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id
 						AND status = $from_status AND lease_id = $lease_id
-						AND lease_owner_principal_id = $lease_owner;`,
+						AND lease_owner_principal_id = $lease_owner
+						AND lease_expires_at != NONE AND lease_expires_at > time::now() RETURN AFTER;`,
 				map[string]any{
 					"task_id":     taskID,
 					"org_id":      in.OrgID,
@@ -140,8 +190,16 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 					"to_status":   toStatus,
 					"lease_id":    leaseID,
 					"lease_owner": actor.PrincipalID,
-				}); err != nil {
+				})
+			if err != nil {
 				return fmt.Errorf("work: complete handoff task transition: %w", err)
+			}
+			if len(checkRows) != 1 {
+				return fmt.Errorf("work: task %s handoff completion raced with another writer: %w", taskID, errRetryTx)
+			}
+			updatedTask := store.NormalizeRow(checkRows[0])
+			if stringValue(updatedTask["status"]) != toStatus || updatedTask["lease_id"] != nil {
+				return fmt.Errorf("work: task %s handoff completion raced with another writer: %w", taskID, errRetryTx)
 			}
 			transitionID, err = newID(prefixTaskTransition)
 			if err != nil {
@@ -163,31 +221,6 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 				}); err != nil {
 				return fmt.Errorf("work: insert handoff task transition: %w", err)
 			}
-			checkRows, err := queryRowsTx(ctx, tx,
-				`SELECT record::id(id) AS id, status, lease_id FROM task
-					WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
-				map[string]any{"task_id": taskID, "org_id": in.OrgID, "project_id": in.ProjectID})
-			if err != nil {
-				return fmt.Errorf("work: verify handoff transition: %w", err)
-			}
-			if len(checkRows) != 1 || stringValue(checkRows[0]["status"]) != toStatus || checkRows[0]["lease_id"] != nil {
-				return fmt.Errorf("work: task %s handoff completion raced with another writer: %w", taskID, errRetryTx)
-			}
-		}
-
-		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+handoffProjection+` FROM handoff
-				WHERE record::id(id) = $handoff_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
-			map[string]any{"handoff_id": handoffID, "org_id": in.OrgID, "project_id": in.ProjectID})
-		if err != nil {
-			return fmt.Errorf("work: read created handoff: %w", err)
-		}
-		if len(rows) != 1 {
-			return fmt.Errorf("work: handoff %s not found after create", handoffID)
-		}
-		handoff, err := decodeHandoff(rows[0])
-		if err != nil {
-			return err
 		}
 
 		handoffMeta := map[string]any{
@@ -217,7 +250,7 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 			handoffMeta["to_status"] = toStatus
 			handoffPayload["to_status"] = toStatus
 		}
-		if _, err := s.w.RecordTx(ctx, tx, events.RecordParams{
+		eventParams := []events.RecordParams{{
 			OrgID:            in.OrgID,
 			WorkspaceID:      resolvedWorkspace,
 			ProjectID:        in.ProjectID,
@@ -236,10 +269,7 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 				EntityID:   handoffID,
 				Payload:    handoffPayload,
 			},
-		}); err != nil {
-			return err
-		}
-
+		}}
 		if in.Complete {
 			transitionMeta := map[string]any{
 				"organization_id":  in.OrgID,
@@ -267,7 +297,7 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 				"lease_id":         leaseID,
 				"handoff_id":       handoffID,
 			}
-			if _, err := s.w.RecordTx(ctx, tx, events.RecordParams{
+			eventParams = append(eventParams, events.RecordParams{
 				OrgID:            in.OrgID,
 				WorkspaceID:      resolvedWorkspace,
 				ProjectID:        in.ProjectID,
@@ -286,9 +316,10 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 					EntityID:   taskID,
 					Payload:    transitionPayload,
 				},
-			}); err != nil {
-				return err
-			}
+			})
+		}
+		if _, err := s.w.RecordManyTx(ctx, tx, eventParams); err != nil {
+			return err
 		}
 
 		result = handoff

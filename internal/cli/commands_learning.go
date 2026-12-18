@@ -36,13 +36,14 @@ Subcommands:
 `
 	mistakesStatusUsage = `Usage: corvo mistakes status --id ID --status S
 `
-	lessonsUsage = `Usage: corvo lessons <propose|review|active|retire> [flags]
+	lessonsUsage = `Usage: corvo lessons <propose|review|active|retire|proposed> [flags]
 
 Subcommands:
   propose --project ID --title T --rule R --condition C --evidence E [--evidence E]... [--scope S] [--expires-at RFC3339]
   review --id ID --decision approve|reject --note N
   active [--workspace ID] [--project ID]
   retire --id ID --note N
+  proposed [--project ID] [--limit N]
 `
 	lessonsProposeUsage = `Usage: corvo lessons propose --project ID --title T --rule R --condition C --evidence E [--evidence E]...
        [--scope S] [--expires-at RFC3339]
@@ -52,6 +53,8 @@ Subcommands:
 	lessonsActiveUsage = `Usage: corvo lessons active [--workspace ID] [--project ID]
 `
 	lessonsRetireUsage = `Usage: corvo lessons retire --id ID --note N
+`
+	lessonsProposedUsage = `Usage: corvo lessons proposed [--project ID] [--limit N]
 `
 )
 
@@ -309,6 +312,8 @@ func (r *runner) dispatchLessons(args []string) error {
 		return r.cmdLessonsActive(rest)
 	case "retire":
 		return r.cmdLessonsRetire(rest)
+	case "proposed":
+		return r.cmdLessonsProposed(rest)
 	default:
 		return &usageError{msg: "unknown lessons subcommand " + sub, usage: lessonsUsage}
 	}
@@ -448,6 +453,31 @@ func (r *runner) cmdLessonsRetire(args []string) error {
 		return err
 	}
 	res, err := cl.RetireLesson(r.ctx, *id, *note)
+	if err != nil {
+		return err
+	}
+	return r.writeJSON(res)
+}
+
+func (r *runner) cmdLessonsProposed(args []string) error {
+	fs := flag.NewFlagSet("lessons proposed", flag.ContinueOnError)
+	project := fs.String("project", "", "project ID filter")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	if err := parseFlags(fs, args, lessonsProposedUsage); err != nil {
+		return err
+	}
+	params, err := parseListLimit(lessonsProposedUsage, fs, *limit)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*project) != "" {
+		params.Set("project_id", *project)
+	}
+	cl, err := r.newAPIClient(true)
+	if err != nil {
+		return err
+	}
+	res, err := cl.ListProposedLessons(r.ctx, params)
 	if err != nil {
 		return err
 	}

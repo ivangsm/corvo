@@ -22,9 +22,12 @@ import (
 
 	"github.com/ivangsm/corvo/internal/agentmeta"
 	"github.com/ivangsm/corvo/internal/api"
+	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/auditview"
+	"github.com/ivangsm/corvo/internal/auth"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/governance"
+	"github.com/ivangsm/corvo/internal/id"
 	"github.com/ivangsm/corvo/internal/identity"
 	"github.com/ivangsm/corvo/internal/learning"
 	"github.com/ivangsm/corvo/internal/memory"
@@ -53,13 +56,19 @@ func testSurrealURL() string {
 
 func requireTestServer(t *testing.T, rawURL string) {
 	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if strings.TrimSpace(os.Getenv("CORVO_TEST_REQUIRE_SURREAL")) == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		t.Skipf("invalid test SurrealDB URL %q", rawURL)
+		failOrSkip("invalid test SurrealDB URL %q", rawURL)
 	}
 	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
 	if err != nil {
-		t.Skipf("test SurrealDB server at %s is unreachable: %v", rawURL, err)
+		failOrSkip("test SurrealDB server at %s is unreachable: %v", rawURL, err)
 	}
 	_ = conn.Close()
 }
@@ -209,20 +218,65 @@ func actorForPrincipal(p identity.Principal) events.Actor {
 
 func (e *webEnv) bootstrapOnly(orgName string) orgFixture {
 	e.t.Helper()
+	email := strings.ToLower(strings.ReplaceAll(orgName, " ", "")) + "@example.com"
 	res, err := e.identity.Bootstrap(e.ctx, e.meta(), identity.BootstrapInput{
 		OrganizationName: orgName,
 		OwnerDisplayName: "Owner " + orgName,
-		OwnerEmail:       strings.ToLower(strings.ReplaceAll(orgName, " ", "")) + "@example.com",
+		OwnerEmail:       email,
 	})
-	if err != nil {
+	if err == nil {
+		return orgFixture{
+			Org:     res.Organization,
+			Owner:   res.Owner,
+			Token:   res.Token.Plain,
+			TokenID: res.Token.Token.ID,
+			Actor:   actorForPrincipal(res.Owner),
+		}
+	}
+	if !apperr.IsCode(err, apperr.CodeConflict) {
 		e.t.Fatalf("Bootstrap(%s): %v", orgName, err)
 	}
+	// Bootstrap is single-use; provision additional test organizations directly.
+	orgID, err := id.New(id.PrefixOrganization)
+	if err != nil {
+		e.t.Fatalf("id organization: %v", err)
+	}
+	ownerID, err := id.New(id.PrefixPrincipal)
+	if err != nil {
+		e.t.Fatalf("id principal: %v", err)
+	}
+	tokenID, err := id.New(id.PrefixAPIToken)
+	if err != nil {
+		e.t.Fatalf("id token: %v", err)
+	}
+	plain, tokenHash, tokenHint, err := auth.GenerateToken()
+	if err != nil {
+		e.t.Fatalf("GenerateToken: %v", err)
+	}
+	displayName := "Owner " + orgName
+	if err := e.store.Exec(e.ctx, `CREATE organization SET id = $id, name = $name;`, map[string]any{"id": orgID, "name": orgName}); err != nil {
+		e.t.Fatalf("direct org create: %v", err)
+	}
+	if err := e.store.Exec(e.ctx,
+		`CREATE principal SET id = $id, org_id = $org_id, kind = 'human',
+			display_name = $display_name, email = $email, role = 'owner', status = 'active';`,
+		map[string]any{"id": ownerID, "org_id": orgID, "display_name": displayName, "email": email}); err != nil {
+		e.t.Fatalf("direct principal create: %v", err)
+	}
+	if err := e.store.Exec(e.ctx,
+		`CREATE api_token SET id = $id, org_id = $org_id, principal_id = $principal_id,
+			token_hash = $token_hash, token_hint = $token_hint, label = 'bootstrap', status = 'active';`,
+		map[string]any{"id": tokenID, "org_id": orgID, "principal_id": ownerID, "token_hash": tokenHash, "token_hint": tokenHint}); err != nil {
+		e.t.Fatalf("direct token create: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	owner := identity.Principal{ID: ownerID, OrgID: orgID, Kind: "human", DisplayName: displayName, Role: "owner", Status: "active", CreatedAt: now, UpdatedAt: now}
 	return orgFixture{
-		Org:     res.Organization,
-		Owner:   res.Owner,
-		Token:   res.Token.Plain,
-		TokenID: res.Token.Token.ID,
-		Actor:   actorForPrincipal(res.Owner),
+		Org:     identity.Organization{ID: orgID, Name: orgName, CreatedAt: now, UpdatedAt: now},
+		Owner:   owner,
+		Token:   plain,
+		TokenID: tokenID,
+		Actor:   actorForPrincipal(owner),
 	}
 }
 
@@ -303,7 +357,8 @@ func (e *webEnv) createTask(fx orgFixture, title string, priority int) work.Task
 
 func (e *webEnv) openConflict(fx orgFixture, requester identity.Principal, kind string) governance.ConflictRecord {
 	e.t.Helper()
-	rec, err := e.governance.OpenConflict(e.ctx, fx.Actor, e.meta(), governance.OpenConflictInput{
+	actor := events.Actor{PrincipalID: requester.ID, OrgID: requester.OrgID, Kind: requester.Kind, Role: requester.Role}
+	rec, err := e.governance.OpenConflict(e.ctx, actor, e.meta(), governance.OpenConflictInput{
 		OrgID:       fx.Org.ID,
 		WorkspaceID: fx.Workspace.ID,
 		ProjectID:   fx.Project.ID,
@@ -326,7 +381,8 @@ func (e *webEnv) openConflict(fx orgFixture, requester identity.Principal, kind 
 
 func (e *webEnv) requestAction(fx orgFixture, requester identity.Principal, actionType, mode string) governance.ConfirmationRecord {
 	e.t.Helper()
-	rec, err := e.governance.RequestDestructiveAction(e.ctx, fx.Actor, e.meta(), governance.RequestDestructiveInput{
+	actor := events.Actor{PrincipalID: requester.ID, OrgID: requester.OrgID, Kind: requester.Kind, Role: requester.Role}
+	rec, err := e.governance.RequestDestructiveAction(e.ctx, actor, e.meta(), governance.RequestDestructiveInput{
 		OrgID:                fx.Org.ID,
 		WorkspaceID:          fx.Workspace.ID,
 		ProjectID:            fx.Project.ID,
@@ -348,7 +404,13 @@ func (e *webEnv) requestAction(fx orgFixture, requester identity.Principal, acti
 
 func (e *webEnv) proposeLesson(fx orgFixture, title string) learning.Lesson {
 	e.t.Helper()
-	lesson, err := e.learning.ProposeLesson(e.ctx, fx.Actor, e.meta(), learning.ProposeLessonInput{
+	return e.proposeLessonAs(fx, fx.Owner, title)
+}
+
+func (e *webEnv) proposeLessonAs(fx orgFixture, requester identity.Principal, title string) learning.Lesson {
+	e.t.Helper()
+	actor := events.Actor{PrincipalID: requester.ID, OrgID: requester.OrgID, Kind: requester.Kind, Role: requester.Role}
+	lesson, err := e.learning.ProposeLesson(e.ctx, actor, e.meta(), learning.ProposeLessonInput{
 		OrgID:       fx.Org.ID,
 		WorkspaceID: fx.Workspace.ID,
 		ProjectID:   fx.Project.ID,
@@ -365,10 +427,20 @@ func (e *webEnv) proposeLesson(fx orgFixture, title string) learning.Lesson {
 
 func (e *webEnv) createAgent(fx orgFixture, name string) identity.Principal {
 	e.t.Helper()
+	return e.createAgentWithMode(fx, name, agentmeta.ModeInteractive)
+}
+
+func (e *webEnv) createTurboAgent(fx orgFixture, name string) identity.Principal {
+	e.t.Helper()
+	return e.createAgentWithMode(fx, name, agentmeta.ModeTurbo)
+}
+
+func (e *webEnv) createAgentWithMode(fx orgFixture, name string, mode agentmeta.ExecutionMode) identity.Principal {
+	e.t.Helper()
 	principal, _, err := e.identity.CreateAgentPrincipal(e.ctx, fx.Actor, e.meta(), fx.Org.ID, name, "", agentmeta.AgentParameters{
 		Provider:      "anthropic",
 		Model:         "claude",
-		ExecutionMode: agentmeta.ModeInteractive,
+		ExecutionMode: mode,
 	})
 	if err != nil {
 		e.t.Fatalf("CreateAgentPrincipal: %v", err)

@@ -1,20 +1,9 @@
-const TOKEN_KEY = 'corvo_token'
+// CSRF token for the current SPA session. Kept in memory only; the session
+// itself lives in an HttpOnly cookie managed by the server.
+let csrfToken = ''
 
-export function getStoredToken(): string {
-  try {
-    return window.localStorage.getItem(TOKEN_KEY) ?? ''
-  } catch {
-    return ''
-  }
-}
-
-export function setStoredToken(token: string) {
-  try {
-    if (token) window.localStorage.setItem(TOKEN_KEY, token)
-    else window.localStorage.removeItem(TOKEN_KEY)
-  } catch {
-    // storage unavailable; keep token in memory only
-  }
+export function setCsrfToken(token: string) {
+  csrfToken = token
 }
 
 export interface ApiErrorDetails {
@@ -83,7 +72,6 @@ export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
   query?: Record<string, QueryValue>
-  tokenOverride?: string
   handleUnauthorized?: boolean
 }
 
@@ -106,12 +94,12 @@ export function buildUrl(path: string, query?: Record<string, QueryValue>): stri
 
 export async function apiRequest<T = unknown>(path: string, opts: RequestOptions = {}): Promise<T> {
   const method = opts.method ?? 'GET'
-  const token = opts.tokenOverride ?? getStoredToken()
   const headers: Record<string, string> = {
     Accept: 'application/json',
   }
-  if (token) headers['Authorization'] = `Bearer ${token}`
-  const init: RequestInit = { method, headers }
+  const mutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
+  if (mutating && csrfToken) headers['X-CSRF-Token'] = csrfToken
+  const init: RequestInit = { method, headers, credentials: 'same-origin' }
   if (opts.body !== undefined) {
     headers['Content-Type'] = 'application/json'
     init.body = JSON.stringify(opts.body)
@@ -157,7 +145,7 @@ export async function apiRequest<T = unknown>(path: string, opts: RequestOptions
     const requestId = typeof envelope?.['request_id'] === 'string' ? (envelope['request_id'] as string) : undefined
     const err = new ApiError({ status: response.status, code, message, details, retryable, requestId })
     const handleUnauthorized = opts.handleUnauthorized !== false
-    if (response.status === 401 && handleUnauthorized && !opts.tokenOverride) {
+    if (response.status === 401 && handleUnauthorized) {
       unauthorizedHandler?.()
     }
     throw err
@@ -180,12 +168,4 @@ export function apiPut<T = unknown>(path: string, body?: unknown): Promise<T> {
 
 export function apiDelete<T = unknown>(path: string): Promise<T> {
   return apiRequest<T>(path, { method: 'DELETE' })
-}
-
-export function fetchMeWithToken(token: string): Promise<import('./types').MeResponse> {
-  return apiRequest<import('./types').MeResponse>('/v1/me', {
-    method: 'GET',
-    tokenOverride: token,
-    handleUnauthorized: false,
-  })
 }

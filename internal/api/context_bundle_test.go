@@ -55,8 +55,9 @@ func TestContextBundleAPI(t *testing.T) {
 			"condition": "when composing context bundles",
 			"evidence":  []string{"capture:context-bundle-test"},
 		}), http.StatusCreated)
+	_, reviewerToken := env.createHumanTokenWithRole(fx.Token, "Context Bundle Reviewer", "admin")
 	activeLesson := decodeBodyAt[learning.Lesson](t,
-		env.doWithToken(http.MethodPost, "/v1/lessons/"+lesson.ID+"/review", fx.Token, map[string]any{
+		env.doWithToken(http.MethodPost, "/v1/lessons/"+lesson.ID+"/review", reviewerToken, map[string]any{
 			"decision": "approve",
 			"note":     "reviewed for context bundle test",
 		}), http.StatusOK)
@@ -127,6 +128,25 @@ func TestContextBundleAPI(t *testing.T) {
 		if tiny.BudgetTokens != 1 || tiny.UsedTokens > 1 || !tiny.Truncated ||
 			len(tiny.Instructions) != 0 || tiny.OmittedInstructions == 0 {
 			t.Fatalf("tiny bundle = %+v", tiny)
+		}
+	})
+
+	t.Run("exact budget exhaustion returns valid truncated bundle without retriever error", func(t *testing.T) {
+		budget := contextpack.EstimateTokens(instruction.Title) +
+			contextpack.EstimateTokens(instruction.Body) +
+			contextpack.EstimateTokens(activeLesson.Title) +
+			contextpack.EstimateTokens(activeLesson.Rule) +
+			contextpack.EstimateTokens(activeLesson.Condition)
+		rec := env.doWithToken(http.MethodPost, base+"/context-bundle", fx.Token, map[string]any{
+			"query":         "canary",
+			"budget_tokens": budget,
+		})
+		bundle := decodeBodyAt[contextpack.Bundle](t, rec, http.StatusOK)
+		if bundle.UsedTokens > bundle.BudgetTokens || bundle.UsedTokens != budget {
+			t.Fatalf("bundle tokens used=%d budget=%d want used<=budget and used=%d", bundle.UsedTokens, bundle.BudgetTokens, budget)
+		}
+		if len(bundle.Citations) != 0 || !bundle.Truncated || len(bundle.Warnings) == 0 {
+			t.Fatalf("exhausted bundle = %+v, want no citations, truncated=true, warnings", bundle)
 		}
 	})
 

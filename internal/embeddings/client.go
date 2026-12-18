@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/retrieval"
 )
 
@@ -25,6 +26,7 @@ const (
 	maxResponseBytes    = 64 << 20
 	maxProviderErrorLen = 300
 	providerErrorRead   = 4 << 10
+	maxDrainBytes       = 64 << 10
 )
 
 // Config configures an OpenAI-compatible embeddings client.
@@ -147,12 +149,16 @@ func (c *Client) Embed(ctx context.Context, texts []string) ([][]float64, error)
 }
 
 func (c *Client) embedBatch(ctx context.Context, texts []string) ([][]float64, error) {
+	redactedTexts := make([]string, len(texts))
+	for i, text := range texts {
+		redactedTexts[i], _ = redact.String(text)
+	}
 	requestBody, err := json.Marshal(struct {
 		Model string   `json:"model"`
 		Input []string `json:"input"`
 	}{
 		Model: c.model,
-		Input: texts,
+		Input: redactedTexts,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("embeddings: encode request: %w", err)
@@ -173,7 +179,7 @@ func (c *Client) embedBatch(ctx context.Context, texts []string) ([][]float64, e
 		})
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		_ = resp.Body.Close()
 	}()
 
@@ -302,7 +308,22 @@ type redactedError struct {
 
 func (e *redactedError) Error() string { return e.msg }
 
-func (e *redactedError) Unwrap() error { return e.err }
+// Unwrap never returns the raw transport error, which may contain unredacted
+// request details. It only preserves context cancellation sentinels so callers
+// can still classify cancellations safely.
+func (e *redactedError) Unwrap() error {
+	if e == nil || e.err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(e.err, context.Canceled):
+		return context.Canceled
+	case errors.Is(e.err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
 
 func buildEndpoint(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)

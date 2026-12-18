@@ -51,13 +51,13 @@ func New(s *store.Store, w *events.Writer, embedder Embedder) *Service {
 	return &Service{s: s, w: w, embedder: embedder}
 }
 
-func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error {
+func (s *Service) withTx(ctx context.Context, orgID string, fn func(tx *store.Tx) error) error {
 	if s == nil || s.s == nil {
 		return errors.New("retrieval: store is not configured")
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxTxAttempts; attempt++ {
-		lastErr = s.s.Tx(ctx, fn)
+		lastErr = s.s.OrgTx(ctx, orgID, fn)
 		if lastErr == nil {
 			return nil
 		}
@@ -150,7 +150,7 @@ func (s *Service) projectRead(ctx context.Context, orgID, projectID string) (pro
 	}
 	rows, err := queryRows(ctx, st,
 		`SELECT record::id(id) AS id, org_id, workspace_id FROM project
-			WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": projectID, "org_id": orgID})
 	if err != nil {
 		return projectScope{}, fmt.Errorf("retrieval: read project: %w", err)
@@ -164,7 +164,7 @@ func (s *Service) projectRead(ctx context.Context, orgID, projectID string) (pro
 func projectTx(ctx context.Context, tx *store.Tx, orgID, projectID string) (projectScope, error) {
 	rows, err := queryRowsTx(ctx, tx,
 		`SELECT record::id(id) AS id, org_id, workspace_id FROM project
-			WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": projectID, "org_id": orgID})
 	if err != nil {
 		return projectScope{}, fmt.Errorf("retrieval: read project: %w", err)

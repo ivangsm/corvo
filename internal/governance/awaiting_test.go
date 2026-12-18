@@ -30,8 +30,9 @@ func TestListAwaitingConfirmationsScopeAndLifecycle(t *testing.T) {
 	// Autonomous mode actions are recorded for review, never awaiting confirmation.
 	reviewIn := baseAction(f)
 	reviewIn.ActionType = "cache.purge"
-	reviewIn.ExecutionMode = "turbo"
-	if _, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("request_auto_awaiting"), reviewIn); err != nil {
+	reviewIn.RequesterPrincipalID = f.agent.PrincipalID
+	reviewIn.RequesterKind = "agent"
+	if _, err := f.svc.RequestDestructiveAction(ctx, f.agent, metaFor("request_auto_awaiting"), reviewIn); err != nil {
 		t.Fatalf("RequestDestructiveAction auto: %v", err)
 	}
 
@@ -91,10 +92,10 @@ func TestListAwaitingConfirmationsScopeAndLifecycle(t *testing.T) {
 		t.Fatalf("awaiting project3 = %+v err=%v", listedProjectThree, err)
 	}
 	// Approving project3's confirmation empties its awaiting queue with a non-nil slice.
-	if _, err := f.svc.DecideConfirmation(ctx, f.human, metaFor("decide_project3"), DecideConfirmationInput{
+	if _, err := f.svc.DecideConfirmation(ctx, f.reviewer, metaFor("decide_project3"), DecideConfirmationInput{
 		OrgID:               f.orgID,
 		ConfirmationID:      createdProjectThree.ID,
-		ApproverPrincipalID: f.human.PrincipalID,
+		ApproverPrincipalID: f.reviewer.PrincipalID,
 		Approve:             true,
 	}); err != nil {
 		t.Fatalf("DecideConfirmation project3: %v", err)
@@ -108,10 +109,10 @@ func TestListAwaitingConfirmationsScopeAndLifecycle(t *testing.T) {
 	}
 
 	// Deciding the confirmation removes it from the awaiting queue.
-	if _, err := f.svc.DecideConfirmation(ctx, f.human, metaFor("decide_awaiting"), DecideConfirmationInput{
+	if _, err := f.svc.DecideConfirmation(ctx, f.reviewer, metaFor("decide_awaiting"), DecideConfirmationInput{
 		OrgID:               f.orgID,
 		ConfirmationID:      first.ID,
-		ApproverPrincipalID: f.human.PrincipalID,
+		ApproverPrincipalID: f.reviewer.PrincipalID,
 		Approve:             true,
 	}); err != nil {
 		t.Fatalf("DecideConfirmation: %v", err)

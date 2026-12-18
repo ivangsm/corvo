@@ -241,6 +241,9 @@ func streamOptions(poll, heartbeat time.Duration) func(*api.Options) {
 	return func(opts *api.Options) {
 		opts.OutboxStreamPollInterval = poll
 		opts.OutboxStreamHeartbeatInterval = heartbeat
+		if poll > 0 {
+			opts.OutboxStreamAuthRevalidateInterval = poll
+		}
 	}
 }
 

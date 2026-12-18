@@ -64,23 +64,19 @@ func TestEmbeddingDegradationAndPartialFailure(t *testing.T) {
 		}
 	})
 
-	t.Run("embed error failed status", func(t *testing.T) {
+	t.Run("embed error is retryable and non-destructive", func(t *testing.T) {
 		emb := &fakeEmbedder{failErr: errors.New("provider down")}
 		svc := New(s, events.NewWriter(), emb)
 		memID := mustID(t, id.PrefixMemory)
-		res := indexWith(t, svc, memID, "emb/error", "errortopic webhook retry content", 1)
-		if !res.Degraded || res.Embedded != 0 || res.Failed != 1 {
-			t.Fatalf("error embedder result = %+v", res)
+		if _, err := svc.IndexMemory(ctx, f.Actor, metaFor("emb_error"), f.OrgID, f.WorkspaceID, f.ProjectID,
+			memID, "emb/error", 1, "hash_emb_error", "errortopic webhook retry content"); err == nil {
+			t.Fatalf("IndexMemory with failing provider succeeded, want error")
 		}
-		if statuses(res)[0] != statusFailed {
-			t.Fatalf("error embedder chunk status = %v", statuses(res))
+		if rows := requireRows(t, s, `SELECT id FROM memory_chunk WHERE memory_id = $id;`, map[string]any{"id": memID}); len(rows) != 0 {
+			t.Fatalf("error embedder wrote chunks: %#v", rows)
 		}
-		if vectors := requireRows(t, s, `SELECT id FROM memory_chunk_vector WHERE memory_id = $id;`, map[string]any{"id": memID}); len(vectors) != 0 {
-			t.Fatalf("error embedder wrote vectors: %#v", vectors)
-		}
-		lex, err := svc.Search(ctx, f.Actor, f.OrgID, f.ProjectID, SearchRequest{Query: "errortopic", Mode: ModeLexical})
-		if err != nil || len(lex.Hits) != 1 || lex.Hits[0].ChunkID != res.Chunks[0].ID {
-			t.Fatalf("lexical fallback after embed error = %+v err=%v", lex, err)
+		if rows := requireRows(t, s, `SELECT id FROM memory_chunk_vector WHERE memory_id = $id;`, map[string]any{"id": memID}); len(rows) != 0 {
+			t.Fatalf("error embedder wrote vectors: %#v", rows)
 		}
 	})
 
@@ -244,28 +240,26 @@ func TestReindexReplacesOldAndFailedTxPreservesPrevious(t *testing.T) {
 		t.Fatalf("failed new index rows = %#v", rows)
 	}
 
-	// Reindexing with a failing embedder drops old vectors and stores failed
-	// chunks for the new revision.
+	// Reindexing with a failing embedder returns an error and must not
+	// destructively replace the previous revision's chunks or vectors.
 	failSvc := New(s, events.NewWriter(), &fakeEmbedder{failErr: errors.New("down")})
-	revFail, err := failSvc.IndexMemory(ctx, f.Actor, metaFor("reindexfail"), f.OrgID, f.WorkspaceID, f.ProjectID, memID, key, 4, "hash_rev4", "uniquerev4token betatopic content")
-	if err != nil {
-		t.Fatalf("reindex failing embedder: %v", err)
+	if _, err := failSvc.IndexMemory(ctx, f.Actor, metaFor("reindexfail"), f.OrgID, f.WorkspaceID, f.ProjectID, memID, key, 3, "hash_rev3", "uniquerev3token betatopic content"); err == nil {
+		t.Fatalf("reindex with failing embedder succeeded, want error")
 	}
-	if !revFail.Degraded || revFail.Embedded != 0 || revFail.Failed != 1 || revFail.Chunks[0].EmbeddingStatus != statusFailed {
-		t.Fatalf("reindex failed result = %+v", revFail)
+	chunkRows = requireRows(t, s, `SELECT record::id(id) AS id, revision_seq, revision_hash, text FROM memory_chunk WHERE memory_id = $id;`, map[string]any{"id": memID})
+	if len(chunkRows) != 1 || chunkRows[0]["revision_hash"] != "hash_rev2" {
+		t.Fatalf("failed reindex clobbered previous chunks: %#v", chunkRows)
 	}
-	if rows := requireRows(t, s, `SELECT id FROM memory_chunk_vector WHERE memory_id = $id;`, map[string]any{"id": memID}); len(rows) != 0 {
-		t.Fatalf("old vectors not removed on failed reindex: %#v", rows)
+	vecRows = requireRows(t, s, `SELECT chunk_id, revision_hash FROM memory_chunk_vector WHERE memory_id = $id;`, map[string]any{"id": memID})
+	if len(vecRows) != 1 || vecRows[0]["revision_hash"] != "hash_rev2" {
+		t.Fatalf("failed reindex clobbered previous vectors: %#v", vecRows)
 	}
-	lex4, err := svc.Search(ctx, f.Actor, f.OrgID, f.ProjectID, SearchRequest{Query: "uniquerev4token", Mode: ModeLexical})
-	if err != nil || len(lex4.Hits) != 1 || lex4.Hits[0].RevisionSeq != 4 || lex4.Hits[0].RevisionHash != "hash_rev4" {
-		t.Fatalf("failing reindex lexical search = %+v err=%v", lex4, err)
+	lex4, err := svc.Search(ctx, f.Actor, f.OrgID, f.ProjectID, SearchRequest{Query: "uniquerev3token", Mode: ModeLexical})
+	if err != nil || len(lex4.Hits) != 0 {
+		t.Fatalf("failed revision became searchable: %+v err=%v", lex4, err)
 	}
-	vec4, err := svc.Search(ctx, f.Actor, f.OrgID, f.ProjectID, SearchRequest{
-		Query: "uniquerev4token", Mode: ModeVector,
-		QueryEmbedding: explicitVector(VectorDimensions, map[int]float64{25: 1}),
-	})
-	if err != nil || len(vec4.Hits) != 0 {
-		t.Fatalf("old vector still searchable after failed reindex: %+v err=%v", vec4, err)
+	stillPrev, err := svc.Search(ctx, f.Actor, f.OrgID, f.ProjectID, SearchRequest{Query: "uniquenewtoken", Mode: ModeLexical})
+	if err != nil || len(stillPrev.Hits) != 1 || stillPrev.Hits[0].RevisionHash != "hash_rev2" {
+		t.Fatalf("previous revision lost after failed reindex: %+v err=%v", stillPrev, err)
 	}
 }

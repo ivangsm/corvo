@@ -89,14 +89,14 @@ func TestLessonLifecycleScopesExpiryAndRetire(t *testing.T) {
 		t.Fatalf("active lessons before review = %#v, want non-nil empty", active)
 	}
 
-	approved, err := f.svc.ReviewLesson(f.ctx, f.agent, metaFor("les_approve"), ReviewLessonInput{
+	approved, err := f.svc.ReviewLesson(f.ctx, f.reviewer, metaFor("les_approve"), ReviewLessonInput{
 		OrgID: f.orgID, LessonID: projectLesson.ID, Decision: "approve",
 		Note: "looks good password=reviewsecret123",
 	})
 	if err != nil {
 		t.Fatalf("ReviewLesson approve: %v", err)
 	}
-	if approved.Status != "active" || approved.ReviewedBy == nil || *approved.ReviewedBy != f.agent.PrincipalID ||
+	if approved.Status != "active" || approved.ReviewedBy == nil || *approved.ReviewedBy != f.reviewer.PrincipalID ||
 		approved.ReviewNote == nil || !strings.Contains(*approved.ReviewNote, "[REDACTED]") ||
 		strings.Contains(*approved.ReviewNote, "reviewsecret123") {
 		t.Fatalf("approved lesson = %+v", approved)
@@ -149,7 +149,7 @@ func TestLessonLifecycleScopesExpiryAndRetire(t *testing.T) {
 		OrgID: f.orgID, Scope: "org",
 		Title: "Org lesson title", Rule: "Rule for org", Condition: "Condition for org",
 		Evidence: []string{"cap_org_evidence"},
-	}, f.agent, "org ok")
+	}, f.reviewer, "org ok")
 	if orgLesson.WorkspaceID != nil || orgLesson.ProjectID != nil || orgLesson.Scope != "org" {
 		t.Fatalf("org lesson = %+v", orgLesson)
 	}
@@ -191,7 +191,7 @@ func TestLessonLifecycleScopesExpiryAndRetire(t *testing.T) {
 		OrgID: f.orgID, WorkspaceID: f.ws2ID, Scope: "workspace",
 		Title: "WS2 lesson title", Rule: "Rule for ws2", Condition: "Condition for ws2",
 		Evidence: []string{"cap_ws2_evidence"},
-	}, f.human, "ws2 ok")
+	}, f.reviewer, "ws2 ok")
 	projectLesson2 := proposeAndApprove("project_lesson_2", f.agent, ProposeLessonInput{
 		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID, Scope: "project",
 		Title: "Second project lesson title", Rule: "Second project rule", Condition: "Second project condition",
@@ -202,7 +202,7 @@ func TestLessonLifecycleScopesExpiryAndRetire(t *testing.T) {
 		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID, Scope: "project",
 		Title: "Expired lesson title", Rule: "Expired rule", Condition: "Expired condition",
 		Evidence: []string{"cap_expired_evidence"}, ExpiresAt: &past,
-	}, f.human, "approved but expired")
+	}, f.reviewer, "approved but expired")
 	if expiredLesson.ExpiresAt == nil {
 		t.Fatalf("expired lesson expires_at is nil")
 	}
@@ -436,7 +436,7 @@ func TestLessonValidationRollbackAndIsolation(t *testing.T) {
 		{name: "long note", actor: f.human, meta: metaFor("rev_v_note"), in: ReviewLessonInput{
 			OrgID: f.orgID, LessonID: proposed.ID, Decision: "approve", Note: strings.Repeat("n", maxReviewNoteLength+1),
 		}, code: apperr.CodeInvalidArgument},
-		{name: "rollback on audit validation failure", actor: f.human, meta: events.Meta{}, in: ReviewLessonInput{OrgID: f.orgID, LessonID: proposed.ID, Decision: "approve"}, code: apperr.CodeInvalidArgument},
+		{name: "rollback on audit validation failure", actor: f.reviewer, meta: events.Meta{}, in: ReviewLessonInput{OrgID: f.orgID, LessonID: proposed.ID, Decision: "approve"}, code: apperr.CodeInvalidArgument},
 	}
 	for _, tc := range reviewCases {
 		t.Run("review_"+tc.name, func(t *testing.T) {
@@ -459,7 +459,7 @@ func TestLessonValidationRollbackAndIsolation(t *testing.T) {
 	// Proposed and rejected lessons cannot be retired.
 	_, err = f.svc.RetireLesson(f.ctx, f.human, metaFor("les_retire_proposed"), f.orgID, proposed.ID, "cannot retire proposed")
 	requireAppCode(t, err, apperr.CodeConflict)
-	rejected, err := f.svc.ReviewLesson(f.ctx, f.human, metaFor("les_reject_val"), ReviewLessonInput{
+	rejected, err := f.svc.ReviewLesson(f.ctx, f.reviewer, metaFor("les_reject_val"), ReviewLessonInput{
 		OrgID: f.orgID, LessonID: proposed.ID, Decision: "reject", Note: "no",
 	})
 	if err != nil || rejected.Status != "rejected" {
@@ -545,7 +545,7 @@ func TestLessonValidationRollbackAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeLesson other org: %v", err)
 	}
-	otherActive, err := f.svc.ReviewLesson(f.ctx, f.otherActor, metaFor("les_other_review"), ReviewLessonInput{
+	otherActive, err := f.svc.ReviewLesson(f.ctx, f.otherReviewer, metaFor("les_other_review"), ReviewLessonInput{
 		OrgID: f.otherOrgID, LessonID: otherProposal.ID, Decision: "approve", Note: "other ok",
 	})
 	if err != nil || otherActive.Status != "active" {

@@ -20,8 +20,9 @@ func TestGovernanceAPIFlow(t *testing.T) {
 		"kind":         "agent",
 		"display_name": "Governance Agent",
 		"agent_parameters": map[string]any{
-			"provider": "test",
-			"model":    "test-model",
+			"provider":       "test",
+			"model":          "test-model",
+			"execution_mode": "turbo",
 		},
 	}), http.StatusCreated).Principal
 	agentToken := decodeBodyAt[identity.IssuedToken](t, env.doWithToken(http.MethodPost, "/v1/principals/"+agent.ID+"/tokens", fx.Token, map[string]any{
@@ -30,7 +31,7 @@ func TestGovernanceAPIFlow(t *testing.T) {
 
 	var conflict governance.ConflictRecord
 	t.Run("open conflict resolve and pending list", func(t *testing.T) {
-		rec := env.doWithToken(http.MethodPost, "/v1/conflicts", fx.Token, map[string]any{
+		rec := env.doWithToken(http.MethodPost, "/v1/conflicts", agentToken, map[string]any{
 			"kind":       "memory",
 			"scope":      "project",
 			"project_id": fx.Project.ID,
@@ -41,7 +42,7 @@ func TestGovernanceAPIFlow(t *testing.T) {
 		})
 		conflict = decodeBodyAt[governance.ConflictRecord](t, rec, http.StatusCreated)
 		if conflict.State != "open" || conflict.Kind != "memory" || conflict.Scope != "project" ||
-			conflict.RequesterPrincipalID != fx.Owner.ID || conflict.RequesterKind != "human" ||
+			conflict.RequesterPrincipalID != agent.ID || conflict.RequesterKind != "agent" ||
 			conflict.ProjectID == nil || *conflict.ProjectID != fx.Project.ID ||
 			len(conflict.Contenders) != 2 {
 			t.Fatalf("conflict = %+v", conflict)
@@ -86,21 +87,21 @@ func TestGovernanceAPIFlow(t *testing.T) {
 	})
 
 	t.Run("policy floor blocks requester fallback", func(t *testing.T) {
-		rec := env.doWithToken(http.MethodPost, "/v1/conflicts", fx.Token, map[string]any{
+		rec := env.doWithToken(http.MethodPost, "/v1/conflicts", agentToken, map[string]any{
 			"kind":                   "policy",
 			"scope":                  "project",
 			"project_id":             fx.Project.ID,
 			"policy_floor_applied":   "platform-security",
 			"contenders":             []map[string]any{{"source": "policy:safety", "scope": "org", "author": "owner"}},
-			"requester_principal_id": agent.ID,
-			"requester_kind":         "agent",
+			"requester_principal_id": fx.Owner.ID,
+			"requester_kind":         "human",
 			"automated":              true,
 		})
 		c := decodeBodyAt[governance.ConflictRecord](t, rec, http.StatusCreated)
 		if c.RequesterPrincipalID != agent.ID || c.RequesterKind != "agent" || !c.Automated {
-			t.Fatalf("conflict with explicit requester = %+v", c)
+			t.Fatalf("conflict with spoofed requester body = %+v", c)
 		}
-		fallback := env.doWithToken(http.MethodPost, "/v1/conflicts/"+c.ID+"/resolve", fx.Token, map[string]any{
+		fallback := env.doWithToken(http.MethodPost, "/v1/conflicts/"+c.ID+"/resolve", agentToken, map[string]any{
 			"state":  "auto_resolved_requester",
 			"reason": "requester wins",
 		})
@@ -128,7 +129,7 @@ func TestGovernanceAPIFlow(t *testing.T) {
 		blocking = decodeBodyAt[governance.ConfirmationRecord](t, rec, http.StatusCreated)
 		if blocking.State != "awaiting_confirmation" || !blocking.RequiresBlocking ||
 			blocking.RequesterPrincipalID != fx.Owner.ID || blocking.RequesterKind != "human" ||
-			blocking.ExecutionMode != "interactive" || blocking.ModeSource != "declared" {
+			blocking.ExecutionMode != "interactive" || blocking.ModeSource != "verified" {
 			t.Fatalf("blocking confirmation = %+v", blocking)
 		}
 
@@ -142,7 +143,7 @@ func TestGovernanceAPIFlow(t *testing.T) {
 		})
 		assertError(t, denyNoReason, http.StatusBadRequest, "invalid_argument", "")
 
-		approver, approverToken := env.createHumanToken(fx.Token, "Approver Human")
+		approver, approverToken := env.createHumanTokenWithRole(fx.Token, "Approver Human", "admin")
 		decided := decodeBodyAt[governance.ConfirmationRecord](t, env.doWithToken(http.MethodPost, "/v1/confirmations/"+blocking.ID+"/decision", approverToken, map[string]any{
 			"approve": true,
 			"reason":  "approved by reviewer",
@@ -159,15 +160,15 @@ func TestGovernanceAPIFlow(t *testing.T) {
 
 	var recorded governance.ConfirmationRecord
 	t.Run("turbo confirmation review queue and review", func(t *testing.T) {
-		rec := env.doWithToken(http.MethodPost, "/v1/confirmations", fx.Token, map[string]any{
+		rec := env.doWithToken(http.MethodPost, "/v1/confirmations", agentToken, map[string]any{
 			"project_id":     fx.Project.ID,
 			"action_type":    "drop_table",
 			"action_digest":  "sha256:def456",
 			"target_type":    "table",
 			"target_id":      "sessions",
 			"target_version": "1",
-			"execution_mode": "turbo",
-			"mode_source":    "verified",
+			"execution_mode": "interactive",
+			"mode_source":    "declared",
 		})
 		recorded = decodeBodyAt[governance.ConfirmationRecord](t, rec, http.StatusCreated)
 		if recorded.State != "recorded_for_review" || recorded.RequiresBlocking ||

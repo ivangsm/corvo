@@ -128,15 +128,20 @@ func (s *Service) RecordMistake(ctx context.Context, actor events.Actor, meta ev
 	}
 
 	var result MistakeRecord
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
 			return err
+		}
+		if taskID != "" {
+			if err := validateTaskReferenceInTenant(ctx, tx, in.OrgID, projectID, taskID); err != nil {
+				return err
+			}
 		}
 		mistakeID, err := newID(id.PrefixMistake)
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx,
+		rows, err := queryRowsTx(ctx, tx,
 			`CREATE mistake_record SET
 				id = $id,
 				org_id = $org_id,
@@ -151,7 +156,7 @@ func (s *Service) RecordMistake(ctx context.Context, actor events.Actor, meta ev
 				recurrence_trigger = $recurrence_trigger,
 				verification = $verification,
 				status = 'open',
-				scope = $scope;`,
+				scope = $scope RETURN AFTER;`,
 			map[string]any{
 				"id":                       mistakeID,
 				"org_id":                   in.OrgID,
@@ -166,21 +171,14 @@ func (s *Service) RecordMistake(ctx context.Context, actor events.Actor, meta ev
 				"recurrence_trigger":       recurrenceTrigger,
 				"verification":             verification,
 				"scope":                    scope,
-			}); err != nil {
-			return fmt.Errorf("learning: create mistake record: %w", err)
-		}
-
-		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+mistakeProjection+` FROM mistake_record
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
-			map[string]any{"id": mistakeID, "org_id": in.OrgID})
+			})
 		if err != nil {
-			return fmt.Errorf("learning: read mistake record: %w", err)
+			return fmt.Errorf("learning: create mistake record: %w", err)
 		}
 		if len(rows) != 1 {
 			return fmt.Errorf("learning: mistake record %s not found after create", mistakeID)
 		}
-		record := decodeMistake(rows[0])
+		record := decodeMistake(store.NormalizeRow(rows[0]))
 
 		auditMeta := map[string]any{
 			"organization_id":           in.OrgID,
@@ -253,13 +251,13 @@ func (s *Service) UpdateMistakeStatus(ctx context.Context, actor events.Actor, m
 	}
 
 	var result MistakeRecord
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		if err := validateOrgExists(ctx, tx, in.OrgID); err != nil {
 			return err
 		}
 		rows, err := queryRowsTx(ctx, tx,
 			`SELECT `+mistakeProjection+` FROM mistake_record
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+				WHERE id = type::record('mistake_record', $id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"id": mistakeID, "org_id": in.OrgID})
 		if err != nil {
 			return fmt.Errorf("learning: read mistake record: %w", err)
@@ -285,23 +283,17 @@ func (s *Service) UpdateMistakeStatus(ctx context.Context, actor events.Actor, m
 			return apperr.Conflict(fmt.Sprintf("mistake status transition from %s to %s is not allowed", existing.Status, newStatus))
 		}
 
-		if err := tx.Exec(ctx,
-			`UPDATE mistake_record SET status = $status, updated_at = time::now()
-				WHERE record::id(id) = $id AND org_id = $org_id;`,
-			map[string]any{"id": mistakeID, "org_id": in.OrgID, "status": newStatus}); err != nil {
-			return fmt.Errorf("learning: update mistake status: %w", err)
-		}
 		updatedRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+mistakeProjection+` FROM mistake_record
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
-			map[string]any{"id": mistakeID, "org_id": in.OrgID})
+			`UPDATE mistake_record SET status = $status, updated_at = time::now()
+				WHERE id = type::record('mistake_record', $id) AND org_id = $org_id RETURN AFTER;`,
+			map[string]any{"id": mistakeID, "org_id": in.OrgID, "status": newStatus})
 		if err != nil {
-			return fmt.Errorf("learning: read updated mistake record: %w", err)
+			return fmt.Errorf("learning: update mistake status: %w", err)
 		}
 		if len(updatedRows) != 1 {
 			return fmt.Errorf("learning: mistake record %s not found after status update", mistakeID)
 		}
-		updated := decodeMistake(updatedRows[0])
+		updated := decodeMistake(store.NormalizeRow(updatedRows[0]))
 
 		auditMeta := map[string]any{
 			"organization_id": in.OrgID,

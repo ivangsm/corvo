@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/governance"
@@ -75,14 +76,9 @@ func (s *server) handleOpenConflict(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	requesterPrincipalID := req.RequesterPrincipalID
-	if requesterPrincipalID == "" {
-		requesterPrincipalID = ac.actor.PrincipalID
-	}
-	requesterKind := req.RequesterKind
-	if requesterKind == "" {
-		requesterKind = ac.actor.Kind
-	}
+	// requester_principal_id and requester_kind in the request body are
+	// ignored for backward compatibility; the requester is always derived from
+	// the authenticated actor.
 	record, err := s.governance.OpenConflict(r.Context(), ac.actor, ac.meta, governance.OpenConflictInput{
 		OrgID:                ac.actor.OrgID,
 		WorkspaceID:          req.WorkspaceID,
@@ -90,8 +86,8 @@ func (s *server) handleOpenConflict(w http.ResponseWriter, r *http.Request) {
 		Kind:                 req.Kind,
 		Scope:                req.Scope,
 		Contenders:           req.Contenders,
-		RequesterPrincipalID: requesterPrincipalID,
-		RequesterKind:        requesterKind,
+		RequesterPrincipalID: ac.actor.PrincipalID,
+		RequesterKind:        ac.actor.Kind,
 		Automated:            req.Automated,
 		PolicyFloorApplied:   req.PolicyFloorApplied,
 		Deadline:             deadline,
@@ -140,8 +136,26 @@ func (s *server) handleListPendingConflicts(w http.ResponseWriter, r *http.Reque
 		httpapi.WriteError(w, r, apperr.Unavailable("governance service unavailable"))
 		return
 	}
-	conflicts, err := s.governance.ListPendingConflicts(r.Context(), ac.actor, ac.actor.OrgID,
-		r.URL.Query().Get("project_id"))
+	query, err := parseListQuery(r, "project_id", "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	projectID := strings.TrimSpace(query["project_id"])
+	if projectID != "" {
+		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
+		if err != nil {
+			httpapi.WriteError(w, r, err)
+			return
+		}
+		projectID = project.ID
+	}
+	conflicts, err := s.governance.ListPendingConflicts(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -257,8 +271,26 @@ func (s *server) handleListReviewQueue(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("governance service unavailable"))
 		return
 	}
-	records, err := s.governance.ListReviewQueue(r.Context(), ac.actor, ac.actor.OrgID,
-		r.URL.Query().Get("project_id"))
+	query, err := parseListQuery(r, "project_id", "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	projectID := strings.TrimSpace(query["project_id"])
+	if projectID != "" {
+		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
+		if err != nil {
+			httpapi.WriteError(w, r, err)
+			return
+		}
+		projectID = project.ID
+	}
+	records, err := s.governance.ListReviewQueue(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return

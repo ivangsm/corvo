@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/httpapi"
@@ -169,11 +170,21 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	query := r.URL.Query()
+	query, err := parseListQuery(r, "status", "assignee_principal_id", "parent_task_id", "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	tasks, err := s.work.ListTasks(r.Context(), ac.actor, ac.actor.OrgID, project.ID, work.TaskFilter{
-		Status:              query.Get("status"),
-		AssigneePrincipalID: query.Get("assignee_principal_id"),
-		ParentTaskID:        query.Get("parent_task_id"),
+		Status:              strings.TrimSpace(query["status"]),
+		AssigneePrincipalID: strings.TrimSpace(query["assignee_principal_id"]),
+		ParentTaskID:        strings.TrimSpace(query["parent_task_id"]),
+		Limit:               limit,
 	})
 	if err != nil {
 		httpapi.WriteError(w, r, err)

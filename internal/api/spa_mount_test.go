@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/ivangsm/corvo/internal/api"
+	"github.com/ivangsm/corvo/internal/web"
 )
 
 func TestSPAMountingAndLegacyRedirects(t *testing.T) {
@@ -123,4 +124,21 @@ func TestNoSPAMountingKeepsRootAndLegacyPanel404(t *testing.T) {
 		rec := env.do(http.MethodGet, target, map[string]string{"X-Request-ID": "req-nospa-404"}, nil)
 		assertError(t, rec, http.StatusNotFound, "not_found", "req-nospa-404")
 	}
+}
+
+func TestSPAAndLegacyWebAreMutuallyExclusive(t *testing.T) {
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
+			t.Fatalf("api.New succeeded with both Options.SPA and Options.Web set")
+		}
+		msg, ok := recovered.(string)
+		if !ok || !strings.Contains(msg, "mutually exclusive") || !strings.Contains(msg, "Options.SPA") || !strings.Contains(msg, "Options.Web") {
+			t.Fatalf("panic = %v, want clear mutual-exclusion message", recovered)
+		}
+	}()
+	api.New(api.Options{
+		SPA: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+		Web: web.New(web.Deps{}),
+	})
 }

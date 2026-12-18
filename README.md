@@ -2,29 +2,29 @@
 
 **Corvo** is a central server for teams of humans and agents that unifies auditable memory, work coordination, and human supervision under one identity, provenance, and audit model.
 
-- **Engine:** Go 1.27 and SurrealDB 4.1.1 (documents, graph, FTS, vectors, transactions, and notifications in one engine).
+- **Engine:** Go 1.27.5 and SurrealDB 4.1.1 (documents, graph, FTS, vectors, and transactions in one engine).
 - **Interfaces:** HTTP API `/v1`, `corvo` CLI, `corvo-mcp` stdio MCP server, and web panel at `/app/`.
 - **Panel:** Vue 3 + TypeScript + Vite + Tailwind CSS 4, built only with Bun.
 
 ## Features
 
-- **Identity and tenancy:** organizations, workspaces, projects, human and agent principals, agent profiles with model/provider/execution mode, revocable Bearer tokens, and roles as metadata. Corvo authenticates and records provenance; tool permissions for agents remain with the LLM/harness.
+- **Identity, tenancy, and RBAC:** organizations, workspaces, projects, human and agent principals, declared agent profiles/parameters, revocable Bearer tokens, and role metadata. Administrative operations (workspaces, projects, principals, tokens, workflows, instructions, lesson review, confirmation decisions/reviews, and conflict resolution/governance) require an administrative human (`owner` or `admin` role); members and agents cannot perform them. Self-approval and self-review are rejected (a requester cannot decide/review their own confirmation, a lesson proposer cannot review their own candidate, and conflict requesters cannot resolve as `resolved_by_user`). Corvo authenticates and records provenance; tool permissions for agents remain with the LLM/harness.
 - **Versioned memory:** strict OCC with `expected_parent_hash`, stale-revision diff, hash-chained history, archive/restore, provenance, and evidence-backed links.
-- **Knowledge graph:** typed anchors (`memory`, `task`, `handoff`, `file`, `symbol`, `service`, `artifact`) and edges with relation, evidence, source, and active state; traversal by direction, depth, and relation filters.
-- **Retrieval:** deterministic chunking, BM25 FTS search, HNSW vector search (1536 dimensions), weighted RRF hybrid search, lexical fallback, and context packs with token budgets and citations.
-- **Embeddings and auto-indexing:** configurable OpenAI-compatible client and a durable worker that indexes memory stores/restores and removes archived memory from the index, using per-organization cursors.
-- **Work and workflows:** versioned per-project workflow with states, transitions, WIP limits, and immutable versions; tasks/subtasks, priorities, assignees, due dates, claims with leases/fencing, renewal, reclaim, transitions, and handoffs with evidence.
+- **Knowledge graph:** typed anchors (`memory`, `task`, `handoff`, `file`, `symbol`, `service`, `artifact`; kinds are normalized case-insensitively and unknown kinds are rejected) and edges with relation, evidence, source, and active state; traversal by direction, depth, and relation filters.
+- **Retrieval:** deterministic chunking, BM25 FTS search, HNSW vector search (1536 dimensions), weighted RRF hybrid search, and context packs with token budgets and citations. In `hybrid` mode a missing/mismatched embedder or embedding failure degrades to lexical-only results with warnings; in `vector` mode without an embedder or `query_embedding`, Corvo returns empty hits marked `degraded` with a warning.
+- **Embeddings and auto-indexing:** configurable OpenAI-compatible client and a durable worker that consumes the outbox with per-organization cursors, indexes memory stores/restores, and removes archived memory from the index. The API also purges the search index synchronously on archive and best-effort reindexes on restore.
+- **Work and workflows:** versioned per-project workflow with states, transitions, WIP limits, and immutable versions; tasks/subtasks, priorities, assignees, due dates, claims with leases/fencing, renewal, reclaim, transitions, and handoffs with evidence (handoff outcome accepts any nonblank string up to 50 characters).
 - **Time and statistics:** manual entries, timers with ownership, and derived project metrics (status, priority, active/stuck leases, tracked time, handoffs, transitions, average cycle time).
 - **Instructions and governance:** prioritized, versioned instructions per scope (`org`/`workspace`/`project`) with acknowledgements; durable conflicts; destructive-action confirmations that block and ask for a decision in interactive/unknown modes, while `auto`/`turbo` modes record them in a review queue.
-- **Learning:** structured manual/automatic capture with secret redaction and dedupe, feedback, mistakes with a state lifecycle, and candidate lessons with review/retirement. Canonical memory is never rewritten silently.
-- **Audit and outbox:** per-project hash-chained audit written in the same transaction as each mutation, chain verification, paginated event reads, durable outbox, and cursor-based SSE stream (`/v1/outbox/stream`).
-- **Operations:** `.dockerignore`, multi-stage `Dockerfile`, `docker-compose.yml`, health/readiness endpoints, `corvo doctor`, and integration smoke tests.
+- **Learning:** structured manual/automatic capture with secret redaction and 24-hour dedupe (duplicate capture returns the existing event with HTTP 200 and `deduplicated: true`), feedback, mistakes with a state lifecycle, and candidate lessons with review/retirement. Canonical memory is never rewritten silently.
+- **Audit and outbox:** hash-chained audit written in the same transaction as each mutation (project chains when a project is present, otherwise workspace/org chains), chain verification supporting legacy `corvo.audit.v1` and current `corvo.audit.v2` hashes, paginated event reads, durable outbox, and a cursor-based SSE stream (`/v1/outbox/stream`) fed by a shared per-organization outbox poller.
+- **Operations:** `.dockerignore`, multi-stage `Dockerfile` with healthcheck, `docker-compose.yml`, health/readiness endpoints, automated and on-demand SurrealDB backup worker with retention and documented restore, in-memory HTTP rate limiting, authenticated Prometheus `/metrics`, `corvo doctor`, embedded migrations, and integration tests.
 
 ## Quickstart with Docker
 
 Requirements: Docker and Docker Compose.
 
-`docker-compose.yml` starts persistent SurrealDB 4.1.1 on the `corvo-data` volume and `corvod` on `127.0.0.1:8080`. Secrets are required and have no defaults.
+`docker-compose.yml` starts persistent SurrealDB 4.1.1 on the `corvo-data` volume (with a healthcheck) and `corvod` on `127.0.0.1:8080`, plus the persistent `corvo-backups` volume mounted at `/backups` for automated backups (`CORVO_BACKUP_DIR=/backups`, default interval `24h`, retention `7`). `corvod` waits for `surrealdb` with `condition: service_healthy`. Secrets are required and have no defaults.
 
 ```bash
 # From the repository root; you may store these values in a local, untracked .env file.
@@ -36,7 +36,9 @@ curl -sf http://127.0.0.1:8080/healthz
 curl -sf http://127.0.0.1:8080/readyz
 ```
 
-Bootstrap an organization and owner (can also provision additional organizations when `CORVO_BOOTSTRAP_TOKEN` is presented; the resulting token is shown only once):
+The compose service passes optional `CORVO_EMBEDDING_*` variables through to `corvod`; leave them empty to disable embeddings. The image healthcheck runs `corvo ready`.
+
+Bootstrap the organization and human `owner` (single-use; creating the owner token; the plaintext token is shown only once):
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/bootstrap \
@@ -44,6 +46,8 @@ curl -sS -X POST http://127.0.0.1:8080/v1/bootstrap \
   -H "Content-Type: application/json" \
   -d '{"organization_name":"Corvo","owner_display_name":"Owner","owner_email":"owner@example.com"}'
 ```
+
+Bootstrap succeeds only once, when no organization exists. If an organization already exists, `POST /v1/bootstrap` returns `409 conflict` and creates nothing.
 
 Open the panel at `http://127.0.0.1:8080/` (redirects to `/app/`) and sign in with the `corvo_...` token returned by bootstrap.
 
@@ -86,10 +90,14 @@ export CORVO_SURREAL_NAMESPACE="corvo"
 export CORVO_SURREAL_DATABASE="corvo"
 export CORVO_POOL_SIZE="8"
 export CORVO_BOOTSTRAP_TOKEN="<token of at least 32 characters>"
+# Optional automated backups; leave CORVO_BACKUP_DIR unset/empty to disable.
+export CORVO_BACKUP_DIR="/var/lib/corvo/backups"
+export CORVO_BACKUP_INTERVAL="24h"
+export CORVO_BACKUP_RETENTION="7"
 ./bin/corvod
 ```
 
-On startup, `corvod` applies pending migrations and starts the memory indexer worker.
+On startup, `corvod` connects to SurrealDB (retrying with backoff), applies pending embedded migrations (`0001`–`0010`), starts the memory indexer worker, and (when `CORVO_BACKUP_DIR` is set) starts the backup worker; if `CORVO_BACKUP_DIR` is empty, it logs an explicit `automated backups disabled` warning at startup. The server itself serves plain HTTP; bind it to loopback or place it behind a TLS-terminating reverse proxy when exposed beyond the host.
 
 ## Server Configuration
 
@@ -98,19 +106,96 @@ All variables are read at startup. Missing secrets fail fast, and secrets are ne
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `CORVO_LISTEN_ADDR` | No | `127.0.0.1:8080` | HTTP listen address. |
-| `CORVO_SURREAL_URL` | Yes | — | SurrealDB `ws://` or `wss://` URL. |
+| `CORVO_SURREAL_URL` | Yes | — | SurrealDB `ws://` or `wss://` URL; `ws://` is accepted only for loopback hosts (non-loopback requires `wss://`). |
 | `CORVO_SURREAL_USERNAME` | Yes | — | SurrealDB username. |
 | `CORVO_SURREAL_PASSWORD` | Yes | — | SurrealDB password. |
 | `CORVO_SURREAL_NAMESPACE` | No | `corvo` | SurrealDB namespace. |
 | `CORVO_SURREAL_DATABASE` | No | `corvo` | SurrealDB database. |
 | `CORVO_POOL_SIZE` | No | `8` | Connection pool size (1–64). |
-| `CORVO_BOOTSTRAP_TOKEN` | Yes | — | Secret for `POST /v1/bootstrap` (minimum 32 characters). |
+| `CORVO_BOOTSTRAP_TOKEN` | Yes | — | Secret for `POST /v1/bootstrap`; at least 32 characters, no leading/trailing whitespace, and not a degenerate repeated token. |
+| `CORVO_RATE_LIMIT_RPS` | No | `500` | Per-client token refill rate in requests per second; must be a positive number (zero, negative, NaN, and infinite values fail startup). |
+| `CORVO_RATE_LIMIT_BURST` | No | `2000` | Per-client token bucket burst capacity; must be a positive integer (zero, negative, and non-integer values fail startup). |
 | `CORVO_EMBEDDING_PROVIDER` | No | `none` | `none` or `openai-compatible`. |
-| `CORVO_EMBEDDING_BASE_URL` | With provider | — | Provider base `http://`/`https://` URL; `/embeddings` is used. |
+| `CORVO_EMBEDDING_BASE_URL` | With provider | — | Provider base `http://`/`https://` URL; `/embeddings` is used. `http://` is accepted only for loopback hosts; non-loopback requires `https://`. |
 | `CORVO_EMBEDDING_MODEL` | With provider | — | Embedding model (1536 dimensions). |
 | `CORVO_EMBEDDING_API_KEY` | With provider | — | Provider API key; required when the provider is not `none`. |
+| `CORVO_BACKUP_DIR` | No | — (disabled) | Destination directory for automated backups. When empty, backups are disabled and `corvod` logs an explicit startup warning; `POST /v1/admin/backups` returns `503`. Directory is created/secured as `0700`. |
+| `CORVO_BACKUP_INTERVAL` | No | `24h` | Go duration between scheduled backups; minimum `1m` (invalid, zero, negative, or shorter values fail startup). |
+| `CORVO_BACKUP_RETENTION` | No | `7` | Integer >= 1: number of backups retained per prefix (oldest matching archives are deleted). |
+| `CORVO_BACKUP_PREFIX` | No | `corvo` | Filename prefix for own backups; must start with a letter/digit and contain only letters, digits, `.`, `_`, or `-` (max 64 chars). |
+
+When `CORVO_EMBEDDING_PROVIDER=none`, setting any of the other embedding variables is rejected.
+
+## Backups and Restore
+
+**Backup design.** When `CORVO_BACKUP_DIR` is set, `corvod` runs an initial backup immediately on startup and then one every `CORVO_BACKUP_INTERVAL`. Failures are logged and retried on the next interval without stopping the server. Each backup calls the real SurrealDB 4.1.1 HTTP API: `GET <http(s)://derived-surreal-url>/export` with HTTP Basic auth (`CORVO_SURREAL_USERNAME`/`CORVO_SURREAL_PASSWORD`) and the `surreal-ns` and `surreal-db` headers (the `ws://`/`wss://` URL is converted to `http://`/`https://`). SurrealDB 4.1.1 does **not** accept `?ns=...&db=...` query parameters on `/export`; headers are required. The response is the SurrealQL export stream (starting with `OPTION IMPORT;`, no `Content-Type` header, chunked transfer), including definitions and data.
+
+Archives are written as `<prefix>-YYYYMMDDTHHMMSSZ.surql` (UTC; `-N` suffix if a same-second archive already exists) via a temporary file in the backup directory, mode `0600`, `fsync`, and atomic `rename`; the directory is mode `0700`. Retention removes only regular files matching the configured prefix and timestamp pattern, never foreign files. A manual synchronous backup can be triggered by an administrative human (`owner`/`admin`) via `POST /v1/admin/backups` or `corvo backup`; it records audit action `backup.created` and outbox event `backup.created` with filename/bytes/timestamp metadata. Disabled backups return `503 unavailable` explicitly. `corvod` shuts the backup worker down cleanly after HTTP drains and before closing the store.
+
+**Security.** Backup archives contain the full database, including memory content, credentials hashes/token hashes, and audit data. Keep the directory `0700`, files `0600`, restrict volume access, encrypt disks/copies at rest, and ship copies to access-controlled offsite storage. Never commit backups or place them in world-readable directories. Logs never print SurrealDB credentials.
+
+**Restore procedure (verified against SurrealDB 4.1.1).** Restoring is an operator action; Corvo does not expose an import endpoint. Use an isolated destination namespace/database when possible:
+
+1. Quiesce writes and copy the archive out first:
+   ```bash
+   docker compose cp corvod:/backups/corvo-20261218T120000Z.surql ./restore.surql
+   docker compose stop corvod
+   chmod 600 ./restore.surql
+   ```
+   Do not point a running `corvod` at the destination while importing. If restoring over existing data, take a backup of the current state first and prefer a fresh/empty destination namespace/database.
+2. Set connection variables from a host with HTTP access to SurrealDB (for the compose network, use `http://surrealdb:8000`; for a published local instance, `http://127.0.0.1:8000`):
+   ```bash
+   export SURREAL_HTTP="http://127.0.0.1:8000"
+   export SURREAL_USER="root"
+   export SURREAL_PASS="<password>"
+   export TARGET_NS="corvo_restore_ns"
+   export TARGET_DB="corvo_restore"
+   ```
+3. Create the isolated destination database (SurrealDB `/import` requires the namespace and database to already exist):
+   ```bash
+   curl -sS -u "$SURREAL_USER:$SURREAL_PASS" \
+     -H 'Accept: application/json' \
+     -H 'Content-Type: text/plain' \
+     -X POST "$SURREAL_HTTP/sql" \
+     --data-binary "DEFINE NAMESPACE $TARGET_NS; USE NS $TARGET_NS; DEFINE DATABASE $TARGET_DB;"
+   ```
+4. Import the archive with the `surreal-ns`/`surreal-db` headers. A successful import returns HTTP `200` with body `[]`; non-2xx or SQL error statements mean the restore failed:
+   ```bash
+   curl -sS -i -u "$SURREAL_USER:$SURREAL_PASS" \
+     -H 'Accept: application/json' \
+     -H "surreal-ns: $TARGET_NS" \
+     -H "surreal-db: $TARGET_DB" \
+     -H 'Content-Type: text/plain; charset=utf-8' \
+     -X POST "$SURREAL_HTTP/import" \
+     --data-binary @./restore.surql
+   ```
+5. Validate definitions and records directly with SQL before switching traffic:
+   ```bash
+   curl -sS -u "$SURREAL_USER:$SURREAL_PASS" \
+     -H 'Accept: application/json' \
+     -H "surreal-ns: $TARGET_NS" \
+     -H "surreal-db: $TARGET_DB" \
+     -H 'Content-Type: text/plain' \
+     -X POST "$SURREAL_HTTP/sql" \
+     --data-binary "INFO FOR DB; SELECT count() FROM audit_event GROUP ALL; SELECT * FROM organization LIMIT 1;"
+   ```
+   Confirm the expected tables, organization/owner row, and record counts (or query the business tables you rely on) are present.
+6. Start `corvod` against the restored target (`CORVO_SURREAL_NAMESPACE`/`CORVO_SURREAL_DATABASE` set to `TARGET_NS`/`TARGET_DB`; in `docker-compose.yml` override those values or edit the service environment for an isolated restore, since the defaults are `corvo`/`corvo`). Startup applies embedded migrations idempotently. Verify `GET /readyz` and a representative authenticated API read before retiring the old database. Delete `./restore.surql` copies when no longer needed and retain the original archive per policy. API tokens use the `corvo_` prefix followed by unpadded URL-safe base64 of at least 32 random bytes generated with `crypto/rand`; only a SHA-256 hash and a short display hint are stored.
 
 CLI variables: `CORVO_URL` (default `http://127.0.0.1:8080`), `CORVO_TOKEN` for authenticated commands, and `CORVO_BOOTSTRAP_TOKEN` only for `corvo bootstrap`.
+
+## Observability
+
+`GET /metrics` exposes Prometheus text format (`text/plain; version=0.0.4; charset=utf-8`) and requires a valid API Bearer token; missing or invalid credentials return `401 unauthenticated`. Scrape example:
+
+```bash
+curl -sS http://127.0.0.1:8080/metrics \
+  -H "Authorization: Bearer $CORVO_TOKEN"
+```
+
+The endpoint includes `corvo_http_requests_total` counters labeled by normalized `method`, `route` (ServeMux pattern or a controlled `rate_limited`/`unmatched` label, never raw path IDs), and `status`; `corvo_http_request_duration_seconds` histograms per method/route with fixed buckets; `corvo_rate_limit_rejections_total`; `corvo_outbox_sse_subscribers_active` and `corvo_outbox_sse_subscribers_limit`; backup metrics `corvo_backup_enabled`, `corvo_backup_last_success_timestamp_seconds`, `corvo_backup_last_attempt_timestamp_seconds`, `corvo_backup_last_size_bytes`, and the counter `corvo_backup_runs_total{result="success|failure"}`; and runtime gauges (`corvo_runtime_goroutines`, `corvo_runtime_heap_alloc_bytes`, `corvo_runtime_heap_sys_bytes`, `corvo_runtime_heap_objects`).
+
+HTTP rate limiting uses an in-memory token bucket keyed by the SHA-256 hash of a syntactically valid Bearer token, or by the remote address host when no Bearer token is present. `X-Forwarded-For` is not trusted. `/healthz`, `/readyz`, and `OPTIONS` requests are exempt. Exceeding the limit returns `429` with the standard JSON error envelope (`code: "rate_limited"`, `retryable: true`), a `Retry-After` header, and increments the rejection counter. State is per process and resets on restart; it is not shared across multiple `corvod` replicas. Inactive buckets are swept periodically and the bucket map is capped to bound memory.
 
 ## CLI, MCP, and Panel
 
@@ -121,22 +206,42 @@ export CORVO_URL="http://127.0.0.1:8080"
 export CORVO_TOKEN="corvo_..."
 
 corvo doctor
+corvo health
+corvo ready
+corvo backup
 corvo me
+corvo workspaces create --name "Engineering"
+corvo workspaces list --limit 50
 corvo projects create --workspace <wsp_id> --name "My project" --description "..."
+corvo projects list --workspace <wsp_id>
+corvo principals create --kind agent --name "Builder" --provider anthropic --model claude-x \
+  --execution-mode auto --reasoning-effort high --metadata '{"team":"platform"}'
+corvo principals list --limit 50
+corvo tokens list
 corvo workflow set --project <prj_id> --file workflow.json
 corvo tasks create --project <prj_id> --title "Implement X" --priority 2
+corvo tasks claim --project <prj_id> --task <tsk_id> --lease-ttl-seconds 60
+corvo tasks renew --project <prj_id> --task <tsk_id> --lease <lse_id> --ttl-seconds 120
+corvo tasks handoff --project <prj_id> --task <tsk_id> --lease <lse_id> \
+  --outcome PASS --summary "done" --evidence "tests passed" --complete --to-status done
+corvo confirmations pending --project <prj_id> --limit 50
+corvo lessons proposed --project <prj_id> --limit 50
 corvo context-bundle --project <prj_id> --query "auth architecture" --budget-tokens 1200
 corvo audit verify --project <prj_id>
 corvo outbox list --after-sequence 0 --limit 50
 ```
 
-`corvo --help` lists every command: identity, memory/graph, search/context, workflow/tasks/leases/handoffs/time/stats, instructions, conflicts/confirmations, captures/feedback/mistakes/lessons, audit, and outbox.
+`corvo backup` triggers an immediate synchronous backup via `POST /v1/admin/backups` using `CORVO_TOKEN` (must belong to a human `owner`/`admin`), prints `filename`, `bytes`, and `timestamp` as JSON, and exits non-zero with the server error if backups are disabled (`503`). `corvo --help` lists every command: `doctor`, `health`, `ready`, `backup`, `bootstrap`, `me`, `workspaces` (`create|list`), `projects` (`create|list`), `principals` (`create|list`), `tokens` (`issue|revoke|list`), `memories` (`put|get|list|history|archive|restore|index`), `graph` (`link|traverse|unlink`), `search`, `context`, `context-bundle`, `audit` (`list|verify`), `outbox list`, `workflow` (`set|get`), `tasks` (`create|list|get|claim|renew|transition|handoff`), `time` (`add|start|stop`), `stats`, `instructions` (`create|update|effective|ack`), `conflicts` (`open|resolve|list`), `confirmations` (`request|decide|review|queue|pending`), `captures` (`record|list`), `feedback record`, `mistakes` (`record|status`), and `lessons` (`propose|review|active|retire|proposed`). Lease renewal and handoffs are `tasks` subcommands (`tasks claim`, `tasks renew`, `tasks handoff`), not top-level commands.
+
+`principals create --kind agent` accepts the full `agentmeta.AgentParameters` set: `--provider` and `--model` (required), plus `--model-version`, `--reasoning-mode`, `--reasoning-effort`, `--temperature` (`[0,2]`), `--top-p` (`(0,1]`), `--harness`, `--harness-version`, `--client-version`, `--prompt-template-id`, `--session-id`, `--run-id`, `--execution-mode`, and `--metadata` (JSON object of string values). Agent-only flags are rejected for `--kind human`.
 
 ### MCP
 
 `corvo-mcp` speaks JSON-RPC 2.0 over stdio against the same HTTP API. It is configured with `CORVO_URL` and `CORVO_TOKEN` in the process environment and exposes intent-oriented tools:
 
 `corvo_context`, `corvo_search`, `corvo_memory_get`, `corvo_memory_store`, `corvo_task_list`, `corvo_task_create`, `corvo_task_claim`, `corvo_task_transition`, `corvo_task_handoff`, `corvo_capture`, `corvo_feedback`, `corvo_mistake`, `corvo_instructions_effective`, `corvo_lessons_active`, `corvo_confirmation_request`.
+
+Tool schemas match the API: `corvo_memory_store` accepts the canonical `forced` boolean (the legacy `force` alias is still accepted, but the two cannot be combined; omitted force is never injected), and `corvo_task_claim` advertises `lease_ttl_seconds` with default `60` and range `1..86400` and always sends the positive value explicitly in the API request body. Link `to_kind` values are restricted to the typed anchor kinds.
 
 Example MCP client configuration:
 
@@ -156,13 +261,14 @@ Example MCP client configuration:
 
 ### Web Panel
 
-The SPA is served at `/app/` (and `/`, `/login`, `/panel` redirect to `/app/`). It includes:
+The embedded Vue SPA is served at `/app/`. `GET /app` without the trailing slash redirects with `307` to `/app/`; legacy entry points `GET /`, `/panel`, and `/login` redirect with `302` to `/app/`. It includes:
 
-- Token login (stored in browser `localStorage` and sent via `Authorization: Bearer`) and logout.
+- Token login (stored in browser `localStorage` and sent via `Authorization: Bearer`) and logout. Logout calls `DELETE /v1/tokens/{token_id}` to revoke the current token on the server and clears local state; if revocation fails the UI warns while signing out locally.
+- CSP and `Cache-Control: no-store` on the HTML shell (hashed assets under `/app/assets/` are immutable and long-lived).
 - Top bar with workspace selector, navigation, global `⌘K` search, and profile menu.
-- Sidebar with project tree and counts; List and Board views grouped by status or subtasks, filters, expandable subtasks, and drag-and-drop transitions with fencing.
-- Task detail drawer with claim, lease renewal, transition, handoff, subtasks, time entries, and timers.
-- Functional Home/Dashboard, Memory (manifest, search, history, archive/restore/index), Agents (agent creation and tokens), Queues (conflicts, pending confirmations, review queue, proposed/active lessons), Audit (events, chain verification, outbox), and Settings views.
+- Sidebar with project tree and counts; filters, expandable subtasks, and two List groupings: by workflow status (collapsible status groups with WIP counts and per-group quick add) or by subtasks (`Parent tasks`, `Standalone tasks`, and `Subtasks of hidden parents`). The Board view has one column per workflow status in workflow order with task counts, WIP badges, per-card subtask badges/counts, inline quick add, and drag-and-drop transitions with lease fencing.
+- Task detail drawer with claim, lease renewal, transition, handoff (free-form outcome input with `PASS`/`FAIL` suggestions, up to 50 characters), subtasks, time entries, and timers.
+- Functional Home/Dashboard, Memory (manifest, search, history, archive/restore/index), Agents (agent creation with declared parameters and tokens), Queues (conflicts, pending confirmations, review queue, proposed/active lessons), Audit (events, chain verification, outbox), and Settings views.
 
 ## Tests
 
@@ -185,38 +291,54 @@ cmd/
   corvo/            CLI
   corvo-mcp/        stdio MCP server
 internal/
-  api/              /v1 routes, auth, errors, outbox SSE
-  httpapi/          HTTP foundation, request IDs, recovery, envelopes
+  agentmeta/        declared AgentParameters, provenance classes, validation/normalization
+  api/              /v1 routes, auth, errors, list validation, outbox SSE + per-org hub
+  apperr/           standardized application error codes and helpers
+  auditview/        audit/outbox read helpers used by the legacy server-rendered panel
+  auth/             token cryptography (crypto/rand, SHA-256 hashing, display hints)
+  httpapi/          HTTP foundation, request IDs, recovery, envelopes, health/readiness
   config/           fail-fast environment configuration
-  store/            SurrealDB pool, transactions, and embedded migrations
-  events/           hash-chained audit + transactional outbox
-  identity/         organizations, workspaces, projects, principals, tokens
-  memory/           OCC memory, revisions, links, evidence graph
+  store/            SurrealDB pool, transactions, and embedded migrations (0001–0010)
+  events/           hash-chained audit (v1/v2) + transactional outbox
+  identity/         organizations, workspaces, projects, principals, tokens, RBAC
+  id/               prefixed opaque identifier generation
+  memory/           OCC memory, revisions, typed-anchor links, evidence graph
   retrieval/        chunking, FTS/vector/RRF, context packs, index removal
   embeddings/       OpenAI-compatible HTTP client
+  redact/           shared secret redaction helpers
+  backup/           SurrealDB HTTP export worker, atomic archives, retention, restore integration tests
   worker/           durable per-organization cursor memory indexer
   work/             workflows, tasks, claims/leases, handoffs, time, stats
   instructions/     prioritized versioned instructions
   governance/       conflicts and destructive-action confirmations
   learning/         redacted capture, feedback, mistakes, lesson candidates
   contextpack/      budgeted context bundle composer
-  auditview/        audit/outbox reads for the panel
   client/           HTTP client used by CLI and MCP
-  cli/              CLI commands and doctor
+  cli/              CLI commands, agent parameter flags, and doctor
   mcp/              stdio JSON-RPC MCP protocol
   webui/            embedded SPA handler and assets
-  web/              legacy server-rendered panel
+  web/              legacy server-rendered panel (not mounted by corvod)
 web/                Vue 3 + TypeScript + Vite + Tailwind CSS SPA (Bun)
-Dockerfile          multi-stage build (Bun + Go + distroless runtime)
-docker-compose.yml  persistent SurrealDB + corvod
+Dockerfile          multi-stage build (Bun 1.4.5 + Go 1.27.5 + distroless runtime)
+docker-compose.yml  persistent SurrealDB (healthcheck) + corvod
+LICENSE             Apache License 2.0
 ```
 
 ## Operational Notes
 
 - `corvo doctor` checks `health`, `ready`, and `auth` (when `CORVO_TOKEN` is set) and prints JSON; exit codes: `0` healthy, `1` failure, `2` usage/configuration error.
-- Secrets have no defaults; do not commit `.env` files or tokens to the repository.
-- The embedded Vue SPA stores its Bearer token in browser `localStorage`; restarting `corvod` preserves valid API tokens until explicitly revoked or expired (use Log out in the panel to clear browser state).
-- The outbox SSE stream (`GET /v1/outbox/stream`) is durable by sequence and supports `after_sequence`/`Last-Event-ID`.
+- `GET /healthz` is liveness only; `GET /readyz` pings the configured store with a bounded timeout (2s default) and fails closed with `503` if no pinger is configured or the ping fails.
+- Secrets have no defaults; do not commit `.env` files or tokens to the repository. Bootstrap is single-use and fails with `409 conflict` once an organization exists.
+- The context bundle defaults to a 1000-token budget and 10 memory snippets, approximates tokens at ~4 runes/token, and greedily packs instructions first, then lessons, then memory citations. It reports `used_tokens`, `budget_tokens`, omitted counts, `truncated`, `degraded`, and `warnings`; `used_tokens` never exceeds the budget. A blank query skips memory retrieval.
+- Entity list endpoints accept an optional `limit` query parameter from 1 to 200 (default 200); audit and outbox pages default to 50 and cap at 200. List query parsing rejects unknown parameters and repeated values with `400 invalid_argument`.
+- Capture dedupe is scoped by organization/project and a rolling 24-hour window after redaction; a duplicate returns the existing event with HTTP `200` and `deduplicated: true` instead of creating a new row. Creating a capture returns `201`.
+- Archiving a memory purges its search index synchronously in the API handler (an index purge error fails the request); restoring reindexes synchronously best-effort, with the `memory.restored` outbox event as the worker retry path.
+- Audit events written now use `corvo.audit.v2`, which includes `previous_hash` in the hash preimage; verification still accepts legacy `corvo.audit.v1` rows. Instruction acknowledgements are versioned.
+- Outbox streaming uses a shared per-organization poller over the durable outbox (default 500ms) that wakes SSE subscribers; it does not use SurrealDB `LIVE SELECT` notifications. It supports `after_sequence`/`Last-Event-ID`, emits heartbeats, revalidates token/principal state, enforces a per-organization subscriber limit (256), and exits cleanly on shutdown or token expiry.
+- The embedded Vue SPA stores its Bearer token in browser `localStorage`; restarting `corvod` preserves valid API tokens until explicitly revoked or expired (Log out revokes the token on the server and clears browser state).
+- TLS is required for non-loopback SurrealDB (`wss://`) and embedding (`https://`) endpoints. The HTTP daemon itself does not terminate TLS.
+- Not implemented today: a distributed tracing exporter, offsite/encrypted backup replication (configure storage-backed offsite copies of the backup volume your policy requires), and automated restore orchestration. Treat the SurrealDB data volume, external reverse proxy, host-level snapshots, and restore drills as operator responsibilities.
+- Automated SurrealDB backups are implemented by the `corvod` backup worker and documented in [Backups and Restore](#backups-and-restore); keeping `CORVO_BACKUP_DIR` empty logs an explicit startup warning and disables the feature.
 
 ## License
 

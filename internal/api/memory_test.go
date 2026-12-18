@@ -213,7 +213,7 @@ func TestMemoryGraphRetrievalAPI(t *testing.T) {
 	t.Run("graph edges traverse and retire", func(t *testing.T) {
 		badEdge := env.doWithToken(http.MethodPost, base+"/graph/edges", fx.Token, map[string]any{
 			"from":     map[string]any{"kind": "memory", "ref": key},
-			"to":       map[string]any{"kind": "document", "ref": "adr-1"},
+			"to":       map[string]any{"kind": "artifact", "ref": "adr-1"},
 			"relation": "supports",
 			"evidence": "   ",
 			"source":   "test",
@@ -222,7 +222,7 @@ func TestMemoryGraphRetrievalAPI(t *testing.T) {
 
 		edgeRec := env.doWithToken(http.MethodPost, base+"/graph/edges", fx.Token, map[string]any{
 			"from":     map[string]any{"kind": "memory", "ref": key},
-			"to":       map[string]any{"kind": "document", "ref": "adr-1"},
+			"to":       map[string]any{"kind": "artifact", "ref": "adr-1"},
 			"relation": "supports",
 			"evidence": "ADR-1 describes canary rollout evidence",
 			"source":   "api-test",
@@ -237,7 +237,7 @@ func TestMemoryGraphRetrievalAPI(t *testing.T) {
 			base+"/graph/traverse?kind=memory&ref="+key+"&depth=1&direction=out&relations=supports", fx.Token, nil)
 		graph := decodeBodyAt[memory.GraphResult](t, traverseRec, http.StatusOK)
 		if len(graph.Edges) != 1 || graph.Edges[0].ID != edge.ID ||
-			len(graph.Nodes) != 1 || graph.Nodes[0].Ref != "adr-1" || graph.Nodes[0].Kind != "document" {
+			len(graph.Nodes) != 1 || graph.Nodes[0].Ref != "adr-1" || graph.Nodes[0].Kind != "artifact" {
 			t.Fatalf("graph traversal = %+v", graph)
 		}
 

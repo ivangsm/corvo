@@ -82,7 +82,7 @@ onMounted(() => {
               </button>
             </div>
             <p id="login-token-hint" class="mt-1.5 text-[11px] text-mist-400">
-              Tokens are kept in this browser and sent only to this Corvo server as a Bearer header.
+              Your token is exchanged for an HttpOnly session cookie on this Corvo server and is never stored in browser storage.
             </p>
           </div>
 

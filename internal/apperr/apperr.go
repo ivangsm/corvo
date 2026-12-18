@@ -63,6 +63,9 @@ func ApprovalRequired(message string) *Error { return New(CodeApprovalNeeded, me
 // Unavailable reports a temporary dependency failure.
 func Unavailable(message string) *Error { return New(CodeUnavailable, message).WithRetryable(true) }
 
+// RateLimited reports that a client exceeded its request rate quota.
+func RateLimited(message string) *Error { return New(CodeRateLimited, message).WithRetryable(true) }
+
 // Internal reports an unexpected server failure.
 func Internal(message string) *Error { return New(CodeInternal, message) }
 

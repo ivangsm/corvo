@@ -28,6 +28,22 @@ type Actor struct {
 	Role        string
 }
 
+// IsAdminActor reports whether actor is an administrative human principal:
+// Kind must be "human" (trimmed, case-insensitive) and Role must be "owner" or
+// "admin" (trimmed, case-insensitive). Agent and member actors are never
+// administrative, regardless of role text.
+func IsAdminActor(actor Actor) bool {
+	if !strings.EqualFold(strings.TrimSpace(actor.Kind), "human") {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(actor.Role)) {
+	case "owner", "admin":
+		return true
+	default:
+		return false
+	}
+}
+
 // Meta carries request correlation identifiers for an audited operation.
 type Meta struct {
 	RequestID string
@@ -79,13 +95,24 @@ func NewWriter() *Writer {
 }
 
 const (
-	// auditHashVersion is the canonical audit hash format marker for v1.
-	auditHashVersion = "corvo.audit.v1"
+	// auditHashVersionV1 is the legacy canonical audit hash format marker. v1
+	// excluded previous_hash from the hashed preimage; it remains verifiable for
+	// existing audit_event rows.
+	auditHashVersionV1 = "corvo.audit.v1"
+	// auditHashVersionV2 includes previous_hash in the hashed preimage so a
+	// tamperer cannot rewrite an earlier event and only adjust the next row's
+	// previous_hash without invalidating later hashes.
+	auditHashVersionV2 = "corvo.audit.v2"
+	// auditHashVersion is the format used for newly recorded audit events.
+	auditHashVersion = auditHashVersionV2
 	// genesisHash is the previous_hash of the first event in every chain.
 	genesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
+	// verifyChainBatchSize bounds each VerifyChain page query.
+	verifyChainBatchSize = 500
 )
 
-// auditHashDocument is the canonical JSON document hashed for each audit event.
+// auditHashDocument is the canonical JSON document hashed for each v1 audit
+// event.
 //
 // Canonical v1 hash contract:
 //
@@ -117,7 +144,7 @@ const (
 //	metadata            canonical JSON object of metadata
 //
 // previous_hash is stored alongside hash and is checked as a link by
-// VerifyChain, but is intentionally not part of the hashed document.
+// VerifyChain, but is intentionally not part of the v1 hashed document.
 type auditHashDocument struct {
 	Version          string          `json:"version"`
 	ChainID          string          `json:"chain_id"`
@@ -135,6 +162,30 @@ type auditHashDocument struct {
 	TraceID          string          `json:"trace_id"`
 	BeforeHash       string          `json:"before_hash"`
 	AfterHash        string          `json:"after_hash"`
+	Metadata         json.RawMessage `json:"metadata"`
+}
+
+// auditHashDocumentV2 is the canonical JSON document hashed for v2 audit
+// events. It is identical to v1 except version is "corvo.audit.v2" and the
+// previous_hash link is included in the preimage alongside metadata.
+type auditHashDocumentV2 struct {
+	Version          string          `json:"version"`
+	ChainID          string          `json:"chain_id"`
+	ChainSeq         int             `json:"chain_seq"`
+	OrgID            string          `json:"org_id"`
+	WorkspaceID      string          `json:"workspace_id"`
+	ProjectID        string          `json:"project_id"`
+	ActorPrincipalID string          `json:"actor_principal_id"`
+	ActorKind        string          `json:"actor_kind"`
+	Action           string          `json:"action"`
+	ResourceType     string          `json:"resource_type"`
+	ResourceID       string          `json:"resource_id"`
+	Outcome          string          `json:"outcome"`
+	RequestID        string          `json:"request_id"`
+	TraceID          string          `json:"trace_id"`
+	BeforeHash       string          `json:"before_hash"`
+	AfterHash        string          `json:"after_hash"`
+	PreviousHash     string          `json:"previous_hash"`
 	Metadata         json.RawMessage `json:"metadata"`
 }
 
@@ -160,168 +211,250 @@ func ChainID(p RecordParams) string {
 // returned wrapped so store.IsConflict recognizes them as retryable; the caller
 // must retry the whole store.Tx.
 func (w *Writer) RecordTx(ctx context.Context, tx *store.Tx, p RecordParams) (RecordResult, error) {
-	if tx == nil {
-		return RecordResult{}, apperr.Invalid("events: transaction is required")
-	}
-	if err := validateRecordParams(p); err != nil {
+	results, err := w.RecordManyTx(ctx, tx, []RecordParams{p})
+	if err != nil {
 		return RecordResult{}, err
 	}
-
-	metadataJSON, err := canonicalMetadataJSON(p.Metadata)
-	if err != nil {
-		return RecordResult{}, apperr.Invalid(fmt.Sprintf("events: metadata is not JSON-serializable: %v", err))
-	}
-
-	var outboxPayloadJSON []byte
-	if p.Outbox != nil {
-		outboxPayloadJSON, err = canonicalMetadataJSON(p.Outbox.Payload)
-		if err != nil {
-			return RecordResult{}, apperr.Invalid(fmt.Sprintf("events: outbox payload is not JSON-serializable: %v", err))
-		}
-	}
-
-	auditID, err := id.New(id.PrefixAuditEvent)
-	if err != nil {
-		return RecordResult{}, fmt.Errorf("events: generate audit event id: %w", err)
-	}
-	var outboxID string
-	if p.Outbox != nil {
-		outboxID, err = id.New(id.PrefixOutboxEvent)
-		if err != nil {
-			return RecordResult{}, fmt.Errorf("events: generate outbox event id: %w", err)
-		}
-	}
-
-	chainID := ChainID(p)
-	chainSeq := 1
-	previousHash := genesisHash
-
-	res, qerr := tx.Query(ctx,
-		`SELECT chain_seq, hash FROM audit_event WHERE chain_id = $chain_id ORDER BY chain_seq DESC LIMIT 1;`,
-		map[string]any{"chain_id": chainID})
-	rows, err := decodeRows(res, qerr)
-	if err != nil {
-		return RecordResult{}, fmt.Errorf("events: read audit chain head: %w", err)
-	}
-	if len(rows) > 0 {
-		lastSeq, ok := intValue(rows[0]["chain_seq"])
-		if !ok {
-			return RecordResult{}, fmt.Errorf("events: decode audit chain head sequence: unexpected %T", rows[0]["chain_seq"])
-		}
-		lastHash, ok := rows[0]["hash"].(string)
-		if !ok || lastHash == "" {
-			return RecordResult{}, fmt.Errorf("events: decode audit chain head hash: unexpected %T", rows[0]["hash"])
-		}
-		chainSeq = lastSeq + 1
-		previousHash = lastHash
-	}
-
-	hash, err := computeAuditHash(chainID, chainSeq, p, metadataJSON)
-	if err != nil {
-		return RecordResult{}, apperr.Invalid(fmt.Sprintf("events: compute audit hash: %v", err))
-	}
-
-	if err := tx.Exec(ctx,
-		`CREATE audit_event SET
-			id = $id,
-			org_id = $org_id,
-			workspace_id = IF $workspace_id = '' THEN NONE ELSE $workspace_id END,
-			project_id = IF $project_id = '' THEN NONE ELSE $project_id END,
-			chain_id = $chain_id,
-			chain_seq = $chain_seq,
-			actor_principal_id = $actor_principal_id,
-			actor_kind = $actor_kind,
-			action = $action,
-			resource_type = $resource_type,
-			resource_id = $resource_id,
-			outcome = $outcome,
-			request_id = $request_id,
-			trace_id = IF $trace_id = '' THEN NONE ELSE $trace_id END,
-			before_hash = IF $before_hash = '' THEN NONE ELSE $before_hash END,
-			after_hash = IF $after_hash = '' THEN NONE ELSE $after_hash END,
-			metadata_json = $metadata_json,
-			previous_hash = $previous_hash,
-			hash = $hash;`,
-		map[string]any{
-			"id":                 auditID,
-			"org_id":             p.OrgID,
-			"workspace_id":       p.WorkspaceID,
-			"project_id":         p.ProjectID,
-			"chain_id":           chainID,
-			"chain_seq":          chainSeq,
-			"actor_principal_id": p.ActorPrincipalID,
-			"actor_kind":         p.ActorKind,
-			"action":             p.Action,
-			"resource_type":      p.ResourceType,
-			"resource_id":        p.ResourceID,
-			"outcome":            p.Outcome,
-			"request_id":         p.RequestID,
-			"trace_id":           p.TraceID,
-			"before_hash":        p.BeforeHash,
-			"after_hash":         p.AfterHash,
-			"metadata_json":      string(metadataJSON),
-			"previous_hash":      previousHash,
-			"hash":               hash,
-		}); err != nil {
-		return RecordResult{}, fmt.Errorf("events: insert audit_event: %w", err)
-	}
-
-	result := RecordResult{AuditEventID: auditID, AuditHash: hash}
-	if p.Outbox == nil {
-		return result, nil
-	}
-
-	outboxSeq := 1
-	res, qerr = tx.Query(ctx,
-		`SELECT sequence FROM outbox_event WHERE org_id = $org_id ORDER BY sequence DESC LIMIT 1;`,
-		map[string]any{"org_id": p.OrgID})
-	rows, err = decodeRows(res, qerr)
-	if err != nil {
-		return RecordResult{}, fmt.Errorf("events: read outbox sequence head: %w", err)
-	}
-	if len(rows) > 0 {
-		lastSeq, ok := intValue(rows[0]["sequence"])
-		if !ok {
-			return RecordResult{}, fmt.Errorf("events: decode outbox sequence head: unexpected %T", rows[0]["sequence"])
-		}
-		outboxSeq = lastSeq + 1
-	}
-
-	if err := tx.Exec(ctx,
-		`CREATE outbox_event SET
-			id = $id,
-			org_id = $org_id,
-			workspace_id = IF $workspace_id = '' THEN NONE ELSE $workspace_id END,
-			project_id = IF $project_id = '' THEN NONE ELSE $project_id END,
-			sequence = $sequence,
-			event_type = $event_type,
-			entity_type = $entity_type,
-			entity_id = $entity_id,
-			payload_json = $payload_json;`,
-		map[string]any{
-			"id":           outboxID,
-			"org_id":       p.OrgID,
-			"workspace_id": p.WorkspaceID,
-			"project_id":   p.ProjectID,
-			"sequence":     outboxSeq,
-			"event_type":   p.Outbox.EventType,
-			"entity_type":  p.Outbox.EntityType,
-			"entity_id":    p.Outbox.EntityID,
-			"payload_json": string(outboxPayloadJSON),
-		}); err != nil {
-		return RecordResult{}, fmt.Errorf("events: insert outbox_event: %w", err)
-	}
-
-	result.OutboxEventID = outboxID
-	result.OutboxSequence = outboxSeq
-	return result, nil
+	return results[0], nil
 }
 
-// VerifyChain reads every audit_event in chainID ordered by chain_seq and
+// RecordManyTx writes one or more audit events (and their optional outbox
+// events) inside tx using batched inserts and a single read of each touched
+// chain/outbox sequence head. All params are validated and canonicalized before
+// any write so an invalid batch creates no partial rows. Chain sequences and
+// per-organization outbox sequences are assigned in input order.
+func (w *Writer) RecordManyTx(ctx context.Context, tx *store.Tx, params []RecordParams) ([]RecordResult, error) {
+	if tx == nil {
+		return nil, apperr.Invalid("events: transaction is required")
+	}
+	if len(params) == 0 {
+		return []RecordResult{}, nil
+	}
+	prepared := make([]preparedEvent, len(params))
+	for i, p := range params {
+		if err := validateRecordParams(p); err != nil {
+			return nil, err
+		}
+		metadataJSON, err := canonicalMetadataJSON(p.Metadata)
+		if err != nil {
+			return nil, apperr.Invalid(fmt.Sprintf("events: metadata is not JSON-serializable: %v", err))
+		}
+		var outboxPayloadJSON []byte
+		if p.Outbox != nil {
+			outboxPayloadJSON, err = canonicalMetadataJSON(p.Outbox.Payload)
+			if err != nil {
+				return nil, apperr.Invalid(fmt.Sprintf("events: outbox payload is not JSON-serializable: %v", err))
+			}
+		}
+		auditID, err := id.New(id.PrefixAuditEvent)
+		if err != nil {
+			return nil, fmt.Errorf("events: generate audit event id: %w", err)
+		}
+		var outboxID string
+		if p.Outbox != nil {
+			outboxID, err = id.New(id.PrefixOutboxEvent)
+			if err != nil {
+				return nil, fmt.Errorf("events: generate outbox event id: %w", err)
+			}
+		}
+		prepared[i] = preparedEvent{
+			params:            p,
+			metadataJSON:      metadataJSON,
+			outboxPayloadJSON: outboxPayloadJSON,
+			auditID:           auditID,
+			outboxID:          outboxID,
+			chainID:           ChainID(p),
+		}
+	}
+
+	type chainHead struct {
+		seq  int
+		hash string
+	}
+	chainHeads := make(map[string]chainHead)
+	orgSeqs := make(map[string]int)
+	for i := range prepared {
+		ev := &prepared[i]
+		head, ok := chainHeads[ev.chainID]
+		if !ok {
+			res, qerr := tx.Query(ctx,
+				`SELECT chain_seq, hash FROM audit_event WHERE chain_id = $chain_id ORDER BY chain_seq DESC LIMIT 1;`,
+				map[string]any{"chain_id": ev.chainID})
+			rows, err := decodeRows(res, qerr)
+			if err != nil {
+				return nil, fmt.Errorf("events: read audit chain head: %w", err)
+			}
+			head = chainHead{seq: 0, hash: genesisHash}
+			if len(rows) > 0 {
+				lastSeq, ok := intValue(rows[0]["chain_seq"])
+				if !ok {
+					return nil, fmt.Errorf("events: decode audit chain head sequence: unexpected %T", rows[0]["chain_seq"])
+				}
+				lastHash, ok := rows[0]["hash"].(string)
+				if !ok || lastHash == "" {
+					return nil, fmt.Errorf("events: decode audit chain head hash: unexpected %T", rows[0]["hash"])
+				}
+				head.seq = lastSeq
+				head.hash = lastHash
+			}
+		}
+		ev.chainSeq = head.seq + 1
+		ev.previousHash = head.hash
+		hash, err := computeAuditHashV2(ev.chainID, ev.chainSeq, ev.previousHash, ev.params, ev.metadataJSON)
+		if err != nil {
+			return nil, apperr.Invalid(fmt.Sprintf("events: compute audit hash: %v", err))
+		}
+		ev.auditHash = hash
+		chainHeads[ev.chainID] = chainHead{seq: ev.chainSeq, hash: hash}
+		if ev.params.Outbox != nil {
+			if _, ok := orgSeqs[ev.params.OrgID]; !ok {
+				res, qerr := tx.Query(ctx,
+					`SELECT sequence FROM outbox_event WHERE org_id = $org_id ORDER BY sequence DESC LIMIT 1;`,
+					map[string]any{"org_id": ev.params.OrgID})
+				rows, err := decodeRows(res, qerr)
+				if err != nil {
+					return nil, fmt.Errorf("events: read outbox sequence head: %w", err)
+				}
+				lastSeq := 0
+				if len(rows) > 0 {
+					lastSeq, ok = intValue(rows[0]["sequence"])
+					if !ok {
+						return nil, fmt.Errorf("events: decode outbox sequence head: unexpected %T", rows[0]["sequence"])
+					}
+				}
+				orgSeqs[ev.params.OrgID] = lastSeq
+			}
+			orgSeqs[ev.params.OrgID]++
+			ev.outboxSeq = orgSeqs[ev.params.OrgID]
+		}
+	}
+
+	auditRows := make([]map[string]any, 0, len(prepared))
+	outboxRows := make([]map[string]any, 0, len(prepared))
+	results := make([]RecordResult, len(prepared))
+	for i := range prepared {
+		ev := &prepared[i]
+		row := map[string]any{
+			"id":                 ev.auditID,
+			"org_id":             ev.params.OrgID,
+			"chain_id":           ev.chainID,
+			"chain_seq":          ev.chainSeq,
+			"actor_principal_id": ev.params.ActorPrincipalID,
+			"actor_kind":         ev.params.ActorKind,
+			"action":             ev.params.Action,
+			"resource_type":      ev.params.ResourceType,
+			"resource_id":        ev.params.ResourceID,
+			"outcome":            ev.params.Outcome,
+			"request_id":         ev.params.RequestID,
+			"metadata_json":      string(ev.metadataJSON),
+			"previous_hash":      ev.previousHash,
+			"hash":               ev.auditHash,
+			"hash_version":       auditHashVersionV2,
+		}
+		if ev.params.WorkspaceID != "" {
+			row["workspace_id"] = ev.params.WorkspaceID
+		}
+		if ev.params.ProjectID != "" {
+			row["project_id"] = ev.params.ProjectID
+		}
+		if ev.params.TraceID != "" {
+			row["trace_id"] = ev.params.TraceID
+		}
+		if ev.params.BeforeHash != "" {
+			row["before_hash"] = ev.params.BeforeHash
+		}
+		if ev.params.AfterHash != "" {
+			row["after_hash"] = ev.params.AfterHash
+		}
+		auditRows = append(auditRows, row)
+		results[i] = RecordResult{AuditEventID: ev.auditID, AuditHash: ev.auditHash}
+		if ev.params.Outbox == nil {
+			continue
+		}
+		outRow := map[string]any{
+			"id":           ev.outboxID,
+			"org_id":       ev.params.OrgID,
+			"sequence":     ev.outboxSeq,
+			"event_type":   ev.params.Outbox.EventType,
+			"entity_type":  ev.params.Outbox.EntityType,
+			"entity_id":    ev.params.Outbox.EntityID,
+			"payload_json": string(ev.outboxPayloadJSON),
+		}
+		if ev.params.WorkspaceID != "" {
+			outRow["workspace_id"] = ev.params.WorkspaceID
+		}
+		if ev.params.ProjectID != "" {
+			outRow["project_id"] = ev.params.ProjectID
+		}
+		outboxRows = append(outboxRows, outRow)
+		results[i].OutboxEventID = ev.outboxID
+		results[i].OutboxSequence = ev.outboxSeq
+	}
+
+	if err := tx.Exec(ctx, `INSERT INTO audit_event $rows;`, map[string]any{"rows": auditRows}); err != nil {
+		return nil, fmt.Errorf("events: insert audit_event: %w", err)
+	}
+	if len(outboxRows) > 0 {
+		if err := tx.Exec(ctx, `INSERT INTO outbox_event $rows;`, map[string]any{"rows": outboxRows}); err != nil {
+			return nil, fmt.Errorf("events: insert outbox_event: %w", err)
+		}
+	}
+	return results, nil
+}
+
+type preparedEvent struct {
+	params            RecordParams
+	metadataJSON      []byte
+	outboxPayloadJSON []byte
+	auditID           string
+	outboxID          string
+	chainID           string
+	chainSeq          int
+	previousHash      string
+	auditHash         string
+	outboxSeq         int
+}
+
+// ErrChainIntegrity identifies audit hash-chain integrity failures returned by
+// VerifyChain, as distinct from operational store or cancellation errors.
+var ErrChainIntegrity = errors.New("events: audit chain integrity violation")
+
+// ChainIntegrityError describes a detected audit hash-chain integrity
+// violation. Reason is a controlled summary safe to surface to API callers.
+type ChainIntegrityError struct {
+	ChainID string
+	EventID string
+	Seq     int
+	Reason  string
+	Message string
+	Cause   error
+}
+
+func (e *ChainIntegrityError) Error() string { return e.Message }
+
+func (e *ChainIntegrityError) Unwrap() error { return e.Cause }
+
+func (e *ChainIntegrityError) Is(target error) bool { return target == ErrChainIntegrity }
+
+func integrityError(chainID, eventID string, seq int, reason, message string, cause error) error {
+	return &ChainIntegrityError{
+		ChainID: chainID,
+		EventID: eventID,
+		Seq:     seq,
+		Reason:  reason,
+		Message: message,
+		Cause:   cause,
+	}
+}
+
+// VerifyChain reads audit_event rows in chainID in bounded sequence batches and
 // verifies that sequences are contiguous from 1, previous_hash links are intact
 // (the first event links to 64 lowercase zeros), and each stored hash matches
-// the recomputed canonical v1 hash. An empty chain (no rows) returns nil. The
-// first broken event is reported by event ID and sequence number.
+// the recomputed canonical hash for its recorded hash_version (v1 legacy and
+// v2 current, both supported in the same chain). An empty chain (no rows)
+// returns nil. The first broken event is reported by event ID and sequence
+// number as a *ChainIntegrityError matching ErrChainIntegrity; store and
+// cancellation failures are returned as ordinary operational errors.
 func VerifyChain(ctx context.Context, s *store.Store, chainID string) error {
 	if s == nil {
 		return errors.New("events: store is required")
@@ -329,90 +462,123 @@ func VerifyChain(ctx context.Context, s *store.Store, chainID string) error {
 	if strings.TrimSpace(chainID) == "" {
 		return errors.New("events: chain id is required")
 	}
-	res, err := s.Query(ctx,
-		`SELECT record::id(id) AS id, org_id, workspace_id, project_id, chain_id, chain_seq,
-			actor_principal_id, actor_kind, action, resource_type, resource_id, outcome,
-			request_id, trace_id, before_hash, after_hash, metadata_json,
-			previous_hash, hash
-		FROM audit_event WHERE chain_id = $chain_id ORDER BY chain_seq ASC;`,
-		map[string]any{"chain_id": chainID})
-	rows, err := decodeRows(res, err)
-	if err != nil {
-		return fmt.Errorf("events: read audit chain %q: %w", chainID, err)
-	}
-
 	expectedSeq := 1
 	expectedPrev := genesisHash
-	for _, row := range rows {
-		eventID := stringValue(row["id"])
-		seq, ok := intValue(row["chain_seq"])
-		if !ok {
-			return fmt.Errorf("events: audit chain %q: event %q at position %d has invalid chain_seq %v",
-				chainID, eventID, expectedSeq, row["chain_seq"])
-		}
-		if seq != expectedSeq {
-			return fmt.Errorf("events: audit chain %q: event %q (seq %d): non-contiguous chain_seq, expected %d at this position",
-				chainID, eventID, seq, expectedSeq)
-		}
-
-		rowChainID := stringValue(row["chain_id"])
-		if rowChainID != chainID {
-			return fmt.Errorf("events: audit chain %q: event %q (seq %d) belongs to chain %q",
-				chainID, eventID, seq, rowChainID)
-		}
-
-		prev := stringValue(row["previous_hash"])
-		if prev != expectedPrev {
-			return fmt.Errorf("events: audit chain %q: event %q (seq %d) has previous_hash %q, want %q",
-				chainID, eventID, seq, prev, expectedPrev)
-		}
-
-		metadataRaw := "{}"
-		if v, ok := row["metadata_json"]; ok && v != nil {
-			s, ok := v.(string)
-			if !ok {
-				return fmt.Errorf("events: audit chain %q: event %q (seq %d) has invalid metadata_json type %T",
-					chainID, eventID, seq, v)
-			}
-			if s != "" {
-				metadataRaw = s
-			}
-		}
-		if !json.Valid([]byte(metadataRaw)) {
-			return fmt.Errorf("events: audit chain %q: event %q (seq %d) has invalid metadata_json",
-				chainID, eventID, seq)
-		}
-
-		p := RecordParams{
-			OrgID:            stringValue(row["org_id"]),
-			WorkspaceID:      stringValue(row["workspace_id"]),
-			ProjectID:        stringValue(row["project_id"]),
-			ActorPrincipalID: stringValue(row["actor_principal_id"]),
-			ActorKind:        stringValue(row["actor_kind"]),
-			Action:           stringValue(row["action"]),
-			ResourceType:     stringValue(row["resource_type"]),
-			ResourceID:       stringValue(row["resource_id"]),
-			Outcome:          stringValue(row["outcome"]),
-			RequestID:        stringValue(row["request_id"]),
-			TraceID:          stringValue(row["trace_id"]),
-			BeforeHash:       stringValue(row["before_hash"]),
-			AfterHash:        stringValue(row["after_hash"]),
-		}
-		computed, err := computeAuditHash(chainID, seq, p, []byte(metadataRaw))
+	for {
+		res, err := s.Query(ctx,
+			`SELECT record::id(id) AS id, org_id, workspace_id, project_id, chain_id, chain_seq,
+				actor_principal_id, actor_kind, action, resource_type, resource_id, outcome,
+				request_id, trace_id, before_hash, after_hash, metadata_json,
+				previous_hash, hash, hash_version
+			FROM audit_event WHERE chain_id = $chain_id AND chain_seq >= $after_seq
+			ORDER BY chain_seq ASC LIMIT $limit;`,
+			map[string]any{
+				"chain_id":  chainID,
+				"after_seq": expectedSeq,
+				"limit":     verifyChainBatchSize,
+			})
+		rows, err := decodeRows(res, err)
 		if err != nil {
-			return fmt.Errorf("events: audit chain %q: event %q (seq %d): recompute hash: %w",
-				chainID, eventID, seq, err)
+			return fmt.Errorf("events: read audit chain %q: %w", chainID, err)
 		}
-		storedHash := stringValue(row["hash"])
-		if storedHash != computed {
-			return fmt.Errorf("events: audit chain %q: event %q (seq %d) hash mismatch: stored %q, computed %q",
-				chainID, eventID, seq, storedHash, computed)
+		if len(rows) == 0 {
+			return nil
 		}
+		for _, row := range rows {
+			eventID := stringValue(row["id"])
+			seq, ok := intValue(row["chain_seq"])
+			if !ok {
+				return integrityError(chainID, eventID, expectedSeq, "invalid chain_seq",
+					fmt.Sprintf("events: audit chain %q: event %q at position %d has invalid chain_seq %v",
+						chainID, eventID, expectedSeq, row["chain_seq"]), nil)
+			}
+			if seq != expectedSeq {
+				return integrityError(chainID, eventID, seq, "non-contiguous chain_seq",
+					fmt.Sprintf("events: audit chain %q: event %q (seq %d): non-contiguous chain_seq, expected %d at this position",
+						chainID, eventID, seq, expectedSeq), nil)
+			}
 
-		expectedSeq++
-		expectedPrev = storedHash
+			rowChainID := stringValue(row["chain_id"])
+			if rowChainID != chainID {
+				return integrityError(chainID, eventID, seq, "chain id mismatch",
+					fmt.Sprintf("events: audit chain %q: event %q (seq %d) belongs to chain %q",
+						chainID, eventID, seq, rowChainID), nil)
+			}
+
+			prev := stringValue(row["previous_hash"])
+			if prev != expectedPrev {
+				return integrityError(chainID, eventID, seq, "previous_hash mismatch",
+					fmt.Sprintf("events: audit chain %q: event %q (seq %d) has previous_hash %q, want %q",
+						chainID, eventID, seq, prev, expectedPrev), nil)
+			}
+
+			metadataRaw := "{}"
+			if v, ok := row["metadata_json"]; ok && v != nil {
+				s, ok := v.(string)
+				if !ok {
+					return integrityError(chainID, eventID, seq, "invalid metadata_json",
+						fmt.Sprintf("events: audit chain %q: event %q (seq %d) has invalid metadata_json type %T",
+							chainID, eventID, seq, v), nil)
+				}
+				if s != "" {
+					metadataRaw = s
+				}
+			}
+			if !json.Valid([]byte(metadataRaw)) {
+				return integrityError(chainID, eventID, seq, "invalid metadata_json",
+					fmt.Sprintf("events: audit chain %q: event %q (seq %d) has invalid metadata_json",
+						chainID, eventID, seq), nil)
+			}
+
+			p := RecordParams{
+				OrgID:            stringValue(row["org_id"]),
+				WorkspaceID:      stringValue(row["workspace_id"]),
+				ProjectID:        stringValue(row["project_id"]),
+				ActorPrincipalID: stringValue(row["actor_principal_id"]),
+				ActorKind:        stringValue(row["actor_kind"]),
+				Action:           stringValue(row["action"]),
+				ResourceType:     stringValue(row["resource_type"]),
+				ResourceID:       stringValue(row["resource_id"]),
+				Outcome:          stringValue(row["outcome"]),
+				RequestID:        stringValue(row["request_id"]),
+				TraceID:          stringValue(row["trace_id"]),
+				BeforeHash:       stringValue(row["before_hash"]),
+				AfterHash:        stringValue(row["after_hash"]),
+			}
+			hashVersion := stringValue(row["hash_version"])
+			if hashVersion == "" {
+				hashVersion = auditHashVersionV1
+			}
+			var computed string
+			switch hashVersion {
+			case auditHashVersionV1:
+				computed, err = computeAuditHashV1(chainID, seq, p, []byte(metadataRaw))
+			case auditHashVersionV2:
+				computed, err = computeAuditHashV2(chainID, seq, prev, p, []byte(metadataRaw))
+			default:
+				return integrityError(chainID, eventID, seq, "unsupported hash_version",
+					fmt.Sprintf("events: audit chain %q: event %q (seq %d) has unsupported hash_version %q",
+						chainID, eventID, seq, hashVersion), nil)
+			}
+			if err != nil {
+				return integrityError(chainID, eventID, seq, "hash recomputation failed",
+					fmt.Sprintf("events: audit chain %q: event %q (seq %d): recompute hash: %v",
+						chainID, eventID, seq, err), err)
+			}
+			storedHash := stringValue(row["hash"])
+			if storedHash != computed {
+				return integrityError(chainID, eventID, seq, "hash mismatch",
+					fmt.Sprintf("events: audit chain %q: event %q (seq %d) hash mismatch: stored %q, computed %q",
+						chainID, eventID, seq, storedHash, computed), nil)
+			}
+
+			expectedSeq++
+			expectedPrev = storedHash
+		}
+		if len(rows) < verifyChainBatchSize {
+			return nil
+		}
 	}
-	return nil
 }
 
 func validateRecordParams(p RecordParams) error {
@@ -468,12 +634,12 @@ func canonicalMetadataJSON(m map[string]any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-func computeAuditHash(chainID string, chainSeq int, p RecordParams, metadataJSON []byte) (string, error) {
+func computeAuditHashV1(chainID string, chainSeq int, p RecordParams, metadataJSON []byte) (string, error) {
 	if len(metadataJSON) == 0 {
 		metadataJSON = []byte("{}")
 	}
 	doc := auditHashDocument{
-		Version:          auditHashVersion,
+		Version:          auditHashVersionV1,
 		ChainID:          chainID,
 		ChainSeq:         chainSeq,
 		OrgID:            p.OrgID,
@@ -491,6 +657,37 @@ func computeAuditHash(chainID string, chainSeq int, p RecordParams, metadataJSON
 		AfterHash:        p.AfterHash,
 		Metadata:         json.RawMessage(metadataJSON),
 	}
+	return encodeAuditHashDocument(doc)
+}
+
+func computeAuditHashV2(chainID string, chainSeq int, previousHash string, p RecordParams, metadataJSON []byte) (string, error) {
+	if len(metadataJSON) == 0 {
+		metadataJSON = []byte("{}")
+	}
+	doc := auditHashDocumentV2{
+		Version:          auditHashVersionV2,
+		ChainID:          chainID,
+		ChainSeq:         chainSeq,
+		OrgID:            p.OrgID,
+		WorkspaceID:      p.WorkspaceID,
+		ProjectID:        p.ProjectID,
+		ActorPrincipalID: p.ActorPrincipalID,
+		ActorKind:        p.ActorKind,
+		Action:           p.Action,
+		ResourceType:     p.ResourceType,
+		ResourceID:       p.ResourceID,
+		Outcome:          p.Outcome,
+		RequestID:        p.RequestID,
+		TraceID:          p.TraceID,
+		BeforeHash:       p.BeforeHash,
+		AfterHash:        p.AfterHash,
+		PreviousHash:     previousHash,
+		Metadata:         json.RawMessage(metadataJSON),
+	}
+	return encodeAuditHashDocument(doc)
+}
+
+func encodeAuditHashDocument(doc any) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

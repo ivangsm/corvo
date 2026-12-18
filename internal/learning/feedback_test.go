@@ -11,6 +11,16 @@ import (
 
 func TestFeedbackOutcomesValidationScopeAndRollback(t *testing.T) {
 	f := newFixture(t)
+	requireExec(t, f.s,
+		`CREATE memory_entry SET id = 'mem_feedback_target', org_id = $org_id, workspace_id = $ws_id, project_id = $project_id,
+			key = 'feedback-key', content = 'feedback content', digest = 'sha256:feedback', head_hash = 'head',
+			revision = 1, archived = false, created_by = $human_id, updated_by = $human_id;`,
+		map[string]any{"org_id": f.orgID, "ws_id": f.wsID, "project_id": f.projectID, "human_id": f.human.PrincipalID})
+	requireExec(t, f.s,
+		`CREATE lesson_candidate SET id = 'les_feedback_target', org_id = $org_id, workspace_id = $ws_id, project_id = $project_id,
+			title = 'Feedback lesson', rule = 'rule', condition_string = 'cond', scope = 'project',
+			evidence_json = '[]', status = 'proposed', proposed_by = $human_id;`,
+		map[string]any{"org_id": f.orgID, "ws_id": f.wsID, "project_id": f.projectID, "human_id": f.human.PrincipalID})
 
 	accepted, err := f.svc.RecordFeedback(f.ctx, f.human, metaFor("fb_accepted"), RecordFeedbackInput{
 		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID,

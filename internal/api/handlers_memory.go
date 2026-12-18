@@ -126,12 +126,22 @@ func (s *server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("memory service unavailable"))
 		return
 	}
+	query, err := parseListQuery(r, "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	memories, err := s.memory.ListManifest(r.Context(), ac.actor, ac.actor.OrgID, project.ID)
+	memories, err := s.memory.ListManifest(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -156,7 +166,12 @@ func (s *server) handleGetMemory(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	entry, err := s.memory.Get(r.Context(), ac.actor, ac.actor.OrgID, project.ID, r.URL.Query().Get("key"))
+	query, err := parseListQuery(r, "key")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	entry, err := s.memory.Get(r.Context(), ac.actor, ac.actor.OrgID, project.ID, query["key"])
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -178,7 +193,12 @@ func (s *server) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	revisions, err := s.memory.History(r.Context(), ac.actor, ac.actor.OrgID, project.ID, r.URL.Query().Get("key"))
+	query, err := parseListQuery(r, "key")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	revisions, err := s.memory.History(r.Context(), ac.actor, ac.actor.OrgID, project.ID, query["key"])
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -213,6 +233,17 @@ func (s *server) handleArchiveMemory(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	if s.retrieval != nil {
+		if err := s.retrieval.RemoveMemory(r.Context(), ac.actor, ac.actor.OrgID, project.ID, entry.ID); err != nil {
+			if s.logger != nil {
+				s.logger.Error("synchronous archive index purge failed",
+					"org_id", ac.actor.OrgID, "project_id", project.ID,
+					"memory_id", entry.ID, "error", err)
+			}
+			httpapi.WriteError(w, r, err)
+			return
+		}
+	}
 	httpapi.WriteJSON(w, http.StatusOK, entry)
 }
 
@@ -239,6 +270,18 @@ func (s *server) handleRestoreMemory(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
+	}
+	if s.retrieval != nil {
+		// Reindex synchronously so restored memories are searchable immediately;
+		// the memory.restored outbox event remains the retry path if this fails.
+		if _, err := s.retrieval.IndexMemory(r.Context(), ac.actor, ac.meta, ac.actor.OrgID,
+			project.WorkspaceID, project.ID, entry.ID, entry.Key, entry.Revision, entry.HeadHash, entry.Content); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("synchronous restore index failed; worker will retry",
+					"org_id", ac.actor.OrgID, "project_id", project.ID,
+					"memory_id", entry.ID, "error", err)
+			}
+		}
 	}
 	httpapi.WriteJSON(w, http.StatusOK, entry)
 }
@@ -269,6 +312,10 @@ func (s *server) handleIndexMemory(w http.ResponseWriter, r *http.Request) {
 	entry, err := s.memory.Get(r.Context(), ac.actor, ac.actor.OrgID, project.ID, req.Key)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
+		return
+	}
+	if entry.Archived {
+		httpapi.WriteError(w, r, apperr.Conflict("memory is archived; restore it before indexing"))
 		return
 	}
 	result, err := s.retrieval.IndexMemory(r.Context(), ac.actor, ac.meta, ac.actor.OrgID,
@@ -343,14 +390,18 @@ func (s *server) handleTraverseGraph(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	query := r.URL.Query()
-	depth, err := strconv.Atoi(query.Get("depth"))
+	query, err := parseListQuery(r, "kind", "ref", "depth", "direction", "relations")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	depth, err := strconv.Atoi(query["depth"])
 	if err != nil {
 		httpapi.WriteError(w, r, apperr.Invalid("depth must be an integer"))
 		return
 	}
 	var relations []string
-	if raw := strings.TrimSpace(query.Get("relations")); raw != "" {
+	if raw := strings.TrimSpace(query["relations"]); raw != "" {
 		for _, part := range strings.Split(raw, ",") {
 			if rel := strings.TrimSpace(part); rel != "" {
 				relations = append(relations, rel)
@@ -358,8 +409,8 @@ func (s *server) handleTraverseGraph(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	result, err := s.memory.Traverse(r.Context(), ac.actor, ac.actor.OrgID, project.ID,
-		memory.AnchorRef{Kind: query.Get("kind"), Ref: query.Get("ref")},
-		depth, query.Get("direction"), relations)
+		memory.AnchorRef{Kind: query["kind"], Ref: query["ref"]},
+		depth, query["direction"], relations)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return

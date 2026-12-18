@@ -27,8 +27,8 @@ func baseConflict(f *fixture) OpenConflictInput {
 		Kind:                 "instruction",
 		Scope:                "project",
 		Contenders:           defaultContenders(),
-		RequesterPrincipalID: f.agent.PrincipalID,
-		RequesterKind:        "agent",
+		RequesterPrincipalID: f.human.PrincipalID,
+		RequesterKind:        "human",
 		Automated:            false,
 		PolicyFloorApplied:   "",
 	}
@@ -44,8 +44,8 @@ func baseAction(f *fixture) RequestDestructiveInput {
 		TargetType:           "file",
 		TargetID:             "docs/legacy.md",
 		TargetVersion:        "v3",
-		RequesterPrincipalID: f.agent.PrincipalID,
-		RequesterKind:        "agent",
+		RequesterPrincipalID: f.human.PrincipalID,
+		RequesterKind:        "human",
 		ExecutionMode:        "interactive",
 		ModeSource:           "declared",
 	}
@@ -140,7 +140,7 @@ func TestConflictOpenResolveAndPolicyFloor(t *testing.T) {
 		opened.ResolutionActorPrincipalID != nil || opened.ResolutionReason != nil || opened.ResolvedAt != nil {
 		t.Fatalf("opened conflict = %+v", opened)
 	}
-	if opened.RequesterPrincipalID != f.agent.PrincipalID || opened.RequesterKind != "agent" || len(opened.Contenders) != 2 ||
+	if opened.RequesterPrincipalID != f.human.PrincipalID || opened.RequesterKind != "human" || len(opened.Contenders) != 2 ||
 		opened.Contenders[0] != defaultContenders()[0] || opened.Contenders[1] != defaultContenders()[1] {
 		t.Fatalf("opened conflict details = %+v", opened)
 	}
@@ -201,6 +201,8 @@ func TestConflictOpenResolveAndPolicyFloor(t *testing.T) {
 	otherIn.Scope = "org"
 	otherIn.WorkspaceID = ""
 	otherIn.ProjectID = ""
+	otherIn.RequesterPrincipalID = f.otherActor.PrincipalID
+	otherIn.RequesterKind = "human"
 	otherOpened, err := f.svc.OpenConflict(ctx, f.otherActor, metaFor("other_org_conflict"), otherIn)
 	if err != nil {
 		t.Fatalf("OpenConflict other org: %v", err)
@@ -275,14 +277,14 @@ func TestConflictOpenResolveAndPolicyFloor(t *testing.T) {
 	})
 	requireAppCode(t, err, apperr.CodeForbidden)
 
-	// Human resolves as user.
-	resolved, err := f.svc.ResolveConflict(ctx, f.human, metaFor("resolve_user"), ResolveConflictInput{
-		OrgID: f.orgID, ConflictID: opened.ID, ResolutionActorPrincipalID: f.human.PrincipalID, ResolutionReason: "instruction is newer and explicit", State: "resolved_by_user",
+	// A different administrative human resolves as user (requester cannot self-resolve).
+	resolved, err := f.svc.ResolveConflict(ctx, f.reviewer, metaFor("resolve_user"), ResolveConflictInput{
+		OrgID: f.orgID, ConflictID: opened.ID, ResolutionActorPrincipalID: f.reviewer.PrincipalID, ResolutionReason: "instruction is newer and explicit", State: "resolved_by_user",
 	})
 	if err != nil {
 		t.Fatalf("ResolveConflict user: %v", err)
 	}
-	if resolved.State != "resolved_by_user" || resolved.ResolutionActorPrincipalID == nil || *resolved.ResolutionActorPrincipalID != f.human.PrincipalID ||
+	if resolved.State != "resolved_by_user" || resolved.ResolutionActorPrincipalID == nil || *resolved.ResolutionActorPrincipalID != f.reviewer.PrincipalID ||
 		resolved.ResolutionReason == nil || *resolved.ResolutionReason != "instruction is newer and explicit" || resolved.ResolvedAt == nil {
 		t.Fatalf("resolved conflict = %+v", resolved)
 	}
@@ -321,8 +323,8 @@ func TestConflictOpenResolveAndPolicyFloor(t *testing.T) {
 	floorIn := baseConflict(f)
 	floorIn.PolicyFloorApplied = "org.security.v1"
 	floorConflict := f.openConflict(t, floorIn)
-	_, err = f.svc.ResolveConflict(ctx, f.agent, metaFor("resolve_floor_auto"), ResolveConflictInput{
-		OrgID: f.orgID, ConflictID: floorConflict.ID, ResolutionActorPrincipalID: f.agent.PrincipalID, ResolutionReason: "requester fallback", State: "auto_resolved_requester",
+	_, err = f.svc.ResolveConflict(ctx, f.human, metaFor("resolve_floor_auto"), ResolveConflictInput{
+		OrgID: f.orgID, ConflictID: floorConflict.ID, ResolutionActorPrincipalID: f.human.PrincipalID, ResolutionReason: "requester fallback", State: "auto_resolved_requester",
 	})
 	requireAppCode(t, err, apperr.CodeConflict)
 	if ae, ok := apperr.As(err); !ok || ae.Details["policy_floor_applied"] != "org.security.v1" {
@@ -357,18 +359,18 @@ func TestConflictOpenResolveAndPolicyFloor(t *testing.T) {
 	noneIn.PolicyFloorApplied = "none"
 	noneConflict := f.openConflict(t, noneIn)
 	auto, err := f.svc.ResolveConflict(ctx, f.human, metaFor("resolve_auto_none"), ResolveConflictInput{
-		OrgID: f.orgID, ConflictID: noneConflict.ID, ResolutionActorPrincipalID: f.agent.PrincipalID, ResolutionReason: "no human available; requester instruction wins", State: "auto_resolved_requester",
+		OrgID: f.orgID, ConflictID: noneConflict.ID, ResolutionActorPrincipalID: f.human.PrincipalID, ResolutionReason: "no human available; requester instruction wins", State: "auto_resolved_requester",
 	})
 	if err != nil {
 		t.Fatalf("ResolveConflict auto (none floor): %v", err)
 	}
-	if auto.State != "auto_resolved_requester" || auto.ResolutionActorPrincipalID == nil || *auto.ResolutionActorPrincipalID != f.agent.PrincipalID {
+	if auto.State != "auto_resolved_requester" || auto.ResolutionActorPrincipalID == nil || *auto.ResolutionActorPrincipalID != f.human.PrincipalID {
 		t.Fatalf("auto resolved conflict = %+v", auto)
 	}
 	emptyIn := baseConflict(f)
 	emptyConflict := f.openConflict(t, emptyIn)
 	emptyAuto, err := f.svc.ResolveConflict(ctx, f.human, metaFor("resolve_auto_empty"), ResolveConflictInput{
-		OrgID: f.orgID, ConflictID: emptyConflict.ID, ResolutionActorPrincipalID: f.agent.PrincipalID, ResolutionReason: "automated run; fallback to requester", State: "auto_resolved_requester",
+		OrgID: f.orgID, ConflictID: emptyConflict.ID, ResolutionActorPrincipalID: f.human.PrincipalID, ResolutionReason: "automated run; fallback to requester", State: "auto_resolved_requester",
 	})
 	if err != nil {
 		t.Fatalf("ResolveConflict auto (empty floor): %v", err)
@@ -425,7 +427,7 @@ func TestConfirmationBlockingModesAndDecisions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Request interactive: %v", err)
 	}
-	if blocking.ExecutionMode != "interactive" || blocking.ModeSource != "declared" || !blocking.RequiresBlocking ||
+	if blocking.ExecutionMode != "interactive" || blocking.ModeSource != "verified" || !blocking.RequiresBlocking ||
 		blocking.State != "awaiting_confirmation" || blocking.ReviewState != nil || blocking.ApproverPrincipalID != nil ||
 		blocking.DecidedAt != nil || blocking.ReviewActorPrincipalID != nil || blocking.ReviewNotes != nil {
 		t.Fatalf("blocking record = %+v", blocking)
@@ -433,7 +435,7 @@ func TestConfirmationBlockingModesAndDecisions(t *testing.T) {
 	if blocking.OrgID != f.orgID || blocking.WorkspaceID == nil || *blocking.WorkspaceID != f.wsID || blocking.ProjectID == nil || *blocking.ProjectID != f.projectID ||
 		blocking.ActionType != "file.delete" || blocking.ActionDigest != "sha256:abcdef0123456789" ||
 		blocking.TargetType != "file" || blocking.TargetID != "docs/legacy.md" || blocking.TargetVersion != "v3" ||
-		blocking.RequesterPrincipalID != f.agent.PrincipalID || blocking.RequesterKind != "agent" {
+		blocking.RequesterPrincipalID != f.human.PrincipalID || blocking.RequesterKind != "human" {
 		t.Fatalf("blocking record details = %+v", blocking)
 	}
 	if blocking.ExpiresAt == nil {
@@ -443,30 +445,39 @@ func TestConfirmationBlockingModesAndDecisions(t *testing.T) {
 		t.Fatalf("blocking expires_at = %v, want %v (err %v)", exp, expires, err)
 	}
 
-	// Mode normalization: manual->interactive, unknown->unknown blocking, auto/turbo->recorded_for_review.
+	// Execution mode is derived from persisted actor state, never client input.
+	// Human actors are always interactive/verified even when the client claims
+	// auto/turbo. Agent actors use their persisted agent_profile execution_mode
+	// with mode_source=verified; missing profile/mode is unknown/declared and
+	// therefore blocking.
 	manualIn := baseAction(f)
-	manualIn.ExecutionMode = " Manual "
-	manualIn.ModeSource = "verified"
+	manualIn.ExecutionMode = " TURBO "
+	manualIn.ModeSource = "declared"
 	manual, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("request_manual"), manualIn)
 	if err != nil {
 		t.Fatalf("Request manual: %v", err)
 	}
 	if manual.ExecutionMode != "interactive" || manual.ModeSource != "verified" || !manual.RequiresBlocking || manual.State != "awaiting_confirmation" || manual.ExpiresAt != nil {
-		t.Fatalf("manual record = %+v", manual)
+		t.Fatalf("human mode record = %+v", manual)
 	}
 	unknownIn := baseAction(f)
-	unknownIn.ExecutionMode = "something-else"
-	unknown, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("request_unknown"), unknownIn)
+	unknownIn.RequesterPrincipalID = f.unknownAgent.PrincipalID
+	unknownIn.RequesterKind = "agent"
+	unknownIn.ExecutionMode = "turbo"
+	unknownIn.ModeSource = "verified"
+	unknown, err := f.svc.RequestDestructiveAction(ctx, f.unknownAgent, metaFor("request_unknown"), unknownIn)
 	if err != nil {
-		t.Fatalf("Request unknown mode: %v", err)
+		t.Fatalf("Request unknown profile mode: %v", err)
 	}
-	if unknown.ExecutionMode != "unknown" || !unknown.RequiresBlocking || unknown.State != "awaiting_confirmation" {
+	if unknown.ExecutionMode != "unknown" || unknown.ModeSource != "declared" || !unknown.RequiresBlocking || unknown.State != "awaiting_confirmation" {
 		t.Fatalf("unknown mode record = %+v", unknown)
 	}
 	autoIn := baseAction(f)
-	autoIn.ExecutionMode = " AUTO "
-	autoIn.ModeSource = "verified"
-	auto, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("request_auto"), autoIn)
+	autoIn.RequesterPrincipalID = f.autoAgent.PrincipalID
+	autoIn.RequesterKind = "agent"
+	autoIn.ExecutionMode = "interactive"
+	autoIn.ModeSource = "declared"
+	auto, err := f.svc.RequestDestructiveAction(ctx, f.autoAgent, metaFor("request_auto"), autoIn)
 	if err != nil {
 		t.Fatalf("Request auto: %v", err)
 	}
@@ -475,13 +486,16 @@ func TestConfirmationBlockingModesAndDecisions(t *testing.T) {
 		t.Fatalf("auto record = %+v", auto)
 	}
 	turboIn := baseAction(f)
-	turboIn.ExecutionMode = "TURBO"
+	turboIn.RequesterPrincipalID = f.agent.PrincipalID
+	turboIn.RequesterKind = "agent"
+	turboIn.ExecutionMode = "manual"
+	turboIn.ModeSource = "declared"
 	turboIn.TargetVersion = ""
-	turbo, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("request_turbo"), turboIn)
+	turbo, err := f.svc.RequestDestructiveAction(ctx, f.agent, metaFor("request_turbo"), turboIn)
 	if err != nil {
 		t.Fatalf("Request turbo: %v", err)
 	}
-	if turbo.ExecutionMode != "turbo" || turbo.ModeSource != "declared" || turbo.RequiresBlocking ||
+	if turbo.ExecutionMode != "turbo" || turbo.ModeSource != "verified" || turbo.RequiresBlocking ||
 		turbo.State != "recorded_for_review" || turbo.ReviewState == nil || *turbo.ReviewState != "pending_review" || turbo.TargetVersion != "" {
 		t.Fatalf("turbo record = %+v", turbo)
 	}
@@ -575,16 +589,18 @@ func TestConfirmationBlockingModesAndDecisions(t *testing.T) {
 	// Review queue: project1 (auto), project2, and workspace-only recorded actions.
 	project2In := baseAction(f)
 	project2In.ProjectID = f.project2ID
-	project2In.ExecutionMode = "turbo"
-	project2Rec, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("request_project2_turbo"), project2In)
+	project2In.RequesterPrincipalID = f.agent.PrincipalID
+	project2In.RequesterKind = "agent"
+	project2Rec, err := f.svc.RequestDestructiveAction(ctx, f.agent, metaFor("request_project2_turbo"), project2In)
 	if err != nil {
 		t.Fatalf("Request project2 turbo: %v", err)
 	}
 	wsOnlyIn := baseAction(f)
 	wsOnlyIn.ProjectID = ""
 	wsOnlyIn.WorkspaceID = f.ws2ID
-	wsOnlyIn.ExecutionMode = "auto"
-	wsOnlyRec, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("request_ws_auto"), wsOnlyIn)
+	wsOnlyIn.RequesterPrincipalID = f.autoAgent.PrincipalID
+	wsOnlyIn.RequesterKind = "agent"
+	wsOnlyRec, err := f.svc.RequestDestructiveAction(ctx, f.autoAgent, metaFor("request_ws_auto"), wsOnlyIn)
 	if err != nil {
 		t.Fatalf("Request workspace auto: %v", err)
 	}
@@ -700,8 +716,8 @@ func TestGovernanceAuditOutboxRollbackAndIsolation(t *testing.T) {
 	conflictIn := baseConflict(f)
 	conflictIn.Deadline = timePtr(time.Now().UTC().Add(time.Hour))
 	conflict := f.openConflict(t, conflictIn)
-	if _, err := f.svc.ResolveConflict(ctx, f.human, metaFor("audit_conflict_resolve"), ResolveConflictInput{
-		OrgID: f.orgID, ConflictID: conflict.ID, ResolutionActorPrincipalID: f.human.PrincipalID, ResolutionReason: "human choice", State: "resolved_by_user",
+	if _, err := f.svc.ResolveConflict(ctx, f.reviewer, metaFor("audit_conflict_resolve"), ResolveConflictInput{
+		OrgID: f.orgID, ConflictID: conflict.ID, ResolutionActorPrincipalID: f.reviewer.PrincipalID, ResolutionReason: "human choice", State: "resolved_by_user",
 	}); err != nil {
 		t.Fatalf("resolve conflict: %v", err)
 	}
@@ -720,8 +736,9 @@ func TestGovernanceAuditOutboxRollbackAndIsolation(t *testing.T) {
 
 	// Non-blocking confirmation request + review.
 	turboIn := baseAction(f)
-	turboIn.ExecutionMode = "turbo"
-	turbo, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("audit_request_turbo"), turboIn)
+	turboIn.RequesterPrincipalID = f.agent.PrincipalID
+	turboIn.RequesterKind = "agent"
+	turbo, err := f.svc.RequestDestructiveAction(ctx, f.agent, metaFor("audit_request_turbo"), turboIn)
 	if err != nil {
 		t.Fatalf("request turbo: %v", err)
 	}
@@ -806,8 +823,9 @@ func TestGovernanceAuditOutboxRollbackAndIsolation(t *testing.T) {
 		t.Fatalf("request pending decide: %v", err)
 	}
 	pendingForReviewIn := baseAction(f)
-	pendingForReviewIn.ExecutionMode = "auto"
-	pendingForReview, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("pending_review"), pendingForReviewIn)
+	pendingForReviewIn.RequesterPrincipalID = f.autoAgent.PrincipalID
+	pendingForReviewIn.RequesterKind = "agent"
+	pendingForReview, err := f.svc.RequestDestructiveAction(ctx, f.autoAgent, metaFor("pending_review"), pendingForReviewIn)
 	if err != nil {
 		t.Fatalf("request pending review: %v", err)
 	}
@@ -821,8 +839,8 @@ func TestGovernanceAuditOutboxRollbackAndIsolation(t *testing.T) {
 	_, err = f.svc.OpenConflict(ctx, f.human, events.Meta{}, baseConflict(f))
 	requireAppCode(t, err, apperr.CodeInvalidArgument)
 	// Rollback: ResolveConflict.
-	_, err = f.svc.ResolveConflict(ctx, f.human, events.Meta{}, ResolveConflictInput{
-		OrgID: f.orgID, ConflictID: openForResolve.ID, ResolutionActorPrincipalID: f.human.PrincipalID, ResolutionReason: "rollback me", State: "resolved_by_user",
+	_, err = f.svc.ResolveConflict(ctx, f.reviewer, events.Meta{}, ResolveConflictInput{
+		OrgID: f.orgID, ConflictID: openForResolve.ID, ResolutionActorPrincipalID: f.reviewer.PrincipalID, ResolutionReason: "rollback me", State: "resolved_by_user",
 	})
 	requireAppCode(t, err, apperr.CodeInvalidArgument)
 	// Rollback: RequestDestructiveAction.
@@ -895,8 +913,8 @@ func TestGovernanceConcurrency(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			_, err := f.svc.ResolveConflict(ctx, f.human, metaFor(fmt.Sprintf("race_resolve_%d", idx)), ResolveConflictInput{
-				OrgID: f.orgID, ConflictID: conflict.ID, ResolutionActorPrincipalID: f.human.PrincipalID,
+			_, err := f.svc.ResolveConflict(ctx, f.reviewer, metaFor(fmt.Sprintf("race_resolve_%d", idx)), ResolveConflictInput{
+				OrgID: f.orgID, ConflictID: conflict.ID, ResolutionActorPrincipalID: f.reviewer.PrincipalID,
 				ResolutionReason: fmt.Sprintf("winner %d", idx), State: "resolved_by_user",
 			})
 			conflictErrs[idx] = err
@@ -965,8 +983,9 @@ func TestGovernanceConcurrency(t *testing.T) {
 
 	// Concurrent reviews: exactly one winner.
 	recordedIn := baseAction(f)
-	recordedIn.ExecutionMode = "turbo"
-	recorded, err := f.svc.RequestDestructiveAction(ctx, f.human, metaFor("race_review_req"), recordedIn)
+	recordedIn.RequesterPrincipalID = f.agent.PrincipalID
+	recordedIn.RequesterKind = "agent"
+	recorded, err := f.svc.RequestDestructiveAction(ctx, f.agent, metaFor("race_review_req"), recordedIn)
 	if err != nil {
 		t.Fatalf("request for race review: %v", err)
 	}

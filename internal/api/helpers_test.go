@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/ivangsm/corvo/internal/api"
+	"github.com/ivangsm/corvo/internal/auth"
 	"github.com/ivangsm/corvo/internal/contextpack"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/governance"
+	"github.com/ivangsm/corvo/internal/id"
 	"github.com/ivangsm/corvo/internal/identity"
 	"github.com/ivangsm/corvo/internal/instructions"
 	"github.com/ivangsm/corvo/internal/learning"
@@ -65,13 +67,19 @@ func testSurrealURL() string {
 
 func requireTestServer(t *testing.T, rawURL string) {
 	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if strings.TrimSpace(os.Getenv("CORVO_TEST_REQUIRE_SURREAL")) == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		t.Skipf("invalid test SurrealDB URL %q", rawURL)
+		failOrSkip("invalid test SurrealDB URL %q", rawURL)
 	}
 	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
 	if err != nil {
-		t.Skipf("test SurrealDB server at %s is unreachable: %v", rawURL, err)
+		failOrSkip("test SurrealDB server at %s is unreachable: %v", rawURL, err)
 	}
 	_ = conn.Close()
 }
@@ -253,6 +261,105 @@ func (e *testEnv) bootstrap(orgName, ownerName, ownerEmail string) (identity.Boo
 	return decodeBody[identity.BootstrapResult](e.t, rec), rec
 }
 
+func (e *testEnv) provisionOrg(orgName string) identity.BootstrapResult {
+	e.t.Helper()
+	rows := e.queryRows(`SELECT count() AS total FROM organization GROUP ALL;`, nil)
+	total := 0
+	if len(rows) > 0 {
+		switch v := rows[0]["total"].(type) {
+		case int:
+			total = v
+		case int64:
+			total = int(v)
+		case uint64:
+			total = int(v)
+		case float64:
+			total = int(v)
+		}
+	}
+	if total == 0 {
+		res, _ := e.bootstrap(orgName, "Owner "+orgName, "owner@"+strings.ToLower(strings.ReplaceAll(orgName, " ", ""))+".example.com")
+		return res
+	}
+	return e.directOrg(orgName)
+}
+
+func (e *testEnv) directOrg(orgName string) identity.BootstrapResult {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	orgID := mustTestID(e.t, id.PrefixOrganization)
+	ownerID := mustTestID(e.t, id.PrefixPrincipal)
+	tokenID := mustTestID(e.t, id.PrefixAPIToken)
+	plain, tokenHash, tokenHint, err := auth.GenerateToken()
+	if err != nil {
+		e.t.Fatalf("GenerateToken: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	ownerName := "Owner " + orgName
+	ownerEmail := "owner@" + strings.ToLower(strings.ReplaceAll(orgName, " ", "")) + ".example.com"
+	if err := e.store.Tx(ctx, func(tx *store.Tx) error {
+		if err := tx.Exec(ctx, `CREATE organization SET id = $id, name = $name;`, map[string]any{"id": orgID, "name": orgName}); err != nil {
+			return err
+		}
+		if err := tx.Exec(ctx,
+			`CREATE principal SET id = $id, org_id = $org_id, kind = 'human',
+				display_name = $display_name, email = $email, role = 'owner', status = 'active';`,
+			map[string]any{"id": ownerID, "org_id": orgID, "display_name": ownerName, "email": ownerEmail}); err != nil {
+			return err
+		}
+		if err := tx.Exec(ctx,
+			`CREATE api_token SET id = $id, org_id = $org_id, principal_id = $principal_id,
+				token_hash = $token_hash, token_hint = $token_hint, label = 'bootstrap', status = 'active';`,
+			map[string]any{"id": tokenID, "org_id": orgID, "principal_id": ownerID, "token_hash": tokenHash, "token_hint": tokenHint}); err != nil {
+			return err
+		}
+		_, err := events.NewWriter().RecordTx(ctx, tx, events.RecordParams{
+			OrgID:            orgID,
+			ActorPrincipalID: "bootstrap",
+			ActorKind:        "system",
+			Action:           "organization.bootstrap",
+			ResourceType:     "organization",
+			ResourceID:       orgID,
+			Outcome:          "success",
+			RequestID:        "req_direct_bootstrap_" + orgID,
+			Metadata: map[string]any{
+				"organization_id":    orgID,
+				"organization_name":  orgName,
+				"owner_principal_id": ownerID,
+				"owner_kind":         "human",
+				"owner_role":         "owner",
+			},
+			Outbox: &events.OutboxInput{
+				EventType:  "organization.bootstrap",
+				EntityType: "organization",
+				EntityID:   orgID,
+				Payload: map[string]any{
+					"organization_id":    orgID,
+					"owner_principal_id": ownerID,
+				},
+			},
+		})
+		return err
+	}); err != nil {
+		e.t.Fatalf("direct org fixture create: %v", err)
+	}
+	return identity.BootstrapResult{
+		Organization: identity.Organization{ID: orgID, Name: orgName, CreatedAt: now, UpdatedAt: now},
+		Owner:        identity.Principal{ID: ownerID, OrgID: orgID, Kind: "human", DisplayName: ownerName, Email: &ownerEmail, Role: "owner", Status: "active", CreatedAt: now, UpdatedAt: now},
+		Token:        identity.IssuedToken{Plain: plain, Token: identity.TokenMetadata{ID: tokenID, OrgID: orgID, PrincipalID: ownerID, TokenHint: tokenHint, Label: "bootstrap", Status: "active", CreatedAt: now}},
+	}
+}
+
+func mustTestID(t *testing.T, prefix string) string {
+	t.Helper()
+	value, err := id.New(prefix)
+	if err != nil {
+		t.Fatalf("id.New(%s): %v", prefix, err)
+	}
+	return value
+}
+
 func (e *testEnv) auditRequestIDs(action string) []string {
 	e.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -310,7 +417,7 @@ type projectFixture struct {
 
 func (e *testEnv) newProjectFixture(orgName string) projectFixture {
 	e.t.Helper()
-	boot, _ := e.bootstrap(orgName, "Owner "+orgName, "owner@"+strings.ToLower(strings.ReplaceAll(orgName, " ", ""))+".example.com")
+	boot := e.provisionOrg(orgName)
 	token := boot.Token.Plain
 	wsRec := e.doWithToken(http.MethodPost, "/v1/workspaces", token, map[string]any{"name": orgName + " WS"})
 	if wsRec.Code != http.StatusCreated {
@@ -336,10 +443,19 @@ func (e *testEnv) newProjectFixture(orgName string) projectFixture {
 
 func (e *testEnv) createHumanToken(ownerToken, displayName string) (identity.Principal, string) {
 	e.t.Helper()
-	rec := e.doWithToken(http.MethodPost, "/v1/principals", ownerToken, map[string]any{
+	return e.createHumanTokenWithRole(ownerToken, displayName, "member")
+}
+
+func (e *testEnv) createHumanTokenWithRole(ownerToken, displayName, role string) (identity.Principal, string) {
+	e.t.Helper()
+	body := map[string]any{
 		"kind":         "human",
 		"display_name": displayName,
-	})
+	}
+	if role != "" {
+		body["role"] = role
+	}
+	rec := e.doWithToken(http.MethodPost, "/v1/principals", ownerToken, body)
 	if rec.Code != http.StatusCreated {
 		e.t.Fatalf("create human status = %d; body=%s", rec.Code, rec.Body.String())
 	}

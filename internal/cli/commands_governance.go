@@ -38,7 +38,7 @@ Subcommands:
 `
 	conflictsListUsage = `Usage: corvo conflicts list [--project ID]
 `
-	confirmationsUsage = `Usage: corvo confirmations <request|decide|review|queue> [flags]
+	confirmationsUsage = `Usage: corvo confirmations <request|decide|review|queue|pending> [flags]
 
 Subcommands:
   request --action-type T --action-digest D --target-type T --target-id ID --target-version V
@@ -46,6 +46,7 @@ Subcommands:
   decide --id ID --approve[=true|false] --reason R
   review --id ID --notes N
   queue [--project ID]
+  pending [--project ID] [--limit N]
 `
 	confirmationsRequestUsage = `Usage: corvo confirmations request --action-type T --action-digest D --target-type T --target-id ID
        --target-version V --execution-mode MODE [--mode-source S] [--workspace ID] [--project ID] [--expires-at RFC3339]
@@ -55,6 +56,8 @@ Subcommands:
 	confirmationsReviewUsage = `Usage: corvo confirmations review --id ID --notes N
 `
 	confirmationsQueueUsage = `Usage: corvo confirmations queue [--project ID]
+`
+	confirmationsPendingUsage = `Usage: corvo confirmations pending [--project ID] [--limit N]
 `
 )
 
@@ -389,6 +392,8 @@ func (r *runner) dispatchConfirmations(args []string) error {
 		return r.cmdConfirmationsReview(rest)
 	case "queue":
 		return r.cmdConfirmationsQueue(rest)
+	case "pending":
+		return r.cmdConfirmationsPending(rest)
 	default:
 		return &usageError{msg: "unknown confirmations subcommand " + sub, usage: confirmationsUsage}
 	}
@@ -529,6 +534,31 @@ func (r *runner) cmdConfirmationsQueue(args []string) error {
 		return err
 	}
 	res, err := cl.ListReviewQueue(r.ctx, params)
+	if err != nil {
+		return err
+	}
+	return r.writeJSON(res)
+}
+
+func (r *runner) cmdConfirmationsPending(args []string) error {
+	fs := flag.NewFlagSet("confirmations pending", flag.ContinueOnError)
+	project := fs.String("project", "", "project ID filter")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	if err := parseFlags(fs, args, confirmationsPendingUsage); err != nil {
+		return err
+	}
+	params, err := parseListLimit(confirmationsPendingUsage, fs, *limit)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*project) != "" {
+		params.Set("project_id", *project)
+	}
+	cl, err := r.newAPIClient(true)
+	if err != nil {
+		return err
+	}
+	res, err := cl.ListPendingConfirmations(r.ctx, params)
 	if err != nil {
 		return err
 	}

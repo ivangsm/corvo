@@ -205,7 +205,7 @@ func TestWorkspaceProjectLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("cross-org CreateWorkspace error = %v, want forbidden", err)
 	}
 	missingOrg := mustID(t, "org")
-	if _, err := svc.CreateWorkspace(ctx, events.Actor{PrincipalID: "prn_x", OrgID: missingOrg, Kind: "human"}, metaFor("ws_missing"), missingOrg, "Nope"); !apperr.IsCode(err, apperr.CodeNotFound) {
+	if _, err := svc.CreateWorkspace(ctx, events.Actor{PrincipalID: "prn_x", OrgID: missingOrg, Kind: "human", Role: "owner"}, metaFor("ws_missing"), missingOrg, "Nope"); !apperr.IsCode(err, apperr.CodeNotFound) {
 		t.Fatalf("missing org CreateWorkspace error = %v, want not_found", err)
 	}
 
@@ -499,7 +499,7 @@ func TestCreateHumanAndAgentPrincipals(t *testing.T) {
 		t.Fatalf("cross-org CreateHumanPrincipal error = %v, want forbidden", err)
 	}
 	missingOrg := mustID(t, "org")
-	if _, _, err := svc.CreateAgentPrincipal(ctx, events.Actor{PrincipalID: "prn_x", OrgID: missingOrg, Kind: "human"}, metaFor("agent_bad"), missingOrg, "Nope", "", agentmeta.AgentParameters{Provider: "p", Model: "m"}); !apperr.IsCode(err, apperr.CodeNotFound) {
+	if _, _, err := svc.CreateAgentPrincipal(ctx, events.Actor{PrincipalID: "prn_x", OrgID: missingOrg, Kind: "human", Role: "owner"}, metaFor("agent_bad"), missingOrg, "Nope", "", agentmeta.AgentParameters{Provider: "p", Model: "m"}); !apperr.IsCode(err, apperr.CodeNotFound) {
 		t.Fatalf("missing org CreateAgentPrincipal error = %v, want not_found", err)
 	}
 	for table, before := range countsBefore {

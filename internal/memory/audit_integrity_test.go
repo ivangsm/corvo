@@ -92,7 +92,7 @@ func TestAuditChainAndOutboxForAllMutations(t *testing.T) {
 	)
 	createIn := baseStoreInput(f, "audit/key", contentSecret1, "sha256:v1")
 	createIn.Rationale = rationaleSecret
-	createIn.Links = []LinkInput{{ToKind: "doc", ToRef: "audit-design", Relation: "supports", Evidence: evidenceSecret}}
+	createIn.Links = []LinkInput{{ToKind: "file", ToRef: "audit-design", Relation: "supports", Evidence: evidenceSecret}}
 	created, err := svc.Store(ctx, f.Actor, metaFor("audit_store_create"), createIn)
 	if err != nil {
 		t.Fatalf("create: %v", err)

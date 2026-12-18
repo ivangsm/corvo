@@ -14,6 +14,21 @@ import (
 	"github.com/ivangsm/corvo/internal/store"
 )
 
+const (
+	defaultListLimit = 200
+	maxListLimit     = 200
+)
+
+func normalizeListLimitArg(limit []int) int {
+	if len(limit) == 0 || limit[0] <= 0 {
+		return defaultListLimit
+	}
+	if limit[0] > maxListLimit {
+		return maxListLimit
+	}
+	return limit[0]
+}
+
 var (
 	captureDedupeLocks  [256]sync.Mutex
 	validCaptureSources = map[string]struct{}{
@@ -88,12 +103,16 @@ func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta ev
 	redacted := summaryRedacted || contentRedacted || metadataRedacted
 	dedupeHash := computeCaptureDedupeHash(in.OrgID, projectID, source, kind, summary, content)
 
-	lock := captureDedupeLock(in.OrgID + "\x00" + projectID + "\x00" + dedupeHash)
-	lock.Lock()
-	defer lock.Unlock()
-
+	lockKey := in.OrgID + "\x00" + projectID + "\x00" + dedupeHash
+	st, err := s.requireStore()
+	if err != nil {
+		return RecordCaptureResult{}, err
+	}
+	if s.w == nil {
+		s.w = events.NewWriter()
+	}
 	var result RecordCaptureResult
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	runAttempt := func(tx *store.Tx) error {
 		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
 			return err
 		}
@@ -129,7 +148,7 @@ func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta ev
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx,
+		rows, err := queryRowsTx(ctx, tx,
 			`CREATE capture_event SET
 				id = $id,
 				org_id = $org_id,
@@ -142,7 +161,7 @@ func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta ev
 				dedupe_hash = $dedupe_hash,
 				status = 'recorded',
 				metadata_json = IF $metadata_json = '' THEN NONE ELSE $metadata_json END,
-				created_by = $created_by;`,
+				created_by = $created_by RETURN AFTER;`,
 			map[string]any{
 				"id":            eventID,
 				"org_id":        in.OrgID,
@@ -155,21 +174,14 @@ func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta ev
 				"dedupe_hash":   dedupeHash,
 				"metadata_json": metadataJSON,
 				"created_by":    actor.PrincipalID,
-			}); err != nil {
-			return fmt.Errorf("learning: create capture event: %w", err)
-		}
-
-		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+captureProjection+` FROM capture_event
-				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
-			map[string]any{"id": eventID, "org_id": in.OrgID})
+			})
 		if err != nil {
-			return fmt.Errorf("learning: read capture event: %w", err)
+			return fmt.Errorf("learning: create capture event: %w", err)
 		}
 		if len(rows) != 1 {
 			return fmt.Errorf("learning: capture event %s not found after create", eventID)
 		}
-		event := decodeCapture(rows[0])
+		event := decodeCapture(store.NormalizeRow(rows[0]))
 
 		auditMeta := map[string]any{
 			"organization_id":  in.OrgID,
@@ -213,19 +225,40 @@ func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta ev
 			Redacted:     redacted,
 		}
 		return nil
-	})
-	if err != nil {
-		return RecordCaptureResult{}, err
 	}
-	return result, nil
+
+	// Hold the dedupe lock only while a transaction attempt is in flight so
+	// concurrent callers are not blocked during conflict backoff sleeps.
+	var lastErr error
+	for attempt := 1; attempt <= maxTxAttempts; attempt++ {
+		result = RecordCaptureResult{}
+		lock := captureDedupeLock(lockKey)
+		lock.Lock()
+		txErr := st.Tx(ctx, runAttempt)
+		lock.Unlock()
+		if txErr == nil {
+			return result, nil
+		}
+		lastErr = txErr
+		if !store.IsConflict(lastErr) {
+			return RecordCaptureResult{}, lastErr
+		}
+		if attempt == maxTxAttempts {
+			break
+		}
+		if err := sleepContext(ctx, retryDelay(attempt)); err != nil {
+			return RecordCaptureResult{}, fmt.Errorf("learning: wait to retry transaction: %w", err)
+		}
+	}
+	return RecordCaptureResult{}, apperr.Conflict("transaction conflict, please retry").WithCause(lastErr)
 }
 
 // ListCaptureEvents returns capture events in orgID ordered by created_at ASC,
 // id ASC. When projectID is nonblank the list is restricted to that project
 // after verifying the project belongs to the organization; when blank, all
 // capture events in the organization are returned. The slice is always
-// non-nil.
-func (s *Service) ListCaptureEvents(ctx context.Context, actor events.Actor, orgID, projectID string) ([]CaptureEvent, error) {
+// non-nil. An optional limit defaults to 200 and is capped at 200.
+func (s *Service) ListCaptureEvents(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]CaptureEvent, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return nil, err
 	}
@@ -242,12 +275,12 @@ func (s *Service) ListCaptureEvents(ctx context.Context, actor events.Actor, org
 	}
 
 	query := `SELECT ` + captureProjection + ` FROM capture_event WHERE org_id = $org_id`
-	vars := map[string]any{"org_id": orgID}
+	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
 	if cleanProjectID != "" {
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = cleanProjectID
 	}
-	query += ` ORDER BY created_at ASC, id ASC;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
 	rows, err := queryRows(ctx, st, query, vars)
 	if err != nil {
 		return nil, fmt.Errorf("learning: list capture events: %w", err)

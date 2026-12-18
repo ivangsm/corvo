@@ -312,7 +312,7 @@ func TestRollbackAndFailureNoPartialRows(t *testing.T) {
 
 	// Missing request_id fails RecordTx after domain writes; full tx rolls back.
 	noMeta := baseStoreInput(f, "rollback/key", "v1", "sha256:v1")
-	noMeta.Links = []LinkInput{{ToKind: "doc", ToRef: "design", Relation: "supports", Evidence: "EV"}}
+	noMeta.Links = []LinkInput{{ToKind: "file", ToRef: "design", Relation: "supports", Evidence: "EV"}}
 	if _, err := svc.Store(ctx, f.Actor, events.Meta{}, noMeta); err == nil {
 		t.Fatalf("Store without request_id: expected error")
 	}
@@ -339,7 +339,7 @@ func TestRollbackAndFailureNoPartialRows(t *testing.T) {
 	// Failed update with new links rolls back memory, revision, anchors, edges, audit, outbox.
 	failedUpdate := baseStoreInput(f, "rollback/key", "v2", "sha256:v2")
 	failedUpdate.ExpectedParentHash = strPtr(created.Memory.HeadHash)
-	failedUpdate.Links = []LinkInput{{ToKind: "doc", ToRef: "new-anchor", Relation: "supports", Evidence: "EV"}}
+	failedUpdate.Links = []LinkInput{{ToKind: "file", ToRef: "new-anchor", Relation: "supports", Evidence: "EV"}}
 	if _, err := svc.Store(ctx, f.Actor, events.Meta{}, failedUpdate); err == nil {
 		t.Fatalf("update without request_id: expected error")
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
 )
 
@@ -22,11 +23,13 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 	if err := requireActorOrg(actor, in.OrgID); err != nil {
 		return Task{}, err
 	}
-	title, err := cleanRequired("title", in.Title, maxTitleLength)
+	redactedTitle, _ := redact.String(in.Title)
+	title, err := cleanRequired("title", redactedTitle, maxTitleLength)
 	if err != nil {
 		return Task{}, err
 	}
-	description, err := cleanOptional("description", in.Description, maxDescriptionLength)
+	redactedDescription, _ := redact.String(in.Description)
+	description, err := cleanOptional("description", redactedDescription, maxDescriptionLength)
 	if err != nil {
 		return Task{}, err
 	}
@@ -45,7 +48,7 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 	}
 
 	var result Task
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		project, err := loadProjectTx(ctx, tx, in.OrgID, in.ProjectID)
 		if err != nil {
 			return err
@@ -76,7 +79,7 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 		if parentTaskID != "" {
 			parentRows, err := queryRowsTx(ctx, tx,
 				`SELECT record::id(id) AS id FROM task
-					WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
+					WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
 				map[string]any{"task_id": parentTaskID, "org_id": in.OrgID, "project_id": in.ProjectID})
 			if err != nil {
 				return fmt.Errorf("work: read parent task: %w", err)
@@ -88,7 +91,7 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 		if assigneeID != "" {
 			assigneeRows, err := queryRowsTx(ctx, tx,
 				`SELECT record::id(id) AS id FROM principal
-					WHERE record::id(id) = $principal_id AND org_id = $org_id LIMIT 1;`,
+					WHERE id = type::record('principal', $principal_id) AND org_id = $org_id LIMIT 1;`,
 				map[string]any{"principal_id": assigneeID, "org_id": in.OrgID})
 			if err != nil {
 				return fmt.Errorf("work: read assignee principal: %w", err)
@@ -98,11 +101,15 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 			}
 		}
 
+		if err := enforceWIPLimitTx(ctx, tx, in.OrgID, in.ProjectID, workflow.ID, workflow.Definition, workflow.Definition, workflow.Definition.InitialState); err != nil {
+			return err
+		}
+
 		taskID, err := newID(id.PrefixTask)
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx,
+		rows, err := queryRowsTx(ctx, tx,
 			`CREATE task SET id = $id, org_id = $org_id, workspace_id = $workspace_id,
 				project_id = $project_id, workflow_id = $workflow_id, workflow_version = $workflow_version,
 				title = $title, description = IF $description = '' THEN NONE ELSE $description END,
@@ -110,7 +117,7 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 				parent_task_id = IF $parent_task_id = '' THEN NONE ELSE $parent_task_id END,
 				assignee_principal_id = IF $assignee_principal_id = '' THEN NONE ELSE $assignee_principal_id END,
 				due_at = IF $has_due THEN $due_at ELSE NONE END,
-				attempts = 0, created_by = $created_by;`,
+				attempts = 0, created_by = $created_by RETURN AFTER;`,
 			map[string]any{
 				"id":                    taskID,
 				"org_id":                in.OrgID,
@@ -127,21 +134,14 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 				"has_due":               hasDue,
 				"due_at":                dueAt,
 				"created_by":            actor.PrincipalID,
-			}); err != nil {
-			return fmt.Errorf("work: create task: %w", err)
-		}
-
-		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+taskProjection+` FROM task
-				WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
-			map[string]any{"task_id": taskID, "org_id": in.OrgID, "project_id": in.ProjectID})
+			})
 		if err != nil {
-			return fmt.Errorf("work: read created task: %w", err)
+			return fmt.Errorf("work: create task: %w", err)
 		}
 		if len(rows) != 1 {
 			return fmt.Errorf("work: task %s not found after create", taskID)
 		}
-		task, err := decodeTask(rows[0])
+		task, err := decodeTask(normalizeTaskAfterRow(rows[0]))
 		if err != nil {
 			return err
 		}
@@ -227,7 +227,7 @@ func (s *Service) GetTask(ctx context.Context, actor events.Actor, orgID, projec
 	}
 	rows, err := queryRows(ctx, s.s,
 		`SELECT `+taskProjection+` FROM task
-			WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
+			WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
 		map[string]any{"task_id": taskID, "org_id": orgID, "project_id": projectID})
 	if err != nil {
 		return Task{}, fmt.Errorf("work: read task: %w", err)
@@ -265,7 +265,9 @@ func (s *Service) ListTasks(ctx context.Context, actor events.Actor, orgID, proj
 		query += ` AND parent_task_id = $parent_task_id`
 		vars["parent_task_id"] = parent
 	}
-	query += ` ORDER BY created_at ASC, id ASC;`
+	limit := normalizeListLimit(filter.Limit)
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
+	vars["limit"] = limit
 	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
 		return nil, fmt.Errorf("work: list tasks: %w", err)
@@ -284,7 +286,7 @@ func (s *Service) ListTasks(ctx context.Context, actor events.Actor, orgID, proj
 func selectTaskTx(ctx context.Context, tx *store.Tx, orgID, projectID, taskID string) (Task, bool, error) {
 	rows, err := queryRowsTx(ctx, tx,
 		`SELECT `+taskProjection+` FROM task
-			WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
+			WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
 		map[string]any{"task_id": taskID, "org_id": orgID, "project_id": projectID})
 	if err != nil {
 		return Task{}, false, fmt.Errorf("work: read task: %w", err)
@@ -316,7 +318,7 @@ func (s *Service) ClaimTask(ctx context.Context, actor events.Actor, meta events
 	// Auto-claim batches contend on the project's task rows plus the audit and
 	// outbox chain heads, so claims use a larger bounded retry budget than
 	// single-row mutations.
-	err := s.withTxAttempts(ctx, maxClaimTxAttempts, func(tx *store.Tx) error {
+	err := s.withTxAttempts(ctx, in.OrgID, maxClaimTxAttempts, func(tx *store.Tx) error {
 		project, err := loadProjectTx(ctx, tx, in.OrgID, in.ProjectID)
 		if err != nil {
 			return err
@@ -348,40 +350,51 @@ func (s *Service) ClaimTask(ctx context.Context, actor events.Actor, meta events
 			}
 			task = selected
 		} else {
-			rows, err := queryRowsTx(ctx, tx,
-				`SELECT `+taskProjection+` FROM task
-					WHERE org_id = $org_id AND project_id = $project_id
-						AND (lease_id = NONE OR lease_expires_at = NONE OR lease_expires_at <= time::now())
-					ORDER BY priority DESC, created_at ASC, id ASC;`,
-				map[string]any{"org_id": in.OrgID, "project_id": in.ProjectID})
-			if err != nil {
-				return fmt.Errorf("work: list claimable tasks: %w", err)
-			}
 			defs := make(map[string]WorkflowDefinition)
 			found := false
-			for _, row := range rows {
-				candidate, active, err := decodeTaskState(row)
+			for offset := 0; !found; offset += autoClaimPageSize {
+				rows, err := queryRowsTx(ctx, tx,
+					`SELECT `+taskProjection+` FROM task
+						WHERE org_id = $org_id AND project_id = $project_id
+							AND (lease_id = NONE OR lease_expires_at = NONE OR lease_expires_at <= time::now())
+						ORDER BY priority DESC, created_at ASC, id ASC
+						LIMIT $limit START $offset;`,
+					map[string]any{
+						"org_id":     in.OrgID,
+						"project_id": in.ProjectID,
+						"limit":      autoClaimPageSize,
+						"offset":     offset,
+					})
 				if err != nil {
-					return err
+					return fmt.Errorf("work: list claimable tasks: %w", err)
 				}
-				if active {
-					continue
-				}
-				key := fmt.Sprintf("%s:%d", candidate.WorkflowID, candidate.WorkflowVersion)
-				def, ok := defs[key]
-				if !ok {
-					def, err = loadWorkflowDefinitionTx(ctx, tx, in.OrgID, in.ProjectID, candidate.WorkflowID, candidate.WorkflowVersion)
+				for _, row := range rows {
+					candidate, active, err := decodeTaskState(row)
 					if err != nil {
 						return err
 					}
-					defs[key] = def
+					if active {
+						continue
+					}
+					key := fmt.Sprintf("%s:%d", candidate.WorkflowID, candidate.WorkflowVersion)
+					def, ok := defs[key]
+					if !ok {
+						def, err = loadWorkflowDefinitionTx(ctx, tx, in.OrgID, in.ProjectID, candidate.WorkflowID, candidate.WorkflowVersion)
+						if err != nil {
+							return err
+						}
+						defs[key] = def
+					}
+					if isTerminalState(def, candidate.Status) {
+						continue
+					}
+					task = candidate
+					found = true
+					break
 				}
-				if isTerminalState(def, candidate.Status) {
-					continue
+				if len(rows) < autoClaimPageSize {
+					break
 				}
-				task = candidate
-				found = true
-				break
 			}
 			if !found {
 				return apperr.Conflict("no claimable task available")
@@ -389,11 +402,11 @@ func (s *Service) ClaimTask(ctx context.Context, actor events.Actor, meta events
 		}
 
 		newAttempts := task.Attempts + 1
-		if err := tx.Exec(ctx,
+		updatedRows, err := queryRowsTx(ctx, tx,
 			`UPDATE task SET lease_id = $lease_id, lease_owner_principal_id = $lease_owner,
 				lease_expires_at = $lease_expires_at, attempts = $attempts, updated_at = time::now()
-				WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id
-					AND (lease_id = NONE OR lease_expires_at = NONE OR lease_expires_at <= time::now());`,
+				WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id
+					AND (lease_id = NONE OR lease_expires_at = NONE OR lease_expires_at <= time::now()) RETURN AFTER;`,
 			map[string]any{
 				"task_id":          task.ID,
 				"org_id":           in.OrgID,
@@ -402,21 +415,14 @@ func (s *Service) ClaimTask(ctx context.Context, actor events.Actor, meta events
 				"lease_owner":      actor.PrincipalID,
 				"lease_expires_at": expiresAt,
 				"attempts":         newAttempts,
-			}); err != nil {
+			})
+		if err != nil {
 			return fmt.Errorf("work: claim task: %w", err)
 		}
-
-		updatedRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+taskProjection+` FROM task
-				WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
-			map[string]any{"task_id": task.ID, "org_id": in.OrgID, "project_id": in.ProjectID})
-		if err != nil {
-			return fmt.Errorf("work: read claimed task: %w", err)
-		}
 		if len(updatedRows) != 1 {
-			return fmt.Errorf("work: task %s not found after claim", task.ID)
+			return fmt.Errorf("work: task %s claim raced with another writer: %w", task.ID, errRetryTx)
 		}
-		updated, _, err := decodeTaskState(updatedRows[0])
+		updated, _, err := decodeTaskState(normalizeTaskAfterRow(updatedRows[0]))
 		if err != nil {
 			return err
 		}
@@ -500,7 +506,7 @@ func (s *Service) RenewLease(ctx context.Context, actor events.Actor, meta event
 	leaseID = strings.TrimSpace(leaseID)
 
 	var result Task
-	err := s.withTx(ctx, func(tx *store.Tx) error {
+	err := s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		if _, err := loadProjectTx(ctx, tx, orgID, projectID); err != nil {
 			return err
 		}
@@ -513,11 +519,11 @@ func (s *Service) RenewLease(ctx context.Context, actor events.Actor, meta event
 			return apperr.Conflict("lease lost")
 		}
 		newExpires := time.Now().UTC().Add(ttl)
-		if err := tx.Exec(ctx,
+		rows, err := queryRowsTx(ctx, tx,
 			`UPDATE task SET lease_expires_at = $lease_expires_at, updated_at = time::now()
-				WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id
+				WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id
 					AND lease_id = $lease_id AND lease_owner_principal_id = $lease_owner
-					AND lease_expires_at != NONE AND lease_expires_at > time::now();`,
+					AND lease_expires_at != NONE AND lease_expires_at > time::now() RETURN AFTER;`,
 			map[string]any{
 				"task_id":          taskID,
 				"org_id":           orgID,
@@ -525,20 +531,14 @@ func (s *Service) RenewLease(ctx context.Context, actor events.Actor, meta event
 				"lease_id":         leaseID,
 				"lease_owner":      actor.PrincipalID,
 				"lease_expires_at": newExpires,
-			}); err != nil {
+			})
+		if err != nil {
 			return fmt.Errorf("work: renew lease: %w", err)
 		}
-		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+taskProjection+` FROM task
-				WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
-			map[string]any{"task_id": taskID, "org_id": orgID, "project_id": projectID})
-		if err != nil {
-			return fmt.Errorf("work: read renewed task: %w", err)
-		}
 		if len(rows) != 1 {
-			return fmt.Errorf("work: task %s not found after lease renew", taskID)
+			return apperr.Conflict("lease lost")
 		}
-		updated, updatedActive, err := decodeTaskState(rows[0])
+		updated, updatedActive, err := decodeTaskState(normalizeTaskAfterRow(rows[0]))
 		if err != nil {
 			return err
 		}
@@ -628,7 +628,8 @@ func (s *Service) TransitionTask(ctx context.Context, actor events.Actor, meta e
 	if err != nil {
 		return Task{}, err
 	}
-	cleanRationale, err := cleanOptional("rationale", rationale, maxRationaleLength)
+	redactedRationale, _ := redact.String(rationale)
+	cleanRationale, err := cleanOptional("rationale", redactedRationale, maxRationaleLength)
 	if err != nil {
 		return Task{}, err
 	}
@@ -638,7 +639,7 @@ func (s *Service) TransitionTask(ctx context.Context, actor events.Actor, meta e
 	leaseID = strings.TrimSpace(leaseID)
 
 	var result Task
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		project, err := loadProjectTx(ctx, tx, orgID, projectID)
 		if err != nil {
 			return err
@@ -648,6 +649,10 @@ func (s *Service) TransitionTask(ctx context.Context, actor events.Actor, meta e
 			return err
 		}
 		def, err := loadWorkflowDefinitionTx(ctx, tx, orgID, projectID, task.WorkflowID, task.WorkflowVersion)
+		if err != nil {
+			return err
+		}
+		currentDef, err := loadCurrentWorkflowDefinitionTx(ctx, tx, orgID, projectID, task.WorkflowID)
 		if err != nil {
 			return err
 		}
@@ -670,17 +675,11 @@ func (s *Service) TransitionTask(ctx context.Context, actor events.Actor, meta e
 			clearLease = true
 		}
 
-		destState, ok := stateDefinition(def, cleanToStatus)
-		if !ok {
+		if _, ok := stateDefinition(def, cleanToStatus); !ok {
 			return fmt.Errorf("work: destination state %q not found in workflow definition", cleanToStatus)
 		}
-		if destState.WIPLimit != nil {
-			if err := lockWorkflowForWIPTx(ctx, tx, orgID, projectID, task.WorkflowID); err != nil {
-				return err
-			}
-			if err := enforceWIPLimitTx(ctx, tx, orgID, projectID, def, cleanToStatus); err != nil {
-				return err
-			}
+		if err := enforceWIPLimitTx(ctx, tx, orgID, projectID, task.WorkflowID, currentDef, def, cleanToStatus); err != nil {
+			return err
 		}
 
 		clearTaskLease := clearLease || isTerminalState(def, cleanToStatus)
@@ -688,15 +687,44 @@ func (s *Service) TransitionTask(ctx context.Context, actor events.Actor, meta e
 		if clearTaskLease {
 			updateSQL += `, lease_id = NONE, lease_owner_principal_id = NONE, lease_expires_at = NONE`
 		}
-		updateSQL += ` WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id AND status = $from_status;`
-		if err := tx.Exec(ctx, updateSQL, map[string]any{
+		updateSQL += ` WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id AND status = $from_status`
+		updateVars := map[string]any{
 			"task_id":     taskID,
 			"org_id":      orgID,
 			"project_id":  projectID,
 			"from_status": task.Status,
 			"to_status":   cleanToStatus,
-		}); err != nil {
+		}
+		if leaseActive {
+			updateSQL += ` AND lease_id = $lease_id AND lease_owner_principal_id = $lease_owner
+				AND lease_expires_at != NONE AND lease_expires_at > time::now()`
+			updateVars["lease_id"] = leaseID
+			updateVars["lease_owner"] = actor.PrincipalID
+		} else {
+			updateSQL += ` AND (lease_id = NONE OR lease_expires_at = NONE OR lease_expires_at <= time::now())`
+		}
+		updateSQL += ` RETURN AFTER;`
+		rows, err := queryRowsTx(ctx, tx, updateSQL, updateVars)
+		if err != nil {
 			return fmt.Errorf("work: transition task: %w", err)
+		}
+		if len(rows) != 1 {
+			return fmt.Errorf("work: task %s transition raced with another writer: %w", taskID, errRetryTx)
+		}
+		updated, updatedLeaseActive, err := decodeTaskState(normalizeTaskAfterRow(rows[0]))
+		if err != nil {
+			return err
+		}
+		if updated.Status != cleanToStatus {
+			return fmt.Errorf("work: task %s transition raced with another writer: %w", taskID, errRetryTx)
+		}
+		if clearTaskLease {
+			if updated.LeaseID != nil || updated.LeaseOwner != nil || updated.LeaseExpiresAt != nil {
+				return fmt.Errorf("work: task %s transition lease clear raced with another writer: %w", taskID, errRetryTx)
+			}
+		} else if !updatedLeaseActive || updated.LeaseID == nil || *updated.LeaseID != leaseID ||
+			updated.LeaseOwner == nil || *updated.LeaseOwner != actor.PrincipalID {
+			return fmt.Errorf("work: task %s transition lease fencing raced with another writer: %w", taskID, errRetryTx)
 		}
 
 		transitionID, err := newID(prefixTaskTransition)
@@ -721,24 +749,6 @@ func (s *Service) TransitionTask(ctx context.Context, actor events.Actor, meta e
 				"rationale":          cleanRationale,
 			}); err != nil {
 			return fmt.Errorf("work: insert task transition: %w", err)
-		}
-
-		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+taskProjection+` FROM task
-				WHERE record::id(id) = $task_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
-			map[string]any{"task_id": taskID, "org_id": orgID, "project_id": projectID})
-		if err != nil {
-			return fmt.Errorf("work: read transitioned task: %w", err)
-		}
-		if len(rows) != 1 {
-			return fmt.Errorf("work: task %s not found after transition", taskID)
-		}
-		updated, err := decodeTask(rows[0])
-		if err != nil {
-			return err
-		}
-		if updated.Status != cleanToStatus {
-			return fmt.Errorf("work: task %s transition raced with another writer: %w", taskID, errRetryTx)
 		}
 
 		auditMeta := map[string]any{

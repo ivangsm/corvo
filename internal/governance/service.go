@@ -30,6 +30,9 @@ const (
 	maxReviewNotesLen      = 5000
 	maxContenders          = 32
 
+	defaultListLimit = 200
+	maxListLimit     = 200
+
 	conflictProjection = `record::id(id) AS id, org_id, workspace_id, project_id, kind, scope,
 		contenders_json, requester_principal_id, requester_kind, automated, state,
 		policy_floor_applied, resolution_actor_principal_id, resolution_reason,
@@ -61,7 +64,7 @@ func New(s *store.Store, w *events.Writer) *Service {
 	return &Service{s: s, w: w}
 }
 
-func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error {
+func (s *Service) withTx(ctx context.Context, orgID string, fn func(tx *store.Tx) error) error {
 	if s == nil || s.s == nil {
 		return errors.New("governance: store is not configured")
 	}
@@ -70,7 +73,7 @@ func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxTxAttempts; attempt++ {
-		lastErr = s.s.Tx(ctx, fn)
+		lastErr = s.s.OrgTx(ctx, orgID, fn)
 		if lastErr == nil {
 			return nil
 		}
@@ -124,6 +127,66 @@ func requireActorOrg(actor events.Actor, orgID string) error {
 		return apperr.Forbidden("actor kind is required")
 	}
 	return nil
+}
+
+func requireAdminHumanActor(actor events.Actor, orgID string) error {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return err
+	}
+	if !events.IsAdminActor(actor) {
+		return apperr.Forbidden("administrative human role (owner or admin) is required")
+	}
+	return nil
+}
+
+func samePrincipalID(a, b string) bool {
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+func requireMatchingActor(actor events.Actor, claimedID, field string) error {
+	claimed := strings.TrimSpace(claimedID)
+	if !samePrincipalID(claimed, actor.PrincipalID) {
+		return apperr.Forbidden(field + " must match the authenticated actor")
+	}
+	return nil
+}
+
+func validateRequesterPrincipalTx(ctx context.Context, tx *store.Tx, orgID, principalID string) error {
+	rows, err := queryRowsTx(ctx, tx,
+		`SELECT record::id(id) AS id FROM principal WHERE id = type::record('principal', $principal_id) AND org_id = $org_id LIMIT 1;`,
+		map[string]any{"principal_id": principalID, "org_id": orgID})
+	if err != nil {
+		return fmt.Errorf("governance: read requester principal: %w", err)
+	}
+	if len(rows) == 0 {
+		return apperr.NotFound("requester principal not found")
+	}
+	return nil
+}
+
+func deriveExecutionModeTx(ctx context.Context, tx *store.Tx, orgID string, actor events.Actor) (agentmeta.ExecutionMode, string, error) {
+	switch strings.ToLower(strings.TrimSpace(actor.Kind)) {
+	case "human":
+		return agentmeta.ModeInteractive, "verified", nil
+	case "agent":
+		rows, err := queryRowsTx(ctx, tx,
+			`SELECT execution_mode FROM agent_profile
+				WHERE principal_id = $principal_id AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"principal_id": actor.PrincipalID, "org_id": orgID})
+		if err != nil {
+			return "", "", fmt.Errorf("governance: read agent profile: %w", err)
+		}
+		if len(rows) == 0 {
+			return agentmeta.ModeUnknown, "declared", nil
+		}
+		rawMode := strings.TrimSpace(stringValue(rows[0]["execution_mode"]))
+		if rawMode == "" {
+			return agentmeta.ModeUnknown, "declared", nil
+		}
+		return agentmeta.NormalizeExecutionMode(rawMode), "verified", nil
+	default:
+		return agentmeta.ModeUnknown, "declared", nil
+	}
 }
 
 func requireOrgRead(actor events.Actor, orgID string) error {
@@ -265,7 +328,7 @@ func derefString(p *string) string {
 
 func orgExistsTx(ctx context.Context, tx *store.Tx, orgID string) (bool, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT record::id(id) AS id FROM organization WHERE record::id(id) = $org_id LIMIT 1;`,
+		`SELECT record::id(id) AS id FROM organization WHERE id = type::record('organization', $org_id) LIMIT 1;`,
 		map[string]any{"org_id": orgID})
 	if err != nil {
 		return false, fmt.Errorf("governance: read organization: %w", err)
@@ -275,7 +338,7 @@ func orgExistsTx(ctx context.Context, tx *store.Tx, orgID string) (bool, error) 
 
 func workspaceExistsTx(ctx context.Context, tx *store.Tx, orgID, workspaceID string) (bool, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT record::id(id) AS id FROM workspace WHERE record::id(id) = $workspace_id AND org_id = $org_id LIMIT 1;`,
+		`SELECT record::id(id) AS id FROM workspace WHERE id = type::record('workspace', $workspace_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"workspace_id": workspaceID, "org_id": orgID})
 	if err != nil {
 		return false, fmt.Errorf("governance: read workspace: %w", err)
@@ -285,7 +348,7 @@ func workspaceExistsTx(ctx context.Context, tx *store.Tx, orgID, workspaceID str
 
 func projectWorkspaceTx(ctx context.Context, tx *store.Tx, orgID, projectID string) (string, bool, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT record::id(id) AS id, workspace_id FROM project WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+		`SELECT record::id(id) AS id, workspace_id FROM project WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": projectID, "org_id": orgID})
 	if err != nil {
 		return "", false, fmt.Errorf("governance: read project: %w", err)
@@ -510,7 +573,7 @@ func decodeConfirmation(row map[string]any) (ConfirmationRecord, error) {
 
 func loadConflictTx(ctx context.Context, tx *store.Tx, orgID, conflictID string) (ConflictRecord, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT `+conflictProjection+` FROM conflict_record WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+		`SELECT `+conflictProjection+` FROM conflict_record WHERE id = type::record('conflict_record', $id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"id": conflictID, "org_id": orgID})
 	if err != nil {
 		return ConflictRecord{}, fmt.Errorf("governance: read conflict: %w", err)
@@ -523,7 +586,7 @@ func loadConflictTx(ctx context.Context, tx *store.Tx, orgID, conflictID string)
 
 func loadConfirmationTx(ctx context.Context, tx *store.Tx, orgID, confirmationID string) (ConfirmationRecord, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT `+confirmationProjection+` FROM confirmation_record WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+		`SELECT `+confirmationProjection+` FROM confirmation_record WHERE id = type::record('confirmation_record', $id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"id": confirmationID, "org_id": orgID})
 	if err != nil {
 		return ConfirmationRecord{}, fmt.Errorf("governance: read confirmation: %w", err)
@@ -592,6 +655,12 @@ func (s *Service) OpenConflict(ctx context.Context, actor events.Actor, meta eve
 		return ConflictRecord{}, err
 	}
 	requesterKind = strings.ToLower(requesterKind)
+	if !samePrincipalID(requesterID, actor.PrincipalID) {
+		return ConflictRecord{}, apperr.Forbidden("requester cannot be spoofed")
+	}
+	if !strings.EqualFold(requesterKind, strings.TrimSpace(actor.Kind)) {
+		return ConflictRecord{}, apperr.Forbidden("requester cannot be spoofed")
+	}
 	policyFloor, err := cleanOptional("policy_floor_applied", in.PolicyFloorApplied, maxPolicyFloorLength)
 	if err != nil {
 		return ConflictRecord{}, err
@@ -603,9 +672,12 @@ func (s *Service) OpenConflict(ctx context.Context, actor events.Actor, meta eve
 	}
 
 	var result ConflictRecord
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		ws, project, err := resolveConflictScopeTx(ctx, tx, in.OrgID, scope, in.WorkspaceID, in.ProjectID)
 		if err != nil {
+			return err
+		}
+		if err := validateRequesterPrincipalTx(ctx, tx, in.OrgID, requesterID); err != nil {
 			return err
 		}
 		conflictID, err := newID(id.PrefixConflict)
@@ -740,13 +812,16 @@ func (s *Service) ResolveConflict(ctx context.Context, actor events.Actor, meta 
 	if err != nil {
 		return ConflictRecord{}, err
 	}
+	if err := requireMatchingActor(actor, resolutionActor, "resolution_actor_principal_id"); err != nil {
+		return ConflictRecord{}, err
+	}
 	reason, err := cleanRequired("resolution_reason", in.ResolutionReason, maxResolutionReasonLen)
 	if err != nil {
 		return ConflictRecord{}, err
 	}
 
 	var result ConflictRecord
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		current, err := loadConflictTx(ctx, tx, in.OrgID, conflictID)
 		if err != nil {
 			return err
@@ -756,10 +831,16 @@ func (s *Service) ResolveConflict(ctx context.Context, actor events.Actor, meta 
 		}
 		switch state {
 		case "resolved_by_user":
-			if actor.Kind != "human" {
-				return apperr.Forbidden("only a human principal can resolve a conflict as resolved_by_user")
+			if !events.IsAdminActor(actor) {
+				return apperr.Forbidden("only an administrative human principal can resolve a conflict as resolved_by_user")
+			}
+			if samePrincipalID(actor.PrincipalID, current.RequesterPrincipalID) {
+				return apperr.Forbidden("requester cannot resolve their own conflict as resolved_by_user")
 			}
 		case "auto_resolved_requester":
+			if !samePrincipalID(actor.PrincipalID, current.RequesterPrincipalID) {
+				return apperr.Forbidden("only the requester can apply auto_resolved_requester")
+			}
 			floor := strings.ToLower(strings.TrimSpace(current.PolicyFloorApplied))
 			if floor != "" && floor != "none" {
 				return apperr.Conflict("policy floor prevents requester fallback").WithDetails(map[string]any{
@@ -779,7 +860,7 @@ func (s *Service) ResolveConflict(ctx context.Context, actor events.Actor, meta 
 				resolution_reason = $resolution_reason,
 				resolved_at = time::now(),
 				updated_at = time::now()
-			WHERE record::id(id) = $id AND org_id = $org_id;`,
+			WHERE id = type::record('conflict_record', $id) AND org_id = $org_id;`,
 			map[string]any{
 				"id":                            conflictID,
 				"org_id":                        in.OrgID,
@@ -897,22 +978,20 @@ func (s *Service) RequestDestructiveAction(ctx context.Context, actor events.Act
 		return ConfirmationRecord{}, err
 	}
 	requesterKind = strings.ToLower(requesterKind)
+	if !samePrincipalID(requesterID, actor.PrincipalID) {
+		return ConfirmationRecord{}, apperr.Forbidden("requester cannot be spoofed")
+	}
+	if !strings.EqualFold(requesterKind, strings.TrimSpace(actor.Kind)) {
+		return ConfirmationRecord{}, apperr.Forbidden("requester cannot be spoofed")
+	}
 
+	// Client-supplied execution_mode/mode_source are never trusted. Existing
+	// syntax validation is retained so malformed payloads still fail loudly.
 	if hasControl(in.ExecutionMode) {
 		return ConfirmationRecord{}, apperr.Invalid("execution_mode must not contain control characters")
 	}
-	mode := agentmeta.NormalizeExecutionMode(in.ExecutionMode)
-	modeSource, err := parseModeSource(in.ModeSource)
-	if err != nil {
+	if _, err := parseModeSource(in.ModeSource); err != nil {
 		return ConfirmationRecord{}, err
-	}
-	requiresBlocking := !agentmeta.IsAutonomous(mode)
-	state := "awaiting_confirmation"
-	var reviewState *string
-	if !requiresBlocking {
-		state = "recorded_for_review"
-		pending := "pending_review"
-		reviewState = &pending
 	}
 	hasExpires := in.ExpiresAt != nil
 	var expiresValue time.Time
@@ -921,10 +1000,25 @@ func (s *Service) RequestDestructiveAction(ctx context.Context, actor events.Act
 	}
 
 	var result ConfirmationRecord
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		ws, project, err := resolveOptionalScopeTx(ctx, tx, in.OrgID, in.WorkspaceID, in.ProjectID)
 		if err != nil {
 			return err
+		}
+		if err := validateRequesterPrincipalTx(ctx, tx, in.OrgID, requesterID); err != nil {
+			return err
+		}
+		mode, modeSource, err := deriveExecutionModeTx(ctx, tx, in.OrgID, actor)
+		if err != nil {
+			return err
+		}
+		requiresBlocking := !agentmeta.IsAutonomous(mode)
+		state := "awaiting_confirmation"
+		var reviewState *string
+		if !requiresBlocking {
+			state = "recorded_for_review"
+			pending := "pending_review"
+			reviewState = &pending
 		}
 		confirmationID, err := newID(id.PrefixConfirmation)
 		if err != nil {
@@ -1065,7 +1159,7 @@ func (s *Service) RequestDestructiveAction(ctx context.Context, actor events.Act
 // returns apperr.Conflict. Decisions on non-blocking or terminal records return
 // apperr.Conflict.
 func (s *Service) DecideConfirmation(ctx context.Context, actor events.Actor, meta events.Meta, in DecideConfirmationInput) (ConfirmationRecord, error) {
-	if err := requireActorOrg(actor, in.OrgID); err != nil {
+	if err := requireAdminHumanActor(actor, in.OrgID); err != nil {
 		return ConfirmationRecord{}, err
 	}
 	confirmationID, err := cleanRequired("confirmation_id", in.ConfirmationID, maxShortFieldLength)
@@ -1074,6 +1168,9 @@ func (s *Service) DecideConfirmation(ctx context.Context, actor events.Actor, me
 	}
 	approverID, err := cleanRequired("approver_principal_id", in.ApproverPrincipalID, maxNameFieldLength)
 	if err != nil {
+		return ConfirmationRecord{}, err
+	}
+	if err := requireMatchingActor(actor, approverID, "approver_principal_id"); err != nil {
 		return ConfirmationRecord{}, err
 	}
 	reason, err := cleanOptionalText("reason", in.Reason, maxResolutionReasonLen)
@@ -1087,7 +1184,7 @@ func (s *Service) DecideConfirmation(ctx context.Context, actor events.Actor, me
 
 	var result ConfirmationRecord
 	expired := false
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		current, err := loadConfirmationTx(ctx, tx, in.OrgID, confirmationID)
 		if err != nil {
 			return err
@@ -1095,7 +1192,7 @@ func (s *Service) DecideConfirmation(ctx context.Context, actor events.Actor, me
 		if current.State != "awaiting_confirmation" || !current.RequiresBlocking {
 			return apperr.Conflict(fmt.Sprintf("confirmation is not awaiting a decision (state=%s)", current.State))
 		}
-		if strings.EqualFold(strings.TrimSpace(approverID), strings.TrimSpace(current.RequesterPrincipalID)) {
+		if samePrincipalID(actor.PrincipalID, current.RequesterPrincipalID) || samePrincipalID(approverID, current.RequesterPrincipalID) {
 			return apperr.Forbidden("requester cannot decide their own confirmation")
 		}
 		if current.ExpiresAt != nil {
@@ -1106,7 +1203,7 @@ func (s *Service) DecideConfirmation(ctx context.Context, actor events.Actor, me
 			if !time.Now().UTC().Before(expiresAt.UTC()) {
 				if err := tx.Exec(ctx,
 					`UPDATE confirmation_record SET state = 'expired', updated_at = time::now()
-					WHERE record::id(id) = $id AND org_id = $org_id;`,
+					WHERE id = type::record('confirmation_record', $id) AND org_id = $org_id;`,
 					map[string]any{"id": confirmationID, "org_id": in.OrgID}); err != nil {
 					return fmt.Errorf("governance: expire confirmation: %w", err)
 				}
@@ -1163,7 +1260,7 @@ func (s *Service) DecideConfirmation(ctx context.Context, actor events.Actor, me
 				approver_principal_id = $approver_principal_id,
 				decided_at = time::now(),
 				updated_at = time::now()
-			WHERE record::id(id) = $id AND org_id = $org_id;`,
+			WHERE id = type::record('confirmation_record', $id) AND org_id = $org_id;`,
 			map[string]any{
 				"id":                    confirmationID,
 				"org_id":                in.OrgID,
@@ -1260,7 +1357,7 @@ func (s *Service) DecideConfirmation(ctx context.Context, actor events.Actor, me
 // records in state recorded_for_review with pending_review are reviewable;
 // other states return apperr.Conflict.
 func (s *Service) ReviewRecordedAction(ctx context.Context, actor events.Actor, meta events.Meta, in ReviewConfirmationInput) (ConfirmationRecord, error) {
-	if err := requireActorOrg(actor, in.OrgID); err != nil {
+	if err := requireAdminHumanActor(actor, in.OrgID); err != nil {
 		return ConfirmationRecord{}, err
 	}
 	confirmationID, err := cleanRequired("confirmation_id", in.ConfirmationID, maxShortFieldLength)
@@ -1271,13 +1368,16 @@ func (s *Service) ReviewRecordedAction(ctx context.Context, actor events.Actor, 
 	if err != nil {
 		return ConfirmationRecord{}, err
 	}
+	if err := requireMatchingActor(actor, reviewerID, "reviewer_principal_id"); err != nil {
+		return ConfirmationRecord{}, err
+	}
 	notes, err := cleanOptionalText("notes", in.Notes, maxReviewNotesLen)
 	if err != nil {
 		return ConfirmationRecord{}, err
 	}
 
 	var result ConfirmationRecord
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		current, err := loadConfirmationTx(ctx, tx, in.OrgID, confirmationID)
 		if err != nil {
 			return err
@@ -1288,6 +1388,9 @@ func (s *Service) ReviewRecordedAction(ctx context.Context, actor events.Actor, 
 		if current.ReviewState == nil || *current.ReviewState != "pending_review" {
 			return apperr.Conflict("confirmation has already been reviewed")
 		}
+		if samePrincipalID(actor.PrincipalID, current.RequesterPrincipalID) || samePrincipalID(reviewerID, current.RequesterPrincipalID) {
+			return apperr.Forbidden("requester cannot review their own confirmation")
+		}
 		hasNotes := strings.TrimSpace(notes) != ""
 		if err := tx.Exec(ctx,
 			`UPDATE confirmation_record SET
@@ -1296,7 +1399,7 @@ func (s *Service) ReviewRecordedAction(ctx context.Context, actor events.Actor, 
 				review_actor_principal_id = $review_actor_principal_id,
 				review_notes = IF $has_review_notes THEN $review_notes ELSE NONE END,
 				updated_at = time::now()
-			WHERE record::id(id) = $id AND org_id = $org_id;`,
+			WHERE id = type::record('confirmation_record', $id) AND org_id = $org_id;`,
 			map[string]any{
 				"id":                        confirmationID,
 				"org_id":                    in.OrgID,
@@ -1386,7 +1489,7 @@ func validateProjectFilterRead(ctx context.Context, s *store.Store, orgID, proje
 		return nil
 	}
 	rows, err := queryRows(ctx, s,
-		`SELECT record::id(id) AS id FROM project WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+		`SELECT record::id(id) AS id FROM project WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": projectID, "org_id": orgID})
 	if err != nil {
 		return fmt.Errorf("governance: read project filter: %w", err)
@@ -1397,39 +1500,80 @@ func validateProjectFilterRead(ctx context.Context, s *store.Store, orgID, proje
 	return nil
 }
 
-func earlier(a, b, aid, bid string) bool {
-	at, aerr := time.Parse(time.RFC3339Nano, a)
-	bt, berr := time.Parse(time.RFC3339Nano, b)
-	if aerr == nil && berr == nil {
-		if !at.Equal(bt) {
-			return at.Before(bt)
-		}
-		return aid < bid
+func normalizeListLimitArg(limit []int) int {
+	if len(limit) == 0 || limit[0] <= 0 {
+		return defaultListLimit
 	}
-	if a != b {
-		return a < b
+	if limit[0] > maxListLimit {
+		return maxListLimit
 	}
-	return aid < bid
+	return limit[0]
 }
 
 func sortConflicts(rows []ConflictRecord) {
-	sort.SliceStable(rows, func(i, j int) bool {
-		return earlier(rows[i].CreatedAt, rows[j].CreatedAt, rows[i].ID, rows[j].ID)
+	type sortItem struct {
+		rec   ConflictRecord
+		ts    time.Time
+		valid bool
+	}
+	items := make([]sortItem, len(rows))
+	for i := range rows {
+		ts, err := time.Parse(time.RFC3339Nano, rows[i].CreatedAt)
+		items[i] = sortItem{rec: rows[i], ts: ts, valid: err == nil}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.valid && b.valid {
+			if !a.ts.Equal(b.ts) {
+				return a.ts.Before(b.ts)
+			}
+			return a.rec.ID < b.rec.ID
+		}
+		if a.rec.CreatedAt != b.rec.CreatedAt {
+			return a.rec.CreatedAt < b.rec.CreatedAt
+		}
+		return a.rec.ID < b.rec.ID
 	})
+	for i := range items {
+		rows[i] = items[i].rec
+	}
 }
 
 func sortConfirmations(rows []ConfirmationRecord) {
-	sort.SliceStable(rows, func(i, j int) bool {
-		return earlier(rows[i].CreatedAt, rows[j].CreatedAt, rows[i].ID, rows[j].ID)
+	type sortItem struct {
+		rec   ConfirmationRecord
+		ts    time.Time
+		valid bool
+	}
+	items := make([]sortItem, len(rows))
+	for i := range rows {
+		ts, err := time.Parse(time.RFC3339Nano, rows[i].CreatedAt)
+		items[i] = sortItem{rec: rows[i], ts: ts, valid: err == nil}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.valid && b.valid {
+			if !a.ts.Equal(b.ts) {
+				return a.ts.Before(b.ts)
+			}
+			return a.rec.ID < b.rec.ID
+		}
+		if a.rec.CreatedAt != b.rec.CreatedAt {
+			return a.rec.CreatedAt < b.rec.CreatedAt
+		}
+		return a.rec.ID < b.rec.ID
 	})
+	for i := range items {
+		rows[i] = items[i].rec
+	}
 }
 
 // ListPendingConflicts returns conflicts in non-terminal states (open,
 // awaiting_user) for orgID. When projectID is nonblank it must belong to orgID
 // and results are restricted to that project; blank returns all pending
 // conflicts in the organization. Results are ordered oldest first and the slice
-// is never nil.
-func (s *Service) ListPendingConflicts(ctx context.Context, actor events.Actor, orgID, projectID string) ([]ConflictRecord, error) {
+// is never nil. An optional limit defaults to 200 and is capped at 200.
+func (s *Service) ListPendingConflicts(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]ConflictRecord, error) {
 	if err := requireOrgRead(actor, orgID); err != nil {
 		return nil, err
 	}
@@ -1442,12 +1586,12 @@ func (s *Service) ListPendingConflicts(ctx context.Context, actor events.Actor, 
 	}
 	query := `SELECT ` + conflictProjection + ` FROM conflict_record
 		WHERE org_id = $org_id AND state IN ['open', 'awaiting_user']`
-	vars := map[string]any{"org_id": orgID}
+	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
 	if project != "" {
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = project
 	}
-	query += `;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
 	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
 		return nil, fmt.Errorf("governance: list pending conflicts: %w", err)
@@ -1468,8 +1612,8 @@ func (s *Service) ListPendingConflicts(ctx context.Context, actor events.Actor, 
 // awaiting_confirmation for orgID. When projectID is nonblank it must belong to
 // orgID and results are restricted to that project; blank returns all awaiting
 // confirmations in the organization. Results are ordered oldest first and the
-// slice is never nil.
-func (s *Service) ListAwaitingConfirmations(ctx context.Context, actor events.Actor, orgID, projectID string) ([]ConfirmationRecord, error) {
+// slice is never nil. An optional limit defaults to 200 and is capped at 200.
+func (s *Service) ListAwaitingConfirmations(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]ConfirmationRecord, error) {
 	if err := requireOrgRead(actor, orgID); err != nil {
 		return nil, err
 	}
@@ -1482,12 +1626,12 @@ func (s *Service) ListAwaitingConfirmations(ctx context.Context, actor events.Ac
 	}
 	query := `SELECT ` + confirmationProjection + ` FROM confirmation_record
 		WHERE org_id = $org_id AND state = 'awaiting_confirmation' AND requires_blocking = true`
-	vars := map[string]any{"org_id": orgID}
+	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
 	if project != "" {
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = project
 	}
-	query += `;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
 	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
 		return nil, fmt.Errorf("governance: list awaiting confirmations: %w", err)
@@ -1508,8 +1652,9 @@ func (s *Service) ListAwaitingConfirmations(ctx context.Context, actor events.Ac
 // post-hoc review (state recorded_for_review, review_state pending_review) for
 // orgID. When projectID is nonblank it must belong to orgID and results are
 // restricted to that project; blank returns all pending review items in the
-// organization. Results are ordered oldest first and the slice is never nil.
-func (s *Service) ListReviewQueue(ctx context.Context, actor events.Actor, orgID, projectID string) ([]ConfirmationRecord, error) {
+// organization. Results are ordered oldest first and the slice is never nil. An
+// optional limit defaults to 200 and is capped at 200.
+func (s *Service) ListReviewQueue(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]ConfirmationRecord, error) {
 	if err := requireOrgRead(actor, orgID); err != nil {
 		return nil, err
 	}
@@ -1522,12 +1667,12 @@ func (s *Service) ListReviewQueue(ctx context.Context, actor events.Actor, orgID
 	}
 	query := `SELECT ` + confirmationProjection + ` FROM confirmation_record
 		WHERE org_id = $org_id AND state = 'recorded_for_review' AND review_state = 'pending_review'`
-	vars := map[string]any{"org_id": orgID}
+	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
 	if project != "" {
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = project
 	}
-	query += `;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
 	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
 		return nil, fmt.Errorf("governance: list review queue: %w", err)

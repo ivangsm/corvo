@@ -9,6 +9,7 @@ import (
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
 )
 
@@ -41,6 +42,8 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 	if err != nil {
 		return StoreResult{}, err
 	}
+	in.Content, _ = redact.String(in.Content)
+	in.Rationale, _ = redact.String(in.Rationale)
 	if err := requiredText("content", in.Content); err != nil {
 		return StoreResult{}, err
 	}
@@ -63,10 +66,13 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 		if err != nil {
 			return StoreResult{}, err
 		}
+		for i := range normalizedLinks {
+			normalizedLinks[i].Evidence, _ = redact.String(normalizedLinks[i].Evidence)
+		}
 	}
 
 	var result StoreResult
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		scope, err := projectTx(ctx, tx, in.OrgID, in.ProjectID)
 		if err != nil {
 			return err
@@ -89,6 +95,9 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 			forced     bool
 		)
 		if found {
+			if existing.Archived {
+				return apperr.Conflict("memory is archived; restore it before updating")
+			}
 			memoryID = existing.ID
 			parentHash = existing.HeadHash
 			seq = existing.Revision + 1
@@ -172,8 +181,9 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 			return err
 		}
 
+		var memoryRows []map[string]any
 		if created {
-			if err := tx.Exec(ctx,
+			memoryRows, err = queryRowsTx(ctx, tx,
 				`CREATE memory_entry SET
 					id = $id,
 					org_id = $org_id,
@@ -186,7 +196,7 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 					revision = $revision,
 					archived = false,
 					created_by = $actor_id,
-					updated_by = $actor_id;`,
+					updated_by = $actor_id RETURN AFTER;`,
 				map[string]any{
 					"id":           memoryID,
 					"org_id":       in.OrgID,
@@ -198,11 +208,12 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 					"head_hash":    hash,
 					"revision":     seq,
 					"actor_id":     actor.PrincipalID,
-				}); err != nil {
+				})
+			if err != nil {
 				return fmt.Errorf("memory: create memory entry: %w", err)
 			}
 		} else {
-			if err := tx.Exec(ctx,
+			memoryRows, err = queryRowsTx(ctx, tx,
 				`UPDATE memory_entry SET
 					content = $content,
 					digest = $digest,
@@ -210,7 +221,7 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 					revision = $revision,
 					updated_by = $actor_id,
 					updated_at = time::now()
-				WHERE record::id(id) = $id;`,
+				WHERE id = type::record('memory_entry', $id) RETURN AFTER;`,
 				map[string]any{
 					"id":        memoryID,
 					"content":   in.Content,
@@ -218,12 +229,20 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 					"head_hash": hash,
 					"revision":  seq,
 					"actor_id":  actor.PrincipalID,
-				}); err != nil {
+				})
+			if err != nil {
 				return fmt.Errorf("memory: update memory entry: %w", err)
 			}
 		}
+		if len(memoryRows) != 1 {
+			return fmt.Errorf("memory: memory entry %s not found after store", memoryID)
+		}
+		memory, err := decodeMemory(store.NormalizeRow(memoryRows[0]))
+		if err != nil {
+			return err
+		}
 
-		if err := tx.Exec(ctx,
+		revisionRows, err := queryRowsTx(ctx, tx,
 			`CREATE memory_revision SET
 				id = $id,
 				org_id = $org_id,
@@ -239,7 +258,7 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 				author_kind = $author_kind,
 				seq = $seq,
 				forced = $forced,
-				links_json = $links_json;`,
+				links_json = $links_json RETURN AFTER;`,
 			map[string]any{
 				"id":                  revisionID,
 				"org_id":              in.OrgID,
@@ -256,33 +275,14 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 				"seq":                 seq,
 				"forced":              forced,
 				"links_json":          linksSnapshot,
-			}); err != nil {
+			})
+		if err != nil {
 			return fmt.Errorf("memory: create memory revision: %w", err)
-		}
-
-		memoryRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+memoryProjection+` FROM memory_entry WHERE record::id(id) = $id LIMIT 1;`,
-			map[string]any{"id": memoryID})
-		if err != nil {
-			return fmt.Errorf("memory: read memory entry: %w", err)
-		}
-		if len(memoryRows) != 1 {
-			return fmt.Errorf("memory: memory entry %s not found after store", memoryID)
-		}
-		memory, err := decodeMemory(memoryRows[0])
-		if err != nil {
-			return err
-		}
-		revisionRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+revisionProjection+` FROM memory_revision WHERE record::id(id) = $id LIMIT 1;`,
-			map[string]any{"id": revisionID})
-		if err != nil {
-			return fmt.Errorf("memory: read memory revision: %w", err)
 		}
 		if len(revisionRows) != 1 {
 			return fmt.Errorf("memory: revision %s not found after store", revisionID)
 		}
-		revision, err := decodeRevision(revisionRows[0])
+		revision, err := decodeRevision(store.NormalizeRow(revisionRows[0]))
 		if err != nil {
 			return err
 		}
@@ -520,7 +520,7 @@ func (s *Service) Archive(ctx context.Context, actor events.Actor, meta events.M
 	cleanReason := strings.TrimSpace(reason)
 
 	var result Memory
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		scope, err := projectTx(ctx, tx, orgID, projectID)
 		if err != nil {
 			return err
@@ -535,18 +535,19 @@ func (s *Service) Archive(ctx context.Context, actor events.Actor, meta events.M
 		if existing.Archived {
 			return apperr.Conflict("memory is already archived")
 		}
-		if err := tx.Exec(ctx,
+		rows, err := queryRowsTx(ctx, tx,
 			`UPDATE memory_entry SET archived = true, updated_by = $actor_id, updated_at = time::now()
-				WHERE record::id(id) = $id;`,
-			map[string]any{"id": existing.ID, "actor_id": actor.PrincipalID}); err != nil {
+				WHERE id = type::record('memory_entry', $id) RETURN AFTER;`,
+			map[string]any{"id": existing.ID, "actor_id": actor.PrincipalID})
+		if err != nil {
 			return fmt.Errorf("memory: archive memory entry: %w", err)
 		}
-		updated, found, err := getMemoryByIDTx(ctx, tx, existing.ID)
+		if len(rows) != 1 {
+			return fmt.Errorf("memory: memory entry %s not found after archive", existing.ID)
+		}
+		updated, err := decodeMemory(store.NormalizeRow(rows[0]))
 		if err != nil {
 			return err
-		}
-		if !found {
-			return fmt.Errorf("memory: memory entry %s not found after archive", existing.ID)
 		}
 		payload := map[string]any{
 			"organization_id": orgID,
@@ -605,7 +606,7 @@ func (s *Service) Restore(ctx context.Context, actor events.Actor, meta events.M
 	}
 
 	var result Memory
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		scope, err := projectTx(ctx, tx, orgID, projectID)
 		if err != nil {
 			return err
@@ -620,18 +621,19 @@ func (s *Service) Restore(ctx context.Context, actor events.Actor, meta events.M
 		if !existing.Archived {
 			return apperr.Conflict("memory is not archived")
 		}
-		if err := tx.Exec(ctx,
+		rows, err := queryRowsTx(ctx, tx,
 			`UPDATE memory_entry SET archived = false, updated_by = $actor_id, updated_at = time::now()
-				WHERE record::id(id) = $id;`,
-			map[string]any{"id": existing.ID, "actor_id": actor.PrincipalID}); err != nil {
+				WHERE id = type::record('memory_entry', $id) RETURN AFTER;`,
+			map[string]any{"id": existing.ID, "actor_id": actor.PrincipalID})
+		if err != nil {
 			return fmt.Errorf("memory: restore memory entry: %w", err)
 		}
-		updated, found, err := getMemoryByIDTx(ctx, tx, existing.ID)
+		if len(rows) != 1 {
+			return fmt.Errorf("memory: memory entry %s not found after restore", existing.ID)
+		}
+		updated, err := decodeMemory(store.NormalizeRow(rows[0]))
 		if err != nil {
 			return err
-		}
-		if !found {
-			return fmt.Errorf("memory: memory entry %s not found after restore", existing.ID)
 		}
 		payload := map[string]any{
 			"organization_id": orgID,
@@ -674,9 +676,25 @@ func (s *Service) Restore(ctx context.Context, actor events.Actor, meta events.M
 	return result, nil
 }
 
+const (
+	defaultListLimit = 200
+	maxListLimit     = 200
+)
+
+func normalizeListLimitArg(limit []int) int {
+	if len(limit) == 0 || limit[0] <= 0 {
+		return defaultListLimit
+	}
+	if limit[0] > maxListLimit {
+		return maxListLimit
+	}
+	return limit[0]
+}
+
 // ListManifest returns compact summaries of non-archived memory keys ordered by
-// key ASC. The returned slice is always non-nil.
-func (s *Service) ListManifest(ctx context.Context, actor events.Actor, orgID, projectID string) ([]ManifestEntry, error) {
+// key ASC. The returned slice is always non-nil. An optional limit defaults to
+// 200 and is capped at 200.
+func (s *Service) ListManifest(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]ManifestEntry, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return nil, err
 	}
@@ -693,8 +711,8 @@ func (s *Service) ListManifest(ctx context.Context, actor events.Actor, orgID, p
 	rows, err := queryRows(ctx, st,
 		`SELECT `+manifestProjection+` FROM memory_entry
 			WHERE org_id = $org_id AND project_id = $project_id AND archived = false
-			ORDER BY key ASC;`,
-		map[string]any{"org_id": orgID, "project_id": projectID})
+			ORDER BY key ASC LIMIT $limit;`,
+		map[string]any{"org_id": orgID, "project_id": projectID, "limit": normalizeListLimitArg(limit)})
 	if err != nil {
 		return nil, fmt.Errorf("memory: list manifest: %w", err)
 	}
@@ -736,7 +754,7 @@ func getMemoryTx(ctx context.Context, tx *store.Tx, orgID, projectID, key string
 
 func getMemoryByIDTx(ctx context.Context, tx *store.Tx, memoryID string) (Memory, bool, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT `+memoryProjection+` FROM memory_entry WHERE record::id(id) = $id LIMIT 1;`,
+		`SELECT `+memoryProjection+` FROM memory_entry WHERE id = type::record('memory_entry', $id) LIMIT 1;`,
 		map[string]any{"id": memoryID})
 	if err != nil {
 		return Memory{}, false, fmt.Errorf("memory: read memory entry: %w", err)

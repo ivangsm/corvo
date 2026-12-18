@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ivangsm/corvo/internal/apperr"
+	"github.com/ivangsm/corvo/internal/auth"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
 	"github.com/ivangsm/corvo/internal/store"
@@ -29,13 +31,19 @@ func testSurrealURL() string {
 
 func requireTestServer(t *testing.T, rawURL string) {
 	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if strings.TrimSpace(os.Getenv("CORVO_TEST_REQUIRE_SURREAL")) == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		t.Skipf("invalid test SurrealDB URL %q", rawURL)
+		failOrSkip("invalid test SurrealDB URL %q", rawURL)
 	}
 	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
 	if err != nil {
-		t.Skipf("test SurrealDB server at %s is unreachable: %v", rawURL, err)
+		failOrSkip("test SurrealDB server at %s is unreachable: %v", rawURL, err)
 	}
 	_ = conn.Close()
 }
@@ -152,15 +160,72 @@ func requireOptionalTimestamp(t *testing.T, value *string, label string) time.Ti
 
 func bootstrapFixture(t *testing.T, svc *Service, orgName, ownerEmail string) BootstrapResult {
 	t.Helper()
-	res, err := svc.Bootstrap(testContext(t), events.Meta{RequestID: "req_bootstrap", TraceID: "trace_bootstrap"}, BootstrapInput{
+	ctx := testContext(t)
+	res, err := svc.Bootstrap(ctx, events.Meta{RequestID: "req_bootstrap", TraceID: "trace_bootstrap"}, BootstrapInput{
 		OrganizationName: orgName,
 		OwnerDisplayName: "Owner " + orgName,
 		OwnerEmail:       ownerEmail,
 	})
-	if err != nil {
+	if err == nil {
+		return res
+	}
+	if !apperr.IsCode(err, apperr.CodeConflict) {
 		t.Fatalf("Bootstrap(%s): %v", orgName, err)
 	}
-	return res
+	// Bootstrap is single-use. For multi-tenant tests, provision the additional
+	// organization directly so isolation fixtures do not violate the guard.
+	return directBootstrapFixture(t, svc, orgName, ownerEmail)
+}
+
+func directBootstrapFixture(t *testing.T, svc *Service, orgName, ownerEmail string) BootstrapResult {
+	t.Helper()
+	if svc == nil || svc.s == nil {
+		t.Fatalf("direct bootstrap fixture: store not configured")
+	}
+	ctx := testContext(t)
+	orgID := mustID(t, id.PrefixOrganization)
+	ownerID := mustID(t, id.PrefixPrincipal)
+	tokenID := mustID(t, id.PrefixAPIToken)
+	plain, tokenHash, tokenHint, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatalf("GenerateToken: %v", err)
+	}
+	if err := svc.s.Exec(ctx, `CREATE organization SET id = $id, name = $name;`,
+		map[string]any{"id": orgID, "name": orgName}); err != nil {
+		t.Fatalf("direct org create: %v", err)
+	}
+	if err := svc.s.Exec(ctx,
+		`CREATE principal SET id = $id, org_id = $org_id, kind = 'human',
+			display_name = $display_name, email = $email, role = 'owner', status = 'active';`,
+		map[string]any{"id": ownerID, "org_id": orgID, "display_name": "Owner " + orgName, "email": ownerEmail}); err != nil {
+		t.Fatalf("direct principal create: %v", err)
+	}
+	if err := svc.s.Exec(ctx,
+		`CREATE api_token SET id = $id, org_id = $org_id, principal_id = $principal_id,
+			token_hash = $token_hash, token_hint = $token_hint, label = 'bootstrap', status = 'active';`,
+		map[string]any{"id": tokenID, "org_id": orgID, "principal_id": ownerID, "token_hash": tokenHash, "token_hint": tokenHint}); err != nil {
+		t.Fatalf("direct token create: %v", err)
+	}
+	_ = ctx
+	orgRows := requireRows(t, svc.s, `SELECT `+organizationProjection+` FROM organization WHERE record::id(id) = $id LIMIT 1;`, map[string]any{"id": orgID})
+	principalRows := requireRows(t, svc.s, `SELECT `+principalProjection+` FROM principal WHERE record::id(id) = $id LIMIT 1;`, map[string]any{"id": ownerID})
+	tokenRows := requireRows(t, svc.s, `SELECT `+tokenProjection+` FROM api_token WHERE record::id(id) = $id LIMIT 1;`, map[string]any{"id": tokenID})
+	if len(orgRows) != 1 || len(principalRows) != 1 || len(tokenRows) != 1 {
+		t.Fatalf("direct bootstrap fixture rows missing: org=%d principal=%d token=%d", len(orgRows), len(principalRows), len(tokenRows))
+	}
+	org, err := decodeOrganization(orgRows[0])
+	if err != nil {
+		t.Fatalf("decode direct org: %v", err)
+	}
+	owner, err := decodePrincipal(principalRows[0])
+	if err != nil {
+		t.Fatalf("decode direct principal: %v", err)
+	}
+	tokenMeta, err := decodeToken(tokenRows[0])
+	if err != nil {
+		t.Fatalf("decode direct token: %v", err)
+	}
+	return BootstrapResult{Organization: org, Owner: owner, Token: IssuedToken{Plain: plain, Token: tokenMeta}}
 }
 
 func actorFor(principal Principal, role string) events.Actor {

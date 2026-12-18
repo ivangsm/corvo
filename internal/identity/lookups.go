@@ -24,7 +24,7 @@ func (s *Service) GetProject(ctx context.Context, actor events.Actor, orgID, pro
 	}
 	rows, err := queryRows(ctx, s.s,
 		`SELECT `+projectProjection+` FROM project
-			WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": cleanProjectID, "org_id": orgID})
 	if err != nil {
 		return Project{}, fmt.Errorf("identity: read project: %w", err)

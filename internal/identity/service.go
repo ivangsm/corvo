@@ -42,13 +42,13 @@ func New(s *store.Store, w *events.Writer) *Service {
 	return &Service{s: s, w: w}
 }
 
-func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error {
+func (s *Service) withTx(ctx context.Context, orgID string, fn func(tx *store.Tx) error) error {
 	if s == nil || s.s == nil {
 		return errors.New("identity: store is not configured")
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxTxAttempts; attempt++ {
-		lastErr = s.s.Tx(ctx, fn)
+		lastErr = s.s.OrgTx(ctx, orgID, fn)
 		if lastErr == nil {
 			return nil
 		}
@@ -94,6 +94,16 @@ func requireActorOrg(actor events.Actor, orgID string) error {
 	}
 	if actor.OrgID == "" || actor.OrgID != orgID {
 		return apperr.Forbidden("actor is not allowed to access this organization")
+	}
+	return nil
+}
+
+func requireAdminActor(actor events.Actor, orgID string) error {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return err
+	}
+	if !events.IsAdminActor(actor) {
+		return apperr.Forbidden("administrative human role (owner or admin) is required")
 	}
 	return nil
 }
@@ -243,7 +253,7 @@ func boolValue(v any) (bool, bool) {
 
 func orgExistsTx(ctx context.Context, tx *store.Tx, orgID string) (bool, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT record::id(id) AS id FROM organization WHERE record::id(id) = $org_id LIMIT 1;`,
+		`SELECT record::id(id) AS id FROM organization WHERE id = type::record('organization', $org_id) LIMIT 1;`,
 		map[string]any{"org_id": orgID})
 	if err != nil {
 		return false, err
@@ -259,4 +269,24 @@ func queryRowsTx(ctx context.Context, tx *store.Tx, query string, vars map[strin
 func queryRows(ctx context.Context, s *store.Store, query string, vars map[string]any) ([]map[string]any, error) {
 	res, err := s.Query(ctx, query, vars)
 	return decodeRows(res, err)
+}
+
+func queryAllRows(ctx context.Context, s *store.Store, query string, vars map[string]any) ([][]map[string]any, error) {
+	res, err := s.Query(ctx, query, vars)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || len(*res) == 0 {
+		return nil, errors.New("query returned no result")
+	}
+	out := make([][]map[string]any, len(*res))
+	for i := range *res {
+		part := (*res)[i : i+1]
+		rows, err := decodeRows(&part, nil)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = rows
+	}
+	return out, nil
 }

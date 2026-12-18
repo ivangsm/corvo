@@ -152,9 +152,10 @@ func bearerToken(h http.Header) (string, bool) {
 type authContextKey struct{}
 
 type authContext struct {
-	auth  identity.Authenticated
-	actor events.Actor
-	meta  events.Meta
+	auth      identity.Authenticated
+	actor     events.Actor
+	meta      events.Meta
+	viaCookie bool
 }
 
 func withAuthContext(ctx context.Context, ac authContext) context.Context {
@@ -167,5 +168,53 @@ func authFromContext(ctx context.Context) (authContext, bool) {
 }
 
 func requestMeta(r *http.Request) events.Meta {
-	return events.Meta{RequestID: httpapi.RequestID(r.Context())}
+	meta := events.Meta{RequestID: httpapi.RequestID(r.Context())}
+	if r != nil {
+		meta.TraceID = traceIDFromHeader(r.Header.Get("traceparent"))
+	}
+	return meta
+}
+
+// traceIDFromHeader parses a W3C Trace Context traceparent header and returns
+// its 32-hex-character trace ID when the header is structurally valid. Invalid
+// or absent headers yield an empty trace ID without affecting request IDs.
+func traceIDFromHeader(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) != 55 {
+		return ""
+	}
+	parts := strings.Split(raw, "-")
+	if len(parts) != 4 {
+		return ""
+	}
+	version, traceID, spanID, flags := parts[0], parts[1], parts[2], parts[3]
+	if len(version) != 2 || len(traceID) != 32 || len(spanID) != 16 || len(flags) != 2 {
+		return ""
+	}
+	if !isLowerHex(version) || !isLowerHex(traceID) || !isLowerHex(spanID) || !isLowerHex(flags) {
+		return ""
+	}
+	if version == "ff" {
+		return ""
+	}
+	if version == "00" {
+		// Version 00 is strictly 55 characters; extra fields are not allowed.
+		if len(raw) != 55 {
+			return ""
+		}
+	}
+	if traceID == "00000000000000000000000000000000" || spanID == "0000000000000000" {
+		return ""
+	}
+	return traceID
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return len(s) > 0
 }

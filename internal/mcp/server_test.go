@@ -458,6 +458,23 @@ func TestToolsListCatalog(t *testing.T) {
 	if evidence["type"] != "array" || fmt.Sprint(evidence["minItems"]) != "1" {
 		t.Fatalf("handoff evidence schema = %#v", evidence)
 	}
+	memoryStoreProps := byName["corvo_memory_store"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	for _, field := range []string{"forced", "force"} {
+		prop, ok := memoryStoreProps[field].(map[string]any)
+		if !ok || prop["type"] != "boolean" {
+			t.Fatalf("memory_store %s schema = %#v, want boolean property", field, memoryStoreProps[field])
+		}
+	}
+	claimProps := byName["corvo_task_claim"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	ttlProp := claimProps["lease_ttl_seconds"].(map[string]any)
+	if fmt.Sprint(ttlProp["default"]) != "60" || fmt.Sprint(ttlProp["minimum"]) != "1" || fmt.Sprint(ttlProp["maximum"]) != "86400" {
+		t.Fatalf("task_claim lease_ttl_seconds schema = %#v, want default 60 and range 1..86400", ttlProp)
+	}
+	linkKindProp := memoryStoreProps["links"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)["to_kind"].(map[string]any)
+	wantKinds := []any{"memory", "task", "handoff", "file", "symbol", "service", "artifact"}
+	if !reflect.DeepEqual(linkKindProp["enum"], wantKinds) {
+		t.Fatalf("memory_store link to_kind enum = %v, want %v", linkKindProp["enum"], wantKinds)
+	}
 }
 
 func TestToolsCallAllToolsExactRequests(t *testing.T) {
@@ -529,6 +546,21 @@ func TestToolsCallAllToolsExactRequests(t *testing.T) {
 				"forced":               true,
 				"links":                linksBody,
 			},
+			responseBody: `{"memory":{},"revision":{},"created":true,"links":[]}`,
+		},
+		{
+			name: "memory_store_forced_canonical",
+			tool: "corvo_memory_store",
+			args: map[string]any{
+				"project_id": "prj_1",
+				"key":        "canonical/key",
+				"content":    "v",
+				"rationale":  "r",
+				"forced":     true,
+			},
+			wantMethod:   http.MethodPost,
+			wantPath:     "/v1/projects/prj_1/memories",
+			wantBody:     map[string]any{"key": "canonical/key", "content": "v", "rationale": "r", "forced": true},
 			responseBody: `{"memory":{},"revision":{},"created":true,"links":[]}`,
 		},
 		{
@@ -964,6 +996,7 @@ func TestToolsCallValidationErrors(t *testing.T) {
 		{name: "confirmation_invalid_mode_source", method: "tools/call", params: callParams("corvo_confirmation_request", map[string]any{"action_type": "delete_memory", "action_digest": "sha256:x", "target_type": "memory", "target_id": "mem_1", "target_version": "1", "execution_mode": "interactive", "mode_source": "guessed"})},
 		{name: "memory_links_missing_evidence", method: "tools/call", params: callParams("corvo_memory_store", map[string]any{"project_id": "prj_1", "key": "k", "content": "c", "rationale": "r", "links": []any{map[string]any{"to_kind": "memory", "to_ref": "x", "relation": "supports"}}})},
 		{name: "memory_links_unknown_field", method: "tools/call", params: callParams("corvo_memory_store", map[string]any{"project_id": "prj_1", "key": "k", "content": "c", "rationale": "r", "links": []any{map[string]any{"to_kind": "memory", "to_ref": "x", "relation": "supports", "evidence": "e", "extra": true}}})},
+		{name: "memory_store_both_forced_aliases", method: "tools/call", params: callParams("corvo_memory_store", map[string]any{"project_id": "prj_1", "key": "k", "content": "c", "rationale": "r", "forced": true, "force": true})},
 		{name: "initialize_bad_protocol_type", method: "initialize", params: map[string]any{"protocolVersion": 123}},
 	}
 

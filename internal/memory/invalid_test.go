@@ -38,16 +38,19 @@ func TestInvalidInputsCreateNoRows(t *testing.T) {
 			in.Links = []LinkInput{{ToKind: "", ToRef: "r", Relation: "supports", Evidence: "ev"}}
 		}},
 		{"link empty to_ref", func(in *StoreInput) {
-			in.Links = []LinkInput{{ToKind: "doc", ToRef: " ", Relation: "supports", Evidence: "ev"}}
+			in.Links = []LinkInput{{ToKind: "file", ToRef: " ", Relation: "supports", Evidence: "ev"}}
 		}},
 		{"link invalid relation", func(in *StoreInput) {
-			in.Links = []LinkInput{{ToKind: "doc", ToRef: "r", Relation: "bogus", Evidence: "ev"}}
+			in.Links = []LinkInput{{ToKind: "file", ToRef: "r", Relation: "bogus", Evidence: "ev"}}
 		}},
 		{"link empty evidence", func(in *StoreInput) {
-			in.Links = []LinkInput{{ToKind: "doc", ToRef: "r", Relation: "supports", Evidence: " "}}
+			in.Links = []LinkInput{{ToKind: "file", ToRef: "r", Relation: "supports", Evidence: " "}}
+		}},
+		{"link unknown to_kind", func(in *StoreInput) {
+			in.Links = []LinkInput{{ToKind: "doc", ToRef: "r", Relation: "supports", Evidence: "ev"}}
 		}},
 		{"link control to_kind", func(in *StoreInput) {
-			in.Links = []LinkInput{{ToKind: "doc\n", ToRef: "r", Relation: "supports", Evidence: "ev"}}
+			in.Links = []LinkInput{{ToKind: "file\n", ToRef: "r", Relation: "supports", Evidence: "ev"}}
 		}},
 	}
 	for _, tc := range storeCases {
@@ -99,6 +102,14 @@ func TestInvalidInputsCreateNoRows(t *testing.T) {
 		AnchorRef{Kind: "task", Ref: "A"}, AnchorRef{Kind: "task", Ref: "B"}, "supports", "ev", " "); !apperr.IsCode(err, apperr.CodeInvalidArgument) {
 		t.Fatalf("LinkEdge empty source error = %v", err)
 	}
+	if _, err := svc.LinkEdge(ctx, f.Actor, metaFor("bad_from_kind"), f.OrgID, f.ProjectID,
+		AnchorRef{Kind: "doc", Ref: "A"}, AnchorRef{Kind: "task", Ref: "B"}, "supports", "ev", "manual"); !apperr.IsCode(err, apperr.CodeInvalidArgument) {
+		t.Fatalf("LinkEdge unknown from kind error = %v", err)
+	}
+	if _, err := svc.LinkEdge(ctx, f.Actor, metaFor("bad_to_kind"), f.OrgID, f.ProjectID,
+		AnchorRef{Kind: "task", Ref: "A"}, AnchorRef{Kind: "ticket", Ref: "B"}, "supports", "ev", "manual"); !apperr.IsCode(err, apperr.CodeInvalidArgument) {
+		t.Fatalf("LinkEdge unknown to kind error = %v", err)
+	}
 	for _, tc := range []struct {
 		name  string
 		start AnchorRef
@@ -107,6 +118,7 @@ func TestInvalidInputsCreateNoRows(t *testing.T) {
 		rels  []string
 	}{
 		{"empty start kind", AnchorRef{Ref: "A"}, 1, "out", nil},
+		{"unknown start kind", AnchorRef{Kind: "doc", Ref: "A"}, 1, "out", nil},
 		{"empty start ref", AnchorRef{Kind: "task"}, 1, "out", nil},
 		{"depth low", AnchorRef{Kind: "task", Ref: "A"}, 0, "out", nil},
 		{"depth high", AnchorRef{Kind: "task", Ref: "A"}, 5, "out", nil},

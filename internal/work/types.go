@@ -79,11 +79,13 @@ type CreateTaskInput struct {
 	DueAt               *time.Time `json:"due_at,omitempty"`
 }
 
-// TaskFilter restricts ListTasks. Empty fields impose no restriction.
+// TaskFilter restricts ListTasks. Empty fields impose no restriction. Limit is
+// optional; zero or negative uses the service default maximum page size.
 type TaskFilter struct {
 	Status              string `json:"status"`
 	AssigneePrincipalID string `json:"assignee_principal_id"`
 	ParentTaskID        string `json:"parent_task_id"`
+	Limit               int    `json:"-"`
 }
 
 // ClaimInput describes a lease claim. An empty TaskID claims the highest

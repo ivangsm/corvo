@@ -17,13 +17,16 @@ import (
 )
 
 const (
-	defaultOutboxStreamPollInterval      = 500 * time.Millisecond
-	defaultOutboxStreamHeartbeatInterval = 15 * time.Second
-	outboxStreamBatchLimit               = 100
+	defaultOutboxStreamPollInterval           = 500 * time.Millisecond
+	defaultOutboxStreamHeartbeatInterval      = 15 * time.Second
+	defaultOutboxStreamAuthRevalidateInterval = 5 * time.Second
+	outboxStreamBatchLimit                    = 100
 
-	outboxStreamConnectedFrame = ": connected\n\n"
-	outboxStreamHeartbeatFrame = ": heartbeat\n\n"
-	outboxStreamErrorFrame     = "event: error\ndata: {\"error\":{\"code\":\"unavailable\",\"message\":\"outbox stream interrupted\",\"retryable\":true}}\n\n"
+	outboxStreamConnectedFrame       = ": connected\n\n"
+	outboxStreamHeartbeatFrame       = ": heartbeat\n\n"
+	outboxStreamErrorFrame           = "event: error\ndata: {\"error\":{\"code\":\"unavailable\",\"message\":\"outbox stream interrupted\",\"retryable\":true}}\n\n"
+	outboxStreamUnauthenticatedFrame = "event: error\ndata: {\"error\":{\"code\":\"unauthenticated\",\"message\":\"stream authorization expired or revoked\",\"retryable\":false}}\n\n"
+	outboxStreamAuthUnavailableFrame = "event: error\ndata: {\"error\":{\"code\":\"unavailable\",\"message\":\"stream authorization check failed\",\"retryable\":true}}\n\n"
 )
 
 var errOutboxStreamWrite = errors.New("outbox stream write failed")
@@ -128,7 +131,37 @@ func (s *server) handleStreamOutboxEvents(w http.ResponseWriter, r *http.Request
 		projectID = project.ID
 	}
 
-	ctx := r.Context()
+	tokenID := ac.auth.Token.ID
+	if tokenID == "" || s.identity == nil {
+		httpapi.WriteError(w, r, apperr.Unauthenticated("invalid or expired token"))
+		return
+	}
+	baseCtx := r.Context()
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if ac.auth.Token.ExpiresAt != nil {
+		expiresAt, err := time.Parse(time.RFC3339Nano, *ac.auth.Token.ExpiresAt)
+		if err != nil {
+			httpapi.WriteError(w, r, apperr.Unavailable("outbox stream unavailable"))
+			return
+		}
+		ctx, cancel = context.WithDeadline(baseCtx, expiresAt)
+	} else {
+		ctx, cancel = context.WithCancel(baseCtx)
+	}
+	defer cancel()
+	if s.shutdownCtx != nil {
+		stopShutdown := context.AfterFunc(s.shutdownCtx, cancel)
+		defer stopShutdown()
+	}
+
+	sub, unsubscribe, subErr := s.outboxHub.subscribe(ac.actor.OrgID)
+	if subErr != nil {
+		httpapi.WriteError(w, r, subErr)
+		return
+	}
+	defer unsubscribe()
+
 	rc := http.NewResponseController(w)
 	// Long-lived streams clear the server write deadline; unsupported writers
 	// (for example httptest.ResponseRecorder) continue without a deadline.
@@ -182,14 +215,43 @@ func (s *server) handleStreamOutboxEvents(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := pollOnce(); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.finishOutboxStream(w, r, rc, err)
 		return
 	}
 
-	pollTicker := time.NewTicker(s.outboxStreamPollInterval)
-	defer pollTicker.Stop()
 	heartbeatTicker := time.NewTicker(s.outboxStreamHeartbeatInterval)
 	defer heartbeatTicker.Stop()
+	authTicker := time.NewTicker(s.outboxStreamAuthRevalidateInterval)
+	defer authTicker.Stop()
+
+	revalidateAuth := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if _, err := s.identity.RevalidateToken(ctx, tokenID, ac.auth.Principal.OrgID); err != nil {
+			if ctx.Err() != nil {
+				return false
+			}
+			if !apperr.IsCode(err, apperr.CodeUnauthenticated) {
+				// Distinguish an auth dependency outage from an outbox store
+				// outage: if the outbox read also fails, report the generic
+				// interrupted-stream frame before failing closed on auth.
+				if pollErr := pollOnce(); pollErr != nil {
+					if ctx.Err() != nil {
+						return false
+					}
+					s.finishOutboxStream(w, r, rc, pollErr)
+					return false
+				}
+			}
+			s.finishOutboxStreamAuth(w, r, rc, err)
+			return false
+		}
+		return true
+	}
 
 	sendHeartbeat := func() bool {
 		if _, err := io.WriteString(w, outboxStreamHeartbeatFrame); err != nil {
@@ -206,9 +268,23 @@ func (s *server) handleStreamOutboxEvents(w http.ResponseWriter, r *http.Request
 		select {
 		case <-ctx.Done():
 			return
-		case <-pollTicker.C:
+		case <-authTicker.C:
+			if !revalidateAuth() {
+				return
+			}
+		case <-sub.notify:
+			if ctx.Err() != nil {
+				return
+			}
 			if err := pollOnce(); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				s.finishOutboxStream(w, r, rc, err)
+				return
+			}
+		case <-heartbeatTicker.C:
+			if ctx.Err() != nil {
 				return
 			}
 			if time.Since(lastWrite) >= s.outboxStreamHeartbeatInterval {
@@ -216,14 +292,30 @@ func (s *server) handleStreamOutboxEvents(w http.ResponseWriter, r *http.Request
 					return
 				}
 			}
-		case <-heartbeatTicker.C:
-			if time.Since(lastWrite) >= s.outboxStreamHeartbeatInterval {
-				if !sendHeartbeat() {
-					return
-				}
-			}
 		}
 	}
+}
+
+func (s *server) finishOutboxStreamAuth(w http.ResponseWriter, r *http.Request, rc *http.ResponseController, err error) {
+	if r.Context().Err() != nil {
+		return
+	}
+	if s.logger != nil {
+		code := apperr.CodeUnavailable
+		if apperr.IsCode(err, apperr.CodeUnauthenticated) {
+			code = apperr.CodeUnauthenticated
+		}
+		s.logger.Warn("outbox stream authorization ended",
+			"request_id", httpapi.RequestID(r.Context()),
+			"code", string(code),
+		)
+	}
+	frame := outboxStreamAuthUnavailableFrame
+	if apperr.IsCode(err, apperr.CodeUnauthenticated) {
+		frame = outboxStreamUnauthenticatedFrame
+	}
+	_, _ = io.WriteString(w, frame)
+	_ = flushOutboxStream(w, rc)
 }
 
 func (s *server) finishOutboxStream(w http.ResponseWriter, r *http.Request, rc *http.ResponseController, err error) {
@@ -240,15 +332,8 @@ func (s *server) finishOutboxStream(w http.ResponseWriter, r *http.Request, rc *
 	_ = flushOutboxStream(w, rc)
 }
 
-func flushOutboxStream(w http.ResponseWriter, rc *http.ResponseController) bool {
-	if err := rc.Flush(); err == nil {
-		return true
-	}
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
-		return true
-	}
-	return false
+func flushOutboxStream(_ http.ResponseWriter, rc *http.ResponseController) bool {
+	return rc.Flush() == nil
 }
 
 func (s *server) queryOutboxEvents(ctx context.Context, orgID, projectID string, afterSequence, limit int) ([]outboxEvent, error) {
@@ -280,4 +365,22 @@ func (s *server) queryOutboxEvents(ctx context.Context, orgID, projectID string,
 		events = append(events, event)
 	}
 	return events, nil
+}
+
+func (s *server) queryOutboxMaxSequence(ctx context.Context, orgID string) (int, error) {
+	res, err := s.store.Query(ctx,
+		`SELECT sequence FROM outbox_event WHERE org_id = $org_id ORDER BY sequence DESC LIMIT 1;`,
+		map[string]any{"org_id": orgID})
+	rows, decodeErr := decodeStoreRows(res, err)
+	if decodeErr != nil {
+		return 0, decodeErr
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	sequence, ok := intRowValue(rows[0]["sequence"])
+	if !ok {
+		return 0, fmt.Errorf("unexpected sequence type %T", rows[0]["sequence"])
+	}
+	return sequence, nil
 }

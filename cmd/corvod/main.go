@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ivangsm/corvo/internal/api"
+	"github.com/ivangsm/corvo/internal/backup"
 	"github.com/ivangsm/corvo/internal/config"
 	"github.com/ivangsm/corvo/internal/contextpack"
 	"github.com/ivangsm/corvo/internal/embeddings"
@@ -56,10 +57,34 @@ func run() error {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
+	var backupSvc *backup.Service
+	if cfg.BackupDir == "" {
+		logger.Warn("automated backups disabled",
+			"reason", "CORVO_BACKUP_DIR is empty",
+			"env", config.EnvBackupDir,
+		)
+	} else {
+		backupSvc, err = backup.New(backup.Config{
+			SurrealURL: cfg.SurrealURL,
+			Username:   cfg.SurrealUsername,
+			Password:   cfg.SurrealPassword,
+			Namespace:  cfg.SurrealNamespace,
+			Database:   cfg.SurrealDatabase,
+			Dir:        cfg.BackupDir,
+			Interval:   cfg.BackupInterval,
+			Retention:  cfg.BackupRetention,
+			Prefix:     cfg.BackupPrefix,
+			Logger:     logger,
+		})
+		if err != nil {
+			return fmt.Errorf("configure backup: %w", err)
+		}
+	}
+
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), startupTimeout)
 	defer cancelStartup()
 
-	st, err := store.Open(startupCtx, store.Config{
+	st, err := openStoreWithRetry(startupCtx, store.Config{
 		URL:       cfg.SurrealURL,
 		Username:  cfg.SurrealUsername,
 		Password:  cfg.SurrealPassword,
@@ -151,6 +176,45 @@ func run() error {
 	}
 	defer waitWorker()
 
+	backupCtx, cancelBackup := context.WithCancel(sigCtx)
+	defer cancelBackup()
+	var backupDone chan error
+	if backupSvc != nil {
+		backupDone = make(chan error, 1)
+		go func() {
+			backupDone <- backupSvc.Run(backupCtx)
+		}()
+		logger.Info("automated backups enabled",
+			"backup_dir", cfg.BackupDir,
+			"interval", cfg.BackupInterval.String(),
+			"retention", cfg.BackupRetention,
+			"prefix", cfg.BackupPrefix,
+		)
+	}
+	backupStopped := false
+	waitBackup := func() {
+		if backupSvc == nil || backupStopped {
+			return
+		}
+		cancelBackup()
+		timer := time.NewTimer(shutdownTimeout)
+		defer timer.Stop()
+		select {
+		case backupErr := <-backupDone:
+			backupStopped = true
+			if backupErr != nil {
+				logger.Error("backup worker stopped with error", "error", backupErr)
+			}
+		case <-timer.C:
+			backupStopped = true
+			logger.Error("backup worker shutdown timed out")
+		}
+	}
+	defer waitBackup()
+
+	streamShutdownCtx, cancelStreams := context.WithCancel(context.Background())
+	defer cancelStreams()
+
 	handler := api.New(api.Options{
 		Identity:       identitySvc,
 		Memory:         memorySvc,
@@ -161,10 +225,14 @@ func run() error {
 		Learning:       learningSvc,
 		Context:        contextSvc,
 		Store:          st,
+		Backup:         backupSvc,
 		BootstrapToken: cfg.BootstrapToken,
 		Logger:         logger,
+		RateLimitRPS:   cfg.RateLimitRPS,
+		RateLimitBurst: cfg.RateLimitBurst,
 		Pinger:         st,
 		SPA:            spa,
+		ShutdownCtx:    streamShutdownCtx,
 	})
 
 	// writeTimeout stays bounded for normal responses; long-lived SSE handlers
@@ -206,7 +274,10 @@ func run() error {
 	}
 
 	logger.Info("corvod shutting down")
-	cancelWorker()
+	// Stop long-lived SSE streams first so HTTP shutdown can drain in-flight
+	// requests without waiting for the full timeout; keep the worker running
+	// until HTTP draining finishes.
+	cancelStreams()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -216,6 +287,35 @@ func run() error {
 	if serveErr := <-errCh; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return fmt.Errorf("http server: %w", serveErr)
 	}
+	// Stop the backup worker after HTTP drains and before the store is closed
+	// by its deferred cleanup.
+	waitBackup()
+	cancelWorker()
 	waitWorker()
 	return nil
+}
+
+func openStoreWithRetry(ctx context.Context, cfg store.Config) (*store.Store, error) {
+	const initialDelay = 100 * time.Millisecond
+	const maxDelay = 2 * time.Second
+	delay := initialDelay
+	var lastErr error
+	for attempt := 1; ; attempt++ {
+		st, err := store.Open(ctx, cfg)
+		if err == nil {
+			return st, nil
+		}
+		lastErr = err
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("store unavailable after %d attempts: %w (last error: %v)", attempt, ctx.Err(), lastErr)
+		case <-timer.C:
+		}
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
 }

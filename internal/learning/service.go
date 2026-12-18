@@ -75,7 +75,7 @@ func New(s *store.Store, w *events.Writer) *Service {
 	return &Service{s: s, w: w}
 }
 
-func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error {
+func (s *Service) withTx(ctx context.Context, orgID string, fn func(tx *store.Tx) error) error {
 	if s == nil || s.s == nil {
 		return errors.New("learning: store is not configured")
 	}
@@ -84,7 +84,7 @@ func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxTxAttempts; attempt++ {
-		lastErr = s.s.Tx(ctx, fn)
+		lastErr = s.s.OrgTx(ctx, orgID, fn)
 		if lastErr == nil {
 			return nil
 		}
@@ -143,6 +143,16 @@ func requireActorOrg(actor events.Actor, orgID string) error {
 	}
 	if strings.TrimSpace(actor.Kind) == "" {
 		return apperr.Forbidden("actor kind is required")
+	}
+	return nil
+}
+
+func requireAdminActor(actor events.Actor, orgID string) error {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return err
+	}
+	if !events.IsAdminActor(actor) {
+		return apperr.Forbidden("administrative human role (owner or admin) is required")
 	}
 	return nil
 }
@@ -266,6 +276,26 @@ func queryRowsQ(ctx context.Context, q rowQuerier, query string, vars map[string
 	return decodeRows(res, err)
 }
 
+func queryAllRowsQ(ctx context.Context, q rowQuerier, query string, vars map[string]any) ([][]map[string]any, error) {
+	res, err := q.Query(ctx, query, vars)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || len(*res) == 0 {
+		return nil, errors.New("query returned no result")
+	}
+	out := make([][]map[string]any, len(*res))
+	for i := range *res {
+		part := (*res)[i : i+1]
+		rows, err := decodeRows(&part, nil)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = rows
+	}
+	return out, nil
+}
+
 func queryRowsTx(ctx context.Context, tx *store.Tx, query string, vars map[string]any) ([]map[string]any, error) {
 	return queryRowsQ(ctx, tx, query, vars)
 }
@@ -295,7 +325,7 @@ func optionalString(row map[string]any, key string) *string {
 
 func validateOrgExists(ctx context.Context, q rowQuerier, orgID string) error {
 	rows, err := queryRowsQ(ctx, q,
-		`SELECT record::id(id) AS id FROM organization WHERE record::id(id) = $org_id LIMIT 1;`,
+		`SELECT record::id(id) AS id FROM organization WHERE id = type::record('organization', $org_id) LIMIT 1;`,
 		map[string]any{"org_id": orgID})
 	if err != nil {
 		return fmt.Errorf("learning: read organization: %w", err)
@@ -309,7 +339,7 @@ func validateOrgExists(ctx context.Context, q rowQuerier, orgID string) error {
 func validateWorkspaceBelongsToOrg(ctx context.Context, q rowQuerier, orgID, workspaceID string) error {
 	rows, err := queryRowsQ(ctx, q,
 		`SELECT record::id(id) AS id FROM workspace
-			WHERE record::id(id) = $workspace_id AND org_id = $org_id LIMIT 1;`,
+			WHERE id = type::record('workspace', $workspace_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"workspace_id": workspaceID, "org_id": orgID})
 	if err != nil {
 		return fmt.Errorf("learning: read workspace: %w", err)
@@ -323,7 +353,7 @@ func validateWorkspaceBelongsToOrg(ctx context.Context, q rowQuerier, orgID, wor
 func validateProjectBelongsToOrg(ctx context.Context, q rowQuerier, orgID, projectID string) (string, error) {
 	rows, err := queryRowsQ(ctx, q,
 		`SELECT record::id(id) AS id, workspace_id FROM project
-			WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 		map[string]any{"project_id": projectID, "org_id": orgID})
 	if err != nil {
 		return "", fmt.Errorf("learning: read project: %w", err)
@@ -336,26 +366,104 @@ func validateProjectBelongsToOrg(ctx context.Context, q rowQuerier, orgID, proje
 
 // validateTenantScope checks that the organization exists and that any supplied
 // workspace and project belong to it. When both are supplied, the project must
-// belong to the supplied workspace.
+// belong to the supplied workspace. All required lookups are sent as one
+// multi-statement query round-trip; validation precedence is unchanged.
 func validateTenantScope(ctx context.Context, q rowQuerier, orgID, workspaceID, projectID string) error {
-	if err := validateOrgExists(ctx, q, orgID); err != nil {
-		return err
+	needProject := projectID != ""
+	needWorkspace := workspaceID != ""
+	query := `SELECT record::id(id) AS id FROM organization WHERE id = type::record('organization', $org_id) LIMIT 1;`
+	if needProject {
+		query += ` SELECT record::id(id) AS id, workspace_id FROM project WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`
 	}
+	if needWorkspace {
+		query += ` SELECT record::id(id) AS id FROM workspace WHERE id = type::record('workspace', $workspace_id) AND org_id = $org_id LIMIT 1;`
+	}
+	results, err := queryAllRowsQ(ctx, q, query,
+		map[string]any{"org_id": orgID, "workspace_id": workspaceID, "project_id": projectID})
+	if err != nil {
+		return fmt.Errorf("learning: validate tenant scope: %w", err)
+	}
+	idx := 0
+	if len(results) < 1 || len(results[idx]) == 0 {
+		return apperr.NotFound("organization not found")
+	}
+	idx++
 	projectWorkspace := ""
-	if projectID != "" {
-		var err error
-		projectWorkspace, err = validateProjectBelongsToOrg(ctx, q, orgID, projectID)
-		if err != nil {
-			return err
+	if needProject {
+		if idx >= len(results) || len(results[idx]) == 0 {
+			return apperr.NotFound("project not found")
 		}
+		projectWorkspace = stringValue(results[idx][0]["workspace_id"])
+		idx++
 	}
-	if workspaceID != "" {
-		if err := validateWorkspaceBelongsToOrg(ctx, q, orgID, workspaceID); err != nil {
-			return err
+	if needWorkspace {
+		if idx >= len(results) || len(results[idx]) == 0 {
+			return apperr.NotFound("workspace not found")
 		}
 		if projectWorkspace != "" && projectWorkspace != workspaceID {
 			return apperr.NotFound("workspace not found in project")
 		}
+	}
+	return nil
+}
+
+func validateTaskReferenceInTenant(ctx context.Context, q rowQuerier, orgID, projectID, taskID string) error {
+	query := `SELECT record::id(id) AS id FROM task WHERE id = type::record('task', $task_id) AND org_id = $org_id`
+	vars := map[string]any{"task_id": taskID, "org_id": orgID}
+	if projectID != "" {
+		query += ` AND project_id = $project_id`
+		vars["project_id"] = projectID
+	}
+	query += ` LIMIT 1;`
+	rows, err := queryRowsQ(ctx, q, query, vars)
+	if err != nil {
+		return fmt.Errorf("learning: read task reference: %w", err)
+	}
+	if len(rows) == 0 {
+		return apperr.NotFound("task not found")
+	}
+	return nil
+}
+
+func validateFeedbackTarget(ctx context.Context, q rowQuerier, orgID, workspaceID, projectID, targetType, targetID string) error {
+	var table string
+	switch strings.ToLower(strings.TrimSpace(targetType)) {
+	case "memory", "memory_entry":
+		table = "memory_entry"
+	case "task":
+		table = "task"
+	case "lesson", "lesson_candidate":
+		table = "lesson_candidate"
+	case "instruction":
+		table = "instruction"
+	case "feedback", "feedback_record":
+		table = "feedback_record"
+	case "capture", "capture_event":
+		table = "capture_event"
+	case "mistake", "mistake_record":
+		table = "mistake_record"
+	case "conflict", "conflict_record":
+		table = "conflict_record"
+	default:
+		return apperr.Invalid("target_type must be one of memory, task, lesson, instruction, feedback, capture, mistake, conflict")
+	}
+	rows, err := queryRowsQ(ctx, q,
+		`SELECT record::id(id) AS id, org_id, workspace_id, project_id FROM `+table+`
+			WHERE id = type::record('`+table+`', $target_id) AND org_id = $org_id LIMIT 1;`,
+		map[string]any{"target_id": targetID, "org_id": orgID})
+	if err != nil {
+		return fmt.Errorf("learning: read feedback target: %w", err)
+	}
+	if len(rows) == 0 {
+		return apperr.NotFound("feedback target not found")
+	}
+	targetProject := stringValue(rows[0]["project_id"])
+	targetWorkspace := stringValue(rows[0]["workspace_id"])
+	if projectID != "" && targetProject != "" && targetProject != projectID {
+		return apperr.NotFound("feedback target not found")
+	}
+	if workspaceID != "" && targetWorkspace != "" && targetWorkspace != workspaceID {
+		return apperr.NotFound("feedback target not found")
 	}
 	return nil
 }

@@ -3,20 +3,46 @@ package memory
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
 )
 
 const memoryEdgeSource = "memory.store"
 
+// allowedAnchorKinds is the closed set of typed knowledge-graph anchor kinds.
+// Kinds are normalized case-insensitively to their lowercase canonical form.
+var allowedAnchorKinds = map[string]struct{}{
+	"memory":   {},
+	"task":     {},
+	"handoff":  {},
+	"file":     {},
+	"symbol":   {},
+	"service":  {},
+	"artifact": {},
+}
+
+func validateAnchorKind(field, raw string) (string, error) {
+	kind, err := requiredToken(field, raw)
+	if err != nil {
+		return "", err
+	}
+	normalized := strings.ToLower(kind)
+	if _, ok := allowedAnchorKinds[normalized]; !ok {
+		return "", apperr.Invalid(fmt.Sprintf("%s must be one of memory, task, handoff, file, symbol, service, artifact", field))
+	}
+	return normalized, nil
+}
+
 func normalizeLinks(in []LinkInput) ([]LinkInput, error) {
 	out := make([]LinkInput, 0, len(in))
 	index := make(map[string]int, len(in))
 	for i, raw := range in {
-		toKind, err := requiredToken(fmt.Sprintf("links[%d].to_kind", i), raw.ToKind)
+		toKind, err := validateAnchorKind(fmt.Sprintf("links[%d].to_kind", i), raw.ToKind)
 		if err != nil {
 			return nil, err
 		}
@@ -65,7 +91,7 @@ func getAnchorTx(ctx context.Context, tx *store.Tx, orgID, projectID, kind, ref 
 
 func getAnchorByIDTx(ctx context.Context, tx *store.Tx, anchorID string) (Anchor, bool, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT `+anchorProjection+` FROM anchor WHERE record::id(id) = $id LIMIT 1;`,
+		`SELECT `+anchorProjection+` FROM anchor WHERE id = type::record('anchor', $id) LIMIT 1;`,
 		map[string]any{"id": anchorID})
 	if err != nil {
 		return Anchor{}, false, fmt.Errorf("memory: read anchor: %w", err)
@@ -80,45 +106,123 @@ func getAnchorByIDTx(ctx context.Context, tx *store.Tx, anchorID string) (Anchor
 	return anchor, true, nil
 }
 
-func ensureAnchorTx(ctx context.Context, tx *store.Tx, orgID, workspaceID, projectID, kind, ref string) (Anchor, error) {
-	existing, found, err := getAnchorTx(ctx, tx, orgID, projectID, kind, ref)
+type anchorSpec struct {
+	Kind string
+	Ref  string
+}
+
+func anchorSpecKey(kind, ref string) string {
+	return kind + "\x00" + ref
+}
+
+func findAnchorsTx(ctx context.Context, tx *store.Tx, orgID, projectID string, specs []anchorSpec) (map[string]Anchor, error) {
+	out := make(map[string]Anchor, len(specs))
+	if len(specs) == 0 {
+		return out, nil
+	}
+	seenKind := make(map[string]struct{}, len(specs))
+	seenRef := make(map[string]struct{}, len(specs))
+	kinds := make([]string, 0, len(specs))
+	refs := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		if _, ok := seenKind[spec.Kind]; !ok {
+			seenKind[spec.Kind] = struct{}{}
+			kinds = append(kinds, spec.Kind)
+		}
+		if _, ok := seenRef[spec.Ref]; !ok {
+			seenRef[spec.Ref] = struct{}{}
+			refs = append(refs, spec.Ref)
+		}
+	}
+	rows, err := queryRowsTx(ctx, tx,
+		`SELECT `+anchorProjection+` FROM anchor
+			WHERE org_id = $org_id AND project_id = $project_id
+				AND kind IN $kinds AND ref IN $refs;`,
+		map[string]any{"org_id": orgID, "project_id": projectID, "kinds": kinds, "refs": refs})
 	if err != nil {
-		return Anchor{}, err
+		return nil, fmt.Errorf("memory: read anchors: %w", err)
 	}
-	if found {
-		return existing, nil
+	for _, row := range rows {
+		anchor, err := decodeAnchor(row)
+		if err != nil {
+			return nil, err
+		}
+		out[anchorSpecKey(anchor.Kind, anchor.Ref)] = anchor
 	}
-	anchorID, err := newID(id.PrefixAnchor)
+	return out, nil
+}
+
+// ensureAnchorsTx resolves all requested (kind, ref) anchors with one lookup
+// and at most one batch insert plus one read, instead of one lookup/insert/read
+// cycle per anchor.
+func ensureAnchorsTx(ctx context.Context, tx *store.Tx, orgID, workspaceID, projectID string, specs []anchorSpec) (map[string]Anchor, error) {
+	if len(specs) == 0 {
+		return map[string]Anchor{}, nil
+	}
+	uniqueSpecs := make([]anchorSpec, 0, len(specs))
+	seen := make(map[string]struct{}, len(specs))
+	for _, spec := range specs {
+		key := anchorSpecKey(spec.Kind, spec.Ref)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		uniqueSpecs = append(uniqueSpecs, spec)
+	}
+	anchors, err := findAnchorsTx(ctx, tx, orgID, projectID, uniqueSpecs)
 	if err != nil {
-		return Anchor{}, err
+		return nil, err
 	}
-	if err := tx.Exec(ctx,
-		`CREATE anchor SET
-			id = $id,
-			org_id = $org_id,
-			workspace_id = $workspace_id,
-			project_id = $project_id,
-			kind = $kind,
-			ref = $ref,
-			label = NONE;`,
-		map[string]any{
+	missing := make([]anchorSpec, 0)
+	rows := make([]map[string]any, 0)
+	missingIDs := make(map[string]string)
+	for _, spec := range uniqueSpecs {
+		key := anchorSpecKey(spec.Kind, spec.Ref)
+		if _, ok := anchors[key]; ok {
+			continue
+		}
+		anchorID, err := newID(id.PrefixAnchor)
+		if err != nil {
+			return nil, err
+		}
+		missing = append(missing, spec)
+		missingIDs[key] = anchorID
+		rows = append(rows, map[string]any{
 			"id":           anchorID,
 			"org_id":       orgID,
 			"workspace_id": workspaceID,
 			"project_id":   projectID,
-			"kind":         kind,
-			"ref":          ref,
-		}); err != nil {
-		return Anchor{}, fmt.Errorf("memory: create anchor: %w", err)
+			"kind":         spec.Kind,
+			"ref":          spec.Ref,
+		})
 	}
-	anchor, found, err := getAnchorByIDTx(ctx, tx, anchorID)
+	if len(rows) == 0 {
+		return anchors, nil
+	}
+	if err := tx.Exec(ctx, `INSERT INTO anchor $rows;`, map[string]any{"rows": rows}); err != nil {
+		return nil, fmt.Errorf("memory: create anchors: %w", err)
+	}
+	created, err := findAnchorsTx(ctx, tx, orgID, projectID, missing)
+	if err != nil {
+		return nil, err
+	}
+	for _, spec := range missing {
+		key := anchorSpecKey(spec.Kind, spec.Ref)
+		anchor, ok := created[key]
+		if !ok {
+			return nil, fmt.Errorf("memory: anchor %s not found after create", missingIDs[key])
+		}
+		anchors[key] = anchor
+	}
+	return anchors, nil
+}
+
+func ensureAnchorTx(ctx context.Context, tx *store.Tx, orgID, workspaceID, projectID, kind, ref string) (Anchor, error) {
+	anchors, err := ensureAnchorsTx(ctx, tx, orgID, workspaceID, projectID, []anchorSpec{{Kind: kind, Ref: ref}})
 	if err != nil {
 		return Anchor{}, err
 	}
-	if !found {
-		return Anchor{}, fmt.Errorf("memory: anchor %s not found after create", anchorID)
-	}
-	return anchor, nil
+	return anchors[anchorSpecKey(kind, ref)], nil
 }
 
 func anchorsByIDsTx(ctx context.Context, tx *store.Tx, orgID, projectID string, ids []string) (map[string]Anchor, error) {
@@ -175,7 +279,7 @@ func activeOutgoingEdgesTx(ctx context.Context, tx *store.Tx, orgID, projectID, 
 
 func getEdgeByIDTx(ctx context.Context, tx *store.Tx, edgeID string) (Edge, bool, error) {
 	rows, err := queryRowsTx(ctx, tx,
-		`SELECT `+edgeProjection+` FROM knowledge_edge WHERE record::id(id) = $id LIMIT 1;`,
+		`SELECT `+edgeProjection+` FROM knowledge_edge WHERE id = type::record('knowledge_edge', $id) LIMIT 1;`,
 		map[string]any{"id": edgeID})
 	if err != nil {
 		return Edge{}, false, fmt.Errorf("memory: read edge: %w", err)
@@ -195,7 +299,7 @@ func createEdgeTx(ctx context.Context, tx *store.Tx, scope projectScope, orgID, 
 	if err != nil {
 		return Edge{}, err
 	}
-	if err := tx.Exec(ctx,
+	rows, err := queryRowsTx(ctx, tx,
 		`CREATE knowledge_edge SET
 			id = $id,
 			org_id = $org_id,
@@ -206,7 +310,7 @@ func createEdgeTx(ctx context.Context, tx *store.Tx, scope projectScope, orgID, 
 			relation = $relation,
 			evidence = $evidence,
 			source = $source,
-			active = true;`,
+			active = true RETURN AFTER;`,
 		map[string]any{
 			"id":             edgeID,
 			"org_id":         orgID,
@@ -217,17 +321,33 @@ func createEdgeTx(ctx context.Context, tx *store.Tx, scope projectScope, orgID, 
 			"relation":       relation,
 			"evidence":       evidence,
 			"source":         source,
-		}); err != nil {
+		})
+	if err != nil {
 		return Edge{}, fmt.Errorf("memory: create edge: %w", err)
 	}
-	edge, found, err := getEdgeByIDTx(ctx, tx, edgeID)
-	if err != nil {
-		return Edge{}, err
-	}
-	if !found {
+	if len(rows) != 1 {
 		return Edge{}, fmt.Errorf("memory: edge %s not found after create", edgeID)
 	}
-	return edge, nil
+	return decodeEdge(store.NormalizeRow(rows[0]))
+}
+
+func retireEdgesTx(ctx context.Context, tx *store.Tx, edgeIDs []string) error {
+	if len(edgeIDs) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(edgeIDs))
+	vars := make(map[string]any, len(edgeIDs))
+	for i, edgeID := range edgeIDs {
+		name := fmt.Sprintf("edge_id_%d", i)
+		vars[name] = edgeID
+		placeholders[i] = "type::record('knowledge_edge', $" + name + ")"
+	}
+	if err := tx.Exec(ctx,
+		`UPDATE knowledge_edge SET active = false, updated_at = time::now()
+			WHERE id IN [`+strings.Join(placeholders, ", ")+`];`, vars); err != nil {
+		return fmt.Errorf("memory: retire replaced edge: %w", err)
+	}
+	return nil
 }
 
 func replaceMemoryLinksTx(ctx context.Context, tx *store.Tx, scope projectScope, orgID, projectID, fromAnchorID string, desired []LinkInput) error {
@@ -235,12 +355,18 @@ func replaceMemoryLinksTx(ctx context.Context, tx *store.Tx, scope projectScope,
 	if err != nil {
 		return err
 	}
-	used := make(map[string]bool, len(existingEdges))
+	specs := make([]anchorSpec, 0, len(desired))
 	for _, link := range desired {
-		toAnchor, err := ensureAnchorTx(ctx, tx, orgID, scope.WorkspaceID, projectID, link.ToKind, link.ToRef)
-		if err != nil {
-			return err
-		}
+		specs = append(specs, anchorSpec{Kind: link.ToKind, Ref: link.ToRef})
+	}
+	anchorByKey, err := ensureAnchorsTx(ctx, tx, orgID, scope.WorkspaceID, projectID, specs)
+	if err != nil {
+		return err
+	}
+	used := make(map[string]bool, len(existingEdges))
+	newEdgeRows := make([]map[string]any, 0)
+	for _, link := range desired {
+		toAnchor := anchorByKey[anchorSpecKey(link.ToKind, link.ToRef)]
 		matchIdx := -1
 		for i, edge := range existingEdges {
 			if used[edge.ID] {
@@ -255,31 +381,45 @@ func replaceMemoryLinksTx(ctx context.Context, tx *store.Tx, scope projectScope,
 			edge := existingEdges[matchIdx]
 			used[edge.ID] = true
 			if edge.Evidence != link.Evidence {
-				if err := tx.Exec(ctx,
+				if _, err := queryRowsTx(ctx, tx,
 					`UPDATE knowledge_edge SET evidence = $evidence, updated_at = time::now()
-						WHERE record::id(id) = $id;`,
+						WHERE id = type::record('knowledge_edge', $id) RETURN AFTER;`,
 					map[string]any{"id": edge.ID, "evidence": link.Evidence}); err != nil {
 					return fmt.Errorf("memory: update edge evidence: %w", err)
 				}
 			}
 			continue
 		}
-		if _, err := createEdgeTx(ctx, tx, scope, orgID, projectID, fromAnchorID, toAnchor.ID, link.Relation, link.Evidence, memoryEdgeSource); err != nil {
+		edgeID, err := newID(id.PrefixEdge)
+		if err != nil {
 			return err
 		}
+		newEdgeRows = append(newEdgeRows, map[string]any{
+			"id":             edgeID,
+			"org_id":         orgID,
+			"workspace_id":   scope.WorkspaceID,
+			"project_id":     projectID,
+			"from_anchor_id": fromAnchorID,
+			"to_anchor_id":   toAnchor.ID,
+			"relation":       link.Relation,
+			"evidence":       link.Evidence,
+			"source":         memoryEdgeSource,
+			"active":         true,
+		})
 	}
+	if len(newEdgeRows) > 0 {
+		if err := tx.Exec(ctx, `INSERT INTO knowledge_edge $rows;`, map[string]any{"rows": newEdgeRows}); err != nil {
+			return fmt.Errorf("memory: create edges: %w", err)
+		}
+	}
+	retireIDs := make([]string, 0)
 	for _, edge := range existingEdges {
 		if used[edge.ID] {
 			continue
 		}
-		if err := tx.Exec(ctx,
-			`UPDATE knowledge_edge SET active = false, updated_at = time::now()
-				WHERE record::id(id) = $id;`,
-			map[string]any{"id": edge.ID}); err != nil {
-			return fmt.Errorf("memory: retire replaced edge: %w", err)
-		}
+		retireIDs = append(retireIDs, edge.ID)
 	}
-	return nil
+	return retireEdgesTx(ctx, tx, retireIDs)
 }
 
 // LinkEdge upserts both anchors and returns an active edge between them. If an
@@ -288,13 +428,15 @@ func replaceMemoryLinksTx(ctx context.Context, tx *store.Tx, scope projectScope,
 // created. Both anchors, the edge, the audit event, and the outbox event commit
 // in one transaction.
 func (s *Service) LinkEdge(ctx context.Context, actor events.Actor, meta events.Meta, orgID, projectID string, from, to AnchorRef, relation, evidence, source string) (Edge, error) {
+	evidence, _ = redact.String(evidence)
+	source, _ = redact.String(source)
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return Edge{}, err
 	}
 	if err := requireNonBlankID("project_id", projectID); err != nil {
 		return Edge{}, err
 	}
-	fromKind, err := requiredToken("from.kind", from.Kind)
+	fromKind, err := validateAnchorKind("from.kind", from.Kind)
 	if err != nil {
 		return Edge{}, err
 	}
@@ -302,7 +444,7 @@ func (s *Service) LinkEdge(ctx context.Context, actor events.Actor, meta events.
 	if err != nil {
 		return Edge{}, err
 	}
-	toKind, err := requiredToken("to.kind", to.Kind)
+	toKind, err := validateAnchorKind("to.kind", to.Kind)
 	if err != nil {
 		return Edge{}, err
 	}
@@ -323,19 +465,20 @@ func (s *Service) LinkEdge(ctx context.Context, actor events.Actor, meta events.
 	}
 
 	var result Edge
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		scope, err := projectTx(ctx, tx, orgID, projectID)
 		if err != nil {
 			return err
 		}
-		fromAnchor, err := ensureAnchorTx(ctx, tx, orgID, scope.WorkspaceID, projectID, fromKind, fromRef)
+		anchorMap, err := ensureAnchorsTx(ctx, tx, orgID, scope.WorkspaceID, projectID, []anchorSpec{
+			{Kind: fromKind, Ref: fromRef},
+			{Kind: toKind, Ref: toRef},
+		})
 		if err != nil {
 			return err
 		}
-		toAnchor, err := ensureAnchorTx(ctx, tx, orgID, scope.WorkspaceID, projectID, toKind, toRef)
-		if err != nil {
-			return err
-		}
+		fromAnchor := anchorMap[anchorSpecKey(fromKind, fromRef)]
+		toAnchor := anchorMap[anchorSpecKey(toKind, toRef)]
 
 		rows, err := queryRowsTx(ctx, tx,
 			`SELECT `+edgeProjection+` FROM knowledge_edge
@@ -362,18 +505,19 @@ func (s *Service) LinkEdge(ctx context.Context, actor events.Actor, meta events.
 				return err
 			}
 			if existing.Evidence != evidence || existing.Source != cleanSource {
-				if err := tx.Exec(ctx,
+				updatedRows, err := queryRowsTx(ctx, tx,
 					`UPDATE knowledge_edge SET evidence = $evidence, source = $source, updated_at = time::now()
-						WHERE record::id(id) = $id;`,
-					map[string]any{"id": existing.ID, "evidence": evidence, "source": cleanSource}); err != nil {
+						WHERE id = type::record('knowledge_edge', $id) RETURN AFTER;`,
+					map[string]any{"id": existing.ID, "evidence": evidence, "source": cleanSource})
+				if err != nil {
 					return fmt.Errorf("memory: update edge: %w", err)
 				}
-				updated, found, err := getEdgeByIDTx(ctx, tx, existing.ID)
+				if len(updatedRows) != 1 {
+					return fmt.Errorf("memory: edge %s not found after update", existing.ID)
+				}
+				updated, err := decodeEdge(store.NormalizeRow(updatedRows[0]))
 				if err != nil {
 					return err
-				}
-				if !found {
-					return fmt.Errorf("memory: edge %s not found after update", existing.ID)
 				}
 				edge = updated
 			} else {
@@ -448,14 +592,14 @@ func (s *Service) RetireEdge(ctx context.Context, actor events.Actor, meta event
 	if err != nil {
 		return err
 	}
-	return s.withTx(ctx, func(tx *store.Tx) error {
+	return s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		scope, err := projectTx(ctx, tx, orgID, projectID)
 		if err != nil {
 			return err
 		}
 		rows, err := queryRowsTx(ctx, tx,
 			`SELECT `+edgeProjection+` FROM knowledge_edge
-				WHERE record::id(id) = $id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
+				WHERE id = type::record('knowledge_edge', $id) AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
 			map[string]any{"id": cleanEdgeID, "org_id": orgID, "project_id": projectID})
 		if err != nil {
 			return fmt.Errorf("memory: read edge: %w", err)
@@ -469,18 +613,19 @@ func (s *Service) RetireEdge(ctx context.Context, actor events.Actor, meta event
 		}
 		changed := false
 		if edge.Active {
-			if err := tx.Exec(ctx,
+			updatedRows, err := queryRowsTx(ctx, tx,
 				`UPDATE knowledge_edge SET active = false, updated_at = time::now()
-					WHERE record::id(id) = $id;`,
-				map[string]any{"id": edge.ID}); err != nil {
+					WHERE id = type::record('knowledge_edge', $id) RETURN AFTER;`,
+				map[string]any{"id": edge.ID})
+			if err != nil {
 				return fmt.Errorf("memory: retire edge: %w", err)
 			}
-			updated, found, err := getEdgeByIDTx(ctx, tx, edge.ID)
+			if len(updatedRows) != 1 {
+				return fmt.Errorf("memory: edge %s not found after retire", edge.ID)
+			}
+			updated, err := decodeEdge(store.NormalizeRow(updatedRows[0]))
 			if err != nil {
 				return err
-			}
-			if !found {
-				return fmt.Errorf("memory: edge %s not found after retire", edge.ID)
 			}
 			edge = updated
 			changed = true

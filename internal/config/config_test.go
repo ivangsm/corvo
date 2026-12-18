@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const testBootstrapToken = "0123456789abcdef0123456789abcdef"
@@ -39,6 +40,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.PoolSize != 8 {
 		t.Errorf("PoolSize = %d, want 8", cfg.PoolSize)
 	}
+	if cfg.RateLimitRPS != 500 {
+		t.Errorf("RateLimitRPS = %v, want 500", cfg.RateLimitRPS)
+	}
+	if cfg.RateLimitBurst != 2000 {
+		t.Errorf("RateLimitBurst = %d, want 2000", cfg.RateLimitBurst)
+	}
 	if cfg.SurrealURL != "ws://127.0.0.1:18000" || cfg.SurrealUsername != "root" || cfg.SurrealPassword != "root" {
 		t.Errorf("unexpected secrets loaded: %+v", cfg)
 	}
@@ -56,7 +63,7 @@ func TestLoadValidCustom(t *testing.T) {
 		EnvSurrealNamespace: "ns1",
 		EnvSurrealDatabase:  "db1",
 		EnvPoolSize:         "64",
-		EnvBootstrapToken:   strings.Repeat("x", 32),
+		EnvBootstrapToken:   "0123456789abcdef0123456789abcdef",
 	}
 	cfg, err := Load(envMap(env))
 	if err != nil {
@@ -70,8 +77,14 @@ func TestLoadValidCustom(t *testing.T) {
 		SurrealNamespace:  "ns1",
 		SurrealDatabase:   "db1",
 		PoolSize:          64,
-		BootstrapToken:    strings.Repeat("x", 32),
+		BootstrapToken:    "0123456789abcdef0123456789abcdef",
+		RateLimitRPS:      500,
+		RateLimitBurst:    2000,
 		EmbeddingProvider: "none",
+		BackupDir:         "",
+		BackupInterval:    24 * time.Hour,
+		BackupRetention:   7,
+		BackupPrefix:      "corvo",
 	}
 	if cfg != want {
 		t.Errorf("Load = %+v, want %+v", cfg, want)
@@ -200,6 +213,99 @@ func TestLoadInvalidListenAddr(t *testing.T) {
 	env[EnvListenAddr] = "   "
 	if _, err := Load(envMap(env)); err == nil {
 		t.Fatalf("expected error for blank ListenAddr, got nil")
+	}
+}
+
+func TestLoadRateLimitConfig(t *testing.T) {
+	env := validEnv()
+	env[EnvRateLimitRPS] = "12.5"
+	env[EnvRateLimitBurst] = "42"
+	cfg, err := Load(envMap(env))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RateLimitRPS != 12.5 || cfg.RateLimitBurst != 42 {
+		t.Fatalf("rate limit config = %v/%d, want 12.5/42", cfg.RateLimitRPS, cfg.RateLimitBurst)
+	}
+
+	for _, raw := range []string{"0", "-1", "abc", "NaN", "Inf", "+Inf", " ", "1.5x"} {
+		env := validEnv()
+		env[EnvRateLimitRPS] = raw
+		_, err := Load(envMap(env))
+		if err == nil {
+			t.Errorf("RateLimitRPS %q: expected error, got nil", raw)
+			continue
+		}
+		if !strings.Contains(err.Error(), EnvRateLimitRPS) {
+			t.Errorf("RateLimitRPS %q: error %q does not mention %s", raw, err, EnvRateLimitRPS)
+		}
+	}
+	for _, raw := range []string{"0", "-1", "1.5", "abc", " ", "999999999999999999999999"} {
+		env := validEnv()
+		env[EnvRateLimitBurst] = raw
+		_, err := Load(envMap(env))
+		if err == nil {
+			t.Errorf("RateLimitBurst %q: expected error, got nil", raw)
+			continue
+		}
+		if !strings.Contains(err.Error(), EnvRateLimitBurst) {
+			t.Errorf("RateLimitBurst %q: error %q does not mention %s", raw, err, EnvRateLimitBurst)
+		}
+	}
+}
+
+func TestLoadBackupConfig(t *testing.T) {
+	env := validEnv()
+	cfg, err := Load(envMap(env))
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if cfg.BackupDir != "" || cfg.BackupInterval != 24*time.Hour || cfg.BackupRetention != 7 || cfg.BackupPrefix != "corvo" {
+		t.Fatalf("backup defaults = %+v", cfg)
+	}
+
+	env[EnvBackupDir] = " /var/lib/corvo/backups "
+	env[EnvBackupInterval] = "6h"
+	env[EnvBackupRetention] = "3"
+	env[EnvBackupPrefix] = "prod.corvo_1"
+	cfg, err = Load(envMap(env))
+	if err != nil {
+		t.Fatalf("Load custom backup config: %v", err)
+	}
+	if cfg.BackupDir != "/var/lib/corvo/backups" || cfg.BackupInterval != 6*time.Hour ||
+		cfg.BackupRetention != 3 || cfg.BackupPrefix != "prod.corvo_1" {
+		t.Fatalf("custom backup config = %+v", cfg)
+	}
+
+	invalid := []struct {
+		env  string
+		raw  string
+		want string
+	}{
+		{EnvBackupDir, "   ", EnvBackupDir},
+		{EnvBackupInterval, "0s", EnvBackupInterval},
+		{EnvBackupInterval, "-1m", EnvBackupInterval},
+		{EnvBackupInterval, "30s", EnvBackupInterval},
+		{EnvBackupInterval, "not-a-duration", EnvBackupInterval},
+		{EnvBackupRetention, "0", EnvBackupRetention},
+		{EnvBackupRetention, "-2", EnvBackupRetention},
+		{EnvBackupRetention, "abc", EnvBackupRetention},
+		{EnvBackupPrefix, " ", EnvBackupPrefix},
+		{EnvBackupPrefix, "../evil", EnvBackupPrefix},
+		{EnvBackupPrefix, "bad prefix", EnvBackupPrefix},
+		{EnvBackupPrefix, "-leading", EnvBackupPrefix},
+	}
+	for _, tc := range invalid {
+		env := validEnv()
+		env[tc.env] = tc.raw
+		_, err := Load(envMap(env))
+		if err == nil {
+			t.Errorf("%s=%q: expected error, got nil", tc.env, tc.raw)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s=%q: error %q does not mention %s", tc.env, tc.raw, err, tc.want)
+		}
 	}
 }
 

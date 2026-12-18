@@ -3,12 +3,14 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"log/slog"
 	"net/http"
 	"time"
 
+	"github.com/ivangsm/corvo/internal/backup"
 	"github.com/ivangsm/corvo/internal/contextpack"
 	"github.com/ivangsm/corvo/internal/governance"
 	"github.com/ivangsm/corvo/internal/httpapi"
@@ -51,11 +53,19 @@ type Options struct {
 	// Store backs audit chain inspection/verification and outbox reading. A
 	// nil store fails closed with 503 on its routes.
 	Store *store.Store
+	// Backup is the optional SurrealDB backup service. Nil or a disabled
+	// service makes POST /v1/admin/backups fail closed with 503.
+	Backup *backup.Service
 	// BootstrapToken is the shared secret that authorizes POST /v1/bootstrap.
 	// An empty value disables bootstrap (503) rather than bypassing auth.
 	BootstrapToken string
 	// Logger receives the shared HTTP request log. Nil disables logging.
 	Logger *slog.Logger
+	// RateLimitRPS and RateLimitBurst configure the in-memory HTTP token
+	// bucket limiter. Non-positive values select httpapi defaults (500 RPS,
+	// burst 2000).
+	RateLimitRPS   float64
+	RateLimitBurst int
 	// Pinger backs GET /readyz. Nil makes readiness fail closed with 503.
 	Pinger httpapi.Pinger
 	// ReadinessTimeout bounds GET /readyz. Zero selects the httpapi default.
@@ -68,38 +78,58 @@ type Options struct {
 	// GET /v1/outbox/stream emits an SSE heartbeat comment when no events have
 	// been written. Non-positive values select the 15s default.
 	OutboxStreamHeartbeatInterval time.Duration
-	// Web is the optional server-rendered web panel handler. When nil no panel
-	// routes are mounted; health/readiness and /v1/* routes are unaffected.
+	// OutboxStreamAuthRevalidateInterval bounds how often an open
+	// GET /v1/outbox/stream revalidates that its bearer token and principal
+	// remain active. Non-positive values select the 5s default.
+	OutboxStreamAuthRevalidateInterval time.Duration
+	// ShutdownCtx is canceled when graceful shutdown begins. Open SSE streams
+	// observe it and exit cleanly so http.Server.Shutdown does not block until
+	// its timeout.
+	ShutdownCtx context.Context
+	// Web is the optional legacy server-rendered web panel handler. It is not
+	// mounted by cmd/corvod, which uses SPA. Web and SPA are mutually exclusive;
+	// configuring both makes New fail fast with a controlled panic instead of
+	// silently colliding on legacy routes. When both are nil no panel routes are
+	// mounted; health/readiness and /v1/* routes are unaffected.
 	Web *web.Handler
 	// SPA is the optional single-page application panel handler served under
-	// /app/. When non-nil it is mounted under /app/, legacy panel URLs (/,
-	// /panel, /login) redirect to /app/ with 302, and health/readiness and
-	// /v1/* routes are unaffected.
+	// /app/. When non-nil it is mounted under /app/ (the handler itself
+	// redirects /app to /app/ with 307), legacy panel URLs (/, /panel, /login)
+	// redirect to /app/ with 302, and health/readiness and /v1/* routes are
+	// unaffected. SPA and Web are mutually exclusive.
 	SPA http.Handler
 }
 
 type server struct {
-	identity                      *identity.Service
-	memory                        *memory.Service
-	retrieval                     *retrieval.Service
-	work                          *work.Service
-	instructions                  *instructions.Service
-	governance                    *governance.Service
-	learning                      *learning.Service
-	context                       *contextpack.Service
-	store                         *store.Store
-	logger                        *slog.Logger
-	bootstrapDigest               [sha256.Size]byte
-	bootstrapConfigured           bool
-	outboxStreamPollInterval      time.Duration
-	outboxStreamHeartbeatInterval time.Duration
-	web                           *web.Handler
-	spa                           http.Handler
+	identity                           *identity.Service
+	memory                             *memory.Service
+	retrieval                          *retrieval.Service
+	work                               *work.Service
+	instructions                       *instructions.Service
+	governance                         *governance.Service
+	learning                           *learning.Service
+	context                            *contextpack.Service
+	store                              *store.Store
+	backup                             *backup.Service
+	logger                             *slog.Logger
+	bootstrapDigest                    [sha256.Size]byte
+	bootstrapConfigured                bool
+	outboxStreamPollInterval           time.Duration
+	outboxStreamHeartbeatInterval      time.Duration
+	outboxStreamAuthRevalidateInterval time.Duration
+	outboxHub                          *outboxHub
+	shutdownCtx                        context.Context
+	web                                *web.Handler
+	spa                                http.Handler
+	metrics                            *httpapi.Metrics
 }
 
 // New returns the Corvo HTTP API handler with health/readiness and all domain
 // routes mounted.
 func New(opts Options) http.Handler {
+	if opts.SPA != nil && opts.Web != nil {
+		panic("api: Options.SPA and Options.Web are mutually exclusive; configure only one panel handler")
+	}
 	pollInterval := opts.OutboxStreamPollInterval
 	if pollInterval <= 0 {
 		pollInterval = defaultOutboxStreamPollInterval
@@ -108,34 +138,130 @@ func New(opts Options) http.Handler {
 	if heartbeatInterval <= 0 {
 		heartbeatInterval = defaultOutboxStreamHeartbeatInterval
 	}
+	authRevalidateInterval := opts.OutboxStreamAuthRevalidateInterval
+	if authRevalidateInterval <= 0 {
+		authRevalidateInterval = defaultOutboxStreamAuthRevalidateInterval
+	}
 	s := &server{
-		identity:                      opts.Identity,
-		memory:                        opts.Memory,
-		retrieval:                     opts.Retrieval,
-		work:                          opts.Work,
-		instructions:                  opts.Instructions,
-		governance:                    opts.Governance,
-		learning:                      opts.Learning,
-		context:                       opts.Context,
-		store:                         opts.Store,
-		logger:                        opts.Logger,
-		bootstrapDigest:               sha256.Sum256([]byte(opts.BootstrapToken)),
-		bootstrapConfigured:           opts.BootstrapToken != "",
-		outboxStreamPollInterval:      pollInterval,
-		outboxStreamHeartbeatInterval: heartbeatInterval,
-		web:                           opts.Web,
-		spa:                           opts.SPA,
+		identity:                           opts.Identity,
+		memory:                             opts.Memory,
+		retrieval:                          opts.Retrieval,
+		work:                               opts.Work,
+		instructions:                       opts.Instructions,
+		governance:                         opts.Governance,
+		learning:                           opts.Learning,
+		context:                            opts.Context,
+		store:                              opts.Store,
+		backup:                             opts.Backup,
+		logger:                             opts.Logger,
+		bootstrapDigest:                    sha256.Sum256([]byte(opts.BootstrapToken)),
+		bootstrapConfigured:                opts.BootstrapToken != "",
+		outboxStreamPollInterval:           pollInterval,
+		outboxStreamHeartbeatInterval:      heartbeatInterval,
+		outboxStreamAuthRevalidateInterval: authRevalidateInterval,
+		shutdownCtx:                        opts.ShutdownCtx,
+		web:                                opts.Web,
+		spa:                                opts.SPA,
+	}
+	s.metrics = httpapi.NewMetrics()
+	s.outboxHub = newOutboxHub(s)
+	gaugeCollectors := []httpapi.GaugeCollector{
+		{
+			Name:  "corvo_outbox_sse_subscribers_active",
+			Help:  "Current number of active SSE outbox stream subscribers.",
+			Value: func() float64 { return float64(s.outboxHub.totalSubscribers()) },
+		},
+		{
+			Name:  "corvo_outbox_sse_subscribers_limit",
+			Help:  "Maximum SSE outbox stream subscribers per organization.",
+			Value: func() float64 { return float64(maxOutboxStreamSubscribersPerOrg) },
+		},
+		{
+			Name: "corvo_backup_enabled",
+			Help: "Whether automated backups are enabled (1) or disabled (0).",
+			Value: func() float64 {
+				if s.backup != nil && s.backup.Enabled() {
+					return 1
+				}
+				return 0
+			},
+		},
+		{
+			Name: "corvo_backup_last_success_timestamp_seconds",
+			Help: "Unix timestamp of the last successful backup, or 0 if none.",
+			Value: func() float64 {
+				if s.backup == nil {
+					return 0
+				}
+				ts := s.backup.Stats().LastSuccess
+				if ts.IsZero() {
+					return 0
+				}
+				return float64(ts.Unix())
+			},
+		},
+		{
+			Name: "corvo_backup_last_attempt_timestamp_seconds",
+			Help: "Unix timestamp of the last completed backup attempt, or 0 if none.",
+			Value: func() float64 {
+				if s.backup == nil {
+					return 0
+				}
+				ts := s.backup.Stats().LastAttempt
+				if ts.IsZero() {
+					return 0
+				}
+				return float64(ts.Unix())
+			},
+		},
+		{
+			Name: "corvo_backup_last_size_bytes",
+			Help: "Size in bytes of the last successful backup archive.",
+			Value: func() float64 {
+				if s.backup == nil {
+					return 0
+				}
+				return float64(s.backup.Stats().LastBytes)
+			},
+		},
+	}
+	counterCollectors := []httpapi.CounterCollector{
+		{
+			Name: "corvo_backup_runs_total",
+			Help: "Total backup attempts by result.",
+			Samples: func() []httpapi.CounterSample {
+				var success, failure uint64
+				if s.backup != nil {
+					stats := s.backup.Stats()
+					success = stats.RunsSuccess
+					failure = stats.RunsFailure
+				}
+				return []httpapi.CounterSample{
+					{Labels: map[string]string{"result": "success"}, Value: success},
+					{Labels: map[string]string{"result": "failure"}, Value: failure},
+				}
+			},
+		},
 	}
 	return httpapi.New(httpapi.Options{
-		Pinger:           opts.Pinger,
-		Logger:           opts.Logger,
-		ReadinessTimeout: opts.ReadinessTimeout,
-		RegisterRoutes:   s.registerRoutes,
+		Pinger:            opts.Pinger,
+		Logger:            opts.Logger,
+		ReadinessTimeout:  opts.ReadinessTimeout,
+		RateLimitRPS:      opts.RateLimitRPS,
+		RateLimitBurst:    opts.RateLimitBurst,
+		Metrics:           s.metrics,
+		GaugeCollectors:   gaugeCollectors,
+		CounterCollectors: counterCollectors,
+		RegisterRoutes:    s.registerRoutes,
 	})
 }
 
 func (s *server) registerRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /metrics", s.authenticated(s.handleMetrics))
 	mux.HandleFunc("POST /v1/bootstrap", s.handleBootstrap)
+	mux.HandleFunc("POST /v1/session", s.handleCreateSession)
+	mux.HandleFunc("GET /v1/session", s.authenticated(s.handleGetSession))
+	mux.HandleFunc("DELETE /v1/session", s.authenticated(s.handleDeleteSession))
 	mux.HandleFunc("GET /v1/me", s.authenticated(s.handleMe))
 	mux.HandleFunc("POST /v1/workspaces", s.authenticated(s.handleCreateWorkspace))
 	mux.HandleFunc("GET /v1/workspaces", s.authenticated(s.handleListWorkspaces))
@@ -182,6 +308,7 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/projects/{project_id}/audit/verify", s.authenticated(s.handleVerifyAuditChain))
 	mux.HandleFunc("GET /v1/outbox", s.authenticated(s.handleListOutboxEvents))
 	mux.HandleFunc("GET /v1/outbox/stream", s.authenticated(s.handleStreamOutboxEvents))
+	mux.HandleFunc("POST /v1/admin/backups", s.authenticated(s.handleTriggerBackup))
 
 	// Instructions.
 	mux.HandleFunc("POST /v1/instructions", s.authenticated(s.handleCreateInstruction))

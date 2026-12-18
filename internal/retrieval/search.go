@@ -8,13 +8,17 @@ import (
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
+	"github.com/ivangsm/corvo/internal/store"
 )
 
 const (
-	rrfK          = 60.0
-	rrfWeightText = 0.35
-	rrfWeightVec  = 0.65
-	vectorKNNEF   = 100
+	rrfK              = 60.0
+	rrfWeightText     = 0.35
+	rrfWeightVec      = 0.65
+	vectorKNNEF       = 100
+	maxVectorOverK    = 1024
+	notArchivedClause = ` AND memory_id NOT IN (SELECT VALUE record::id(id) FROM memory_entry
+		WHERE org_id = $org_id AND project_id = $project_id AND archived = true)`
 )
 
 func resolveMode(mode SearchMode) (SearchMode, error) {
@@ -112,28 +116,67 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 			return SearchResult{}, err
 		}
 		result.Hits = hits
+		if missing, warning := s.missingEmbeddingStatus(ctx, orgID, projectID, workspaceID); missing {
+			result.Degraded = true
+			result.Warnings = append(result.Warnings, warning)
+		}
 		return result, nil
 
 	case ModeHybrid:
-		lexicalHits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, limit)
-		if err != nil {
-			return SearchResult{}, err
+		hybCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		type lexOutcome struct {
+			hits []SearchHit
+			err  error
 		}
-		vec, warning, ok := s.resolveQueryEmbedding(ctx, req)
-		if !ok {
-			result.Hits = fuseRRF(lexicalHits, nil, limit)
+		type embOutcome struct {
+			vec     []float64
+			warning string
+			ok      bool
+		}
+		lexCh := make(chan lexOutcome, 1)
+		embCh := make(chan embOutcome, 1)
+		go func() {
+			hits, err := s.lexicalSearch(hybCtx, orgID, projectID, workspaceID, terms, limit)
+			lexCh <- lexOutcome{hits: hits, err: err}
+		}()
+		go func() {
+			vec, warning, ok := s.resolveQueryEmbedding(hybCtx, req)
+			embCh <- embOutcome{vec: vec, warning: warning, ok: ok}
+		}()
+		var lexRes lexOutcome
+		var embRes embOutcome
+		lexDone, embDone := false, false
+		for !lexDone || !embDone {
+			select {
+			case <-ctx.Done():
+				cancel()
+				return SearchResult{}, ctx.Err()
+			case lexRes = <-lexCh:
+				lexDone = true
+				if lexRes.err != nil {
+					cancel()
+					return SearchResult{}, lexRes.err
+				}
+			case embRes = <-embCh:
+				embDone = true
+			}
+		}
+		if !embRes.ok {
+			result.Hits = fuseRRF(lexRes.hits, nil, limit)
 			result.Degraded = true
-			result.Warnings = []string{warning}
+			result.Warnings = []string{embRes.warning}
 			return result, nil
 		}
-		vectorHits, verr := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, limit)
+		vectorHits, verr := s.vectorSearch(ctx, orgID, projectID, workspaceID, embRes.vec, terms, limit)
 		if verr != nil {
-			result.Hits = fuseRRF(lexicalHits, nil, limit)
-			result.Degraded = true
-			result.Warnings = []string{fmt.Sprintf("vector search degraded: %v", verr)}
-			return result, nil
+			return SearchResult{}, verr
 		}
-		result.Hits = fuseRRF(lexicalHits, vectorHits, limit)
+		result.Hits = fuseRRF(lexRes.hits, vectorHits, limit)
+		if missing, warning := s.missingEmbeddingStatus(ctx, orgID, projectID, workspaceID); missing {
+			result.Degraded = true
+			result.Warnings = append(result.Warnings, warning)
+		}
 		return result, nil
 	}
 	return result, nil
@@ -198,6 +241,7 @@ func (s *Service) lexicalSearch(ctx context.Context, orgID, projectID, workspace
 		query += ` AND workspace_id = $workspace_id`
 		vars["workspace_id"] = workspaceID
 	}
+	query += notArchivedClause
 	query += ` AND ` + matchExpr + ` ORDER BY score DESC, record::id(id) ASC LIMIT $limit;`
 
 	rows, err := queryRows(ctx, st, query, vars)
@@ -246,63 +290,178 @@ func (s *Service) lexicalSearch(ctx context.Context, orgID, projectID, workspace
 	return hits, nil
 }
 
+type vectorCandidate struct {
+	chunkID      string
+	memoryID     string
+	memoryKey    string
+	revisionSeq  int
+	revisionHash string
+	chunkIndex   int
+	text         string
+	dist         float64
+}
+
+func (s *Service) countScopedVectors(ctx context.Context, st *store.Store, orgID, projectID, workspaceID string) (int, error) {
+	query := `SELECT count() AS total FROM memory_chunk_vector
+		WHERE org_id = $org_id AND project_id = $project_id`
+	vars := map[string]any{"org_id": orgID, "project_id": projectID}
+	if workspaceID != "" {
+		query += ` AND workspace_id = $workspace_id`
+		vars["workspace_id"] = workspaceID
+	}
+	query += notArchivedClause + ` GROUP ALL;`
+	rows, err := queryRows(ctx, st, query, vars)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	total, _ := intValue(rows[0]["total"])
+	return total, nil
+}
+
+func (s *Service) missingEmbeddingStatus(ctx context.Context, orgID, projectID, workspaceID string) (bool, string) {
+	st, err := s.requireStore()
+	if err != nil {
+		return false, ""
+	}
+	query := `SELECT count() AS total FROM memory_chunk
+		WHERE org_id = $org_id AND project_id = $project_id AND embedding_status != 'ready'`
+	vars := map[string]any{"org_id": orgID, "project_id": projectID}
+	if workspaceID != "" {
+		query += ` AND workspace_id = $workspace_id`
+		vars["workspace_id"] = workspaceID
+	}
+	query += ` GROUP ALL;`
+	rows, err := queryRows(ctx, st, query, vars)
+	if err != nil || len(rows) == 0 {
+		return false, ""
+	}
+	total, _ := intValue(rows[0]["total"])
+	if total > 0 {
+		return true, "vector search degraded: some chunks are missing embeddings"
+	}
+	return false, ""
+}
+
 func (s *Service) vectorSearch(ctx context.Context, orgID, projectID, workspaceID string, queryEmbedding []float64, terms []string, limit int) ([]SearchHit, error) {
 	st, err := s.requireStore()
 	if err != nil {
 		return nil, err
 	}
-	query := fmt.Sprintf(`SELECT chunk_id, memory_id, memory_key, revision_seq, revision_hash,
-			vector::distance::knn() AS dist
-		FROM memory_chunk_vector
-		WHERE org_id = $org_id AND project_id = $project_id`)
-	vars := map[string]any{
-		"org_id":     orgID,
-		"project_id": projectID,
-		"qvec":       queryEmbedding,
-		"limit":      limit,
+	k := limit
+	if k < 16 {
+		k = 16
 	}
-	if workspaceID != "" {
-		query += ` AND workspace_id = $workspace_id`
-		vars["workspace_id"] = workspaceID
+	if k > maxVectorOverK {
+		k = maxVectorOverK
 	}
-	query += fmt.Sprintf(` AND embedding <|%d,%d|> $qvec ORDER BY dist ASC LIMIT $limit;`, limit, vectorKNNEF)
+	var candidates []vectorCandidate
+	for {
+		ef := vectorKNNEF
+		if k*2 > ef {
+			ef = k * 2
+		}
+		query := fmt.Sprintf(`SELECT chunk_id, memory_id, memory_key, revision_seq, revision_hash,
+				chunk_index, text, vector::distance::knn() AS dist
+			FROM memory_chunk_vector
+			WHERE org_id = $org_id AND project_id = $project_id`)
+		vars := map[string]any{
+			"org_id":     orgID,
+			"project_id": projectID,
+			"qvec":       queryEmbedding,
+			"limit":      limit,
+		}
+		if workspaceID != "" {
+			query += ` AND workspace_id = $workspace_id`
+			vars["workspace_id"] = workspaceID
+		}
+		query += notArchivedClause
+		query += fmt.Sprintf(` AND embedding <|%d,%d|> $qvec ORDER BY dist ASC LIMIT $limit;`, k, ef)
 
-	rows, err := queryRows(ctx, st, query, vars)
-	if err != nil {
-		return nil, fmt.Errorf("retrieval: vector search: %w", err)
-	}
-	type candidate struct {
-		chunkID string
-		dist    float64
-	}
-	candidates := make([]candidate, 0, len(rows))
-	for _, row := range rows {
-		dist, ok := floatValue(row["dist"])
-		if !ok {
-			return nil, fmt.Errorf("retrieval: decode vector distance: unexpected %T", row["dist"])
+		rows, err := queryRows(ctx, st, query, vars)
+		if err != nil {
+			return nil, fmt.Errorf("retrieval: vector search: %w", err)
 		}
-		candidates = append(candidates, candidate{
-			chunkID: stringValue(row["chunk_id"]),
-			dist:    dist,
+		candidates = make([]vectorCandidate, 0, len(rows))
+		for _, row := range rows {
+			dist, ok := floatValue(row["dist"])
+			if !ok {
+				return nil, fmt.Errorf("retrieval: decode vector distance: unexpected %T", row["dist"])
+			}
+			rev, _ := intValue(row["revision_seq"])
+			idx, _ := intValue(row["chunk_index"])
+			candidates = append(candidates, vectorCandidate{
+				chunkID:      stringValue(row["chunk_id"]),
+				memoryID:     stringValue(row["memory_id"]),
+				memoryKey:    stringValue(row["memory_key"]),
+				revisionSeq:  rev,
+				revisionHash: stringValue(row["revision_hash"]),
+				chunkIndex:   idx,
+				text:         stringValue(row["text"]),
+				dist:         dist,
+			})
+		}
+		sort.SliceStable(candidates, func(i, j int) bool {
+			if candidates[i].dist != candidates[j].dist {
+				return candidates[i].dist < candidates[j].dist
+			}
+			return candidates[i].chunkID < candidates[j].chunkID
 		})
-	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].dist != candidates[j].dist {
-			return candidates[i].dist < candidates[j].dist
+		if len(candidates) > limit {
+			candidates = candidates[:limit]
 		}
-		return candidates[i].chunkID < candidates[j].chunkID
-	})
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+		if len(candidates) >= limit || k >= maxVectorOverK {
+			break
+		}
+		total, countErr := s.countScopedVectors(ctx, st, orgID, projectID, workspaceID)
+		if countErr != nil {
+			return nil, fmt.Errorf("retrieval: count vectors: %w", countErr)
+		}
+		if total <= len(candidates) {
+			break
+		}
+		k *= 4
+		if k > maxVectorOverK {
+			k = maxVectorOverK
+		}
 	}
 	if len(candidates) == 0 {
 		return []SearchHit{}, nil
 	}
+
+	needHydrate := false
+	for _, c := range candidates {
+		if c.text == "" {
+			needHydrate = true
+			break
+		}
+	}
+	if !needHydrate {
+		hits := make([]SearchHit, 0, len(candidates))
+		for _, c := range candidates {
+			rank := len(hits) + 1
+			hits = append(hits, SearchHit{
+				ChunkID:      c.chunkID,
+				MemoryID:     c.memoryID,
+				MemoryKey:    c.memoryKey,
+				RevisionSeq:  c.revisionSeq,
+				RevisionHash: c.revisionHash,
+				ChunkIndex:   c.chunkIndex,
+				Text:         c.text,
+				Snippet:      buildSnippet(c.text, terms, maxSnippetRunes),
+				Score:        1.0 / (1.0 + c.dist),
+				VectorRank:   &rank,
+			})
+		}
+		return hits, nil
+	}
+
 	ids := make([]string, 0, len(candidates))
 	for _, c := range candidates {
 		ids = append(ids, c.chunkID)
 	}
-
 	hydrateQuery := `SELECT ` + chunkProjection + ` FROM memory_chunk
 		WHERE org_id = $org_id AND project_id = $project_id`
 	hydrateVars := map[string]any{
@@ -314,6 +473,7 @@ func (s *Service) vectorSearch(ctx context.Context, orgID, projectID, workspaceI
 		hydrateQuery += ` AND workspace_id = $workspace_id`
 		hydrateVars["workspace_id"] = workspaceID
 	}
+	hydrateQuery += notArchivedClause
 	hydrateQuery += ` AND record::id(id) IN $chunk_ids;`
 	chunkRows, err := queryRows(ctx, st, hydrateQuery, hydrateVars)
 	if err != nil {
@@ -335,7 +495,6 @@ func (s *Service) vectorSearch(ctx context.Context, orgID, projectID, workspaceI
 			continue
 		}
 		rank := len(hits) + 1
-		score := 1.0 / (1.0 + c.dist)
 		hits = append(hits, SearchHit{
 			ChunkID:      chunk.ID,
 			MemoryID:     chunk.MemoryID,
@@ -345,7 +504,7 @@ func (s *Service) vectorSearch(ctx context.Context, orgID, projectID, workspaceI
 			ChunkIndex:   chunk.ChunkIndex,
 			Text:         chunk.Text,
 			Snippet:      buildSnippet(chunk.Text, terms, maxSnippetRunes),
-			Score:        score,
+			Score:        1.0 / (1.0 + c.dist),
 			VectorRank:   &rank,
 		})
 	}

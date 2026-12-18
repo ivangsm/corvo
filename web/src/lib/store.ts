@@ -1,14 +1,15 @@
 import { computed, reactive, ref, watch } from 'vue'
 import * as api from './api'
-import { ApiError, errorText, fetchMeWithToken, getStoredToken, setStoredToken } from './api'
+import { ApiError, errorText } from './api'
 import { initRouter, resetRouter, route, setQuery } from './router'
 import { toastWarning } from './toast'
 import type {
   AgentProfile,
-  MeResponse,
+  ListPrincipalsResponse,
   Principal,
   Project,
   ProjectStats,
+  SessionResponse,
   Task,
   TimeEntry,
   TokenMetadata,
@@ -64,9 +65,10 @@ interface StatsCacheEntry {
   loading: boolean
 }
 
-export const token = ref(getStoredToken())
-export const me = ref<MeResponse | null>(null)
-export const booting = ref(true)
+export type SessionStatus = 'loading' | 'authenticated' | 'guest'
+export const sessionState = ref<SessionStatus>('loading')
+const booting = ref(true)
+export const me = ref<SessionResponse | null>(null)
 export const loginPending = ref(false)
 export const loginError = ref('')
 export const sessionNotice = ref('')
@@ -163,13 +165,12 @@ export function principalName(id: string | null | undefined): string {
 
 export function profileForPrincipal(principal: Principal | null | undefined): AgentProfile | null {
   if (!principal) return null
-  return profilesById[principal.id] ?? principal.agent_profile ?? principal.profile ?? null
+  return profilesById[principal.id] ?? null
 }
 
 export function profileForPrincipalId(id: string | null | undefined): AgentProfile | null {
   if (!id) return null
-  const p = principalById(id)
-  return profilesById[id] ?? p?.agent_profile ?? p?.profile ?? null
+  return profilesById[id] ?? null
 }
 
 function loadCachedProfiles() {
@@ -205,8 +206,6 @@ export function registerPrincipal(principal: Principal, profile?: AgentProfile |
   if (existingIdx >= 0) principals.value = principals.value.map((p) => (p.id === principal.id ? principal : p))
   else principals.value = [...principals.value, principal]
   if (profile) registerProfile(profile)
-  const inline = principal.agent_profile ?? principal.profile ?? null
-  if (inline) registerProfile(inline)
 }
 
 export function projectCount(projectId: string): number | null {
@@ -454,7 +453,7 @@ export function selectWorkspace(workspaceId: string) {
 }
 
 function syncFromRoute(pid: string | undefined) {
-  if (!token.value || booting.value) return
+  if (sessionState.value !== 'authenticated' || booting.value) return
   if (pid === activeProjectId.value) return
   if (!pid) {
     activeProjectId.value = ''
@@ -546,23 +545,15 @@ export async function loadProjects(): Promise<void> {
 
 export async function loadPrincipals(): Promise<void> {
   try {
-    const data = await api.apiGet<Record<string, unknown>>('/v1/principals')
-    const rawList = Array.isArray(data?.['principals']) ? (data['principals'] as Principal[]) : []
-    const rawProfiles = Array.isArray(data?.['agent_profiles'])
-      ? (data['agent_profiles'] as AgentProfile[])
-      : Array.isArray(data?.['profiles'])
-        ? (data['profiles'] as AgentProfile[])
-        : []
+    const data = await api.apiGet<ListPrincipalsResponse>('/v1/principals')
+    const rawList = Array.isArray(data?.principals) ? data.principals : []
+    const rawProfiles = Array.isArray(data?.agent_profiles) ? data.agent_profiles : []
     const merged = [...rawList]
     if (me.value?.principal && !merged.some((p) => p.id === me.value!.principal.id)) {
       merged.unshift(me.value.principal)
     }
     principals.value = merged
     principalsError.value = ''
-    for (const p of merged) {
-      const inline = p.agent_profile ?? p.profile ?? null
-      if (inline) registerProfile(inline)
-    }
     for (const prof of rawProfiles) registerProfile(prof)
   } catch (err) {
     principalsError.value =
@@ -631,8 +622,7 @@ export async function createProject(input: {
 /* ------------------------------------------------------------------ */
 
 function clearSessionState() {
-  token.value = ''
-  setStoredToken('')
+  api.setCsrfToken('')
   me.value = null
   workspaces.value = []
   projects.value = []
@@ -658,9 +648,17 @@ function clearSessionState() {
   writeStorage(PROJECT_KEY, '')
 }
 
+function applySession(res: SessionResponse) {
+  api.setCsrfToken(res.csrf_token)
+  me.value = res
+  sessionState.value = 'authenticated'
+  if (res.agent_profile) registerProfile(res.agent_profile)
+}
+
 function handleUnauthorized() {
-  if (!token.value) return
+  if (sessionState.value !== 'authenticated') return
   clearSessionState()
+  sessionState.value = 'guest'
   sessionNotice.value = 'Your session has expired. Sign in again.'
   resetRouter()
 }
@@ -683,21 +681,20 @@ export async function bootstrap(): Promise<void> {
     () => route.query.project,
     (pid) => syncFromRoute(pid),
   )
-  if (!token.value) {
-    booting.value = false
-    return
-  }
+  sessionState.value = 'loading'
+  booting.value = true
   loadCachedProfiles()
   try {
-    const res = await fetchMeWithToken(token.value)
-    me.value = res
-    if (res.agent_profile) registerProfile(res.agent_profile)
+    const res = await api.apiRequest<SessionResponse>('/v1/session', {
+      method: 'GET',
+      handleUnauthorized: false,
+    })
+    applySession(res)
     await loadAllAfterAuth()
   } catch (err) {
     clearSessionState()
-    if (err instanceof ApiError && err.status === 401) {
-      sessionNotice.value = 'Your saved session is no longer valid. Sign in again.'
-    } else {
+    sessionState.value = 'guest'
+    if (!(err instanceof ApiError && err.status === 401)) {
       loginError.value = errorText(err, 'Could not restore your session')
     }
   } finally {
@@ -715,15 +712,18 @@ export async function signIn(rawToken: string): Promise<boolean> {
   loginError.value = ''
   sessionNotice.value = ''
   try {
-    const res = await fetchMeWithToken(value)
-    token.value = value
-    setStoredToken(value)
-    me.value = res
-    if (res.agent_profile) registerProfile(res.agent_profile)
+    const res = await api.apiRequest<SessionResponse>('/v1/session', {
+      method: 'POST',
+      body: { token: value },
+      handleUnauthorized: false,
+    })
+    applySession(res)
     booting.value = true
     await loadAllAfterAuth()
-    return true
+    return sessionState.value === 'authenticated'
   } catch (err) {
+    clearSessionState()
+    sessionState.value = 'guest'
     if (err instanceof ApiError && err.status === 401) {
       loginError.value = 'Invalid or expired token. Check the token and try again.'
     } else {
@@ -736,11 +736,28 @@ export async function signIn(rawToken: string): Promise<boolean> {
   }
 }
 
-export function logout() {
+export async function logout(): Promise<void> {
+  let revokeError: unknown = null
+  try {
+    await api.apiRequest<void>('/v1/session', {
+      method: 'DELETE',
+      handleUnauthorized: false,
+    })
+  } catch (err) {
+    revokeError = err
+  }
   clearSessionState()
+  sessionState.value = 'guest'
   sessionNotice.value = ''
   loginError.value = ''
   resetRouter()
+  if (revokeError) {
+    console.warn('Failed to revoke session on logout', revokeError)
+    toastWarning(
+      'Signed out locally, but the server session could not be revoked.',
+      errorText(revokeError, 'Session revocation failed'),
+    )
+  }
 }
 
 /* ------------------------------------------------------------------ */

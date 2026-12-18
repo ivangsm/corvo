@@ -8,6 +8,7 @@ import (
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
 )
 
@@ -88,10 +89,11 @@ func validateWorkflowDefinition(def WorkflowDefinition) (WorkflowDefinition, err
 // workflow_version they were created with, while new tasks use the current
 // version. The current workflow row stores the latest definition.
 func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor, meta events.Meta, orgID, workspaceID, projectID, name string, def WorkflowDefinition) (Workflow, error) {
-	if err := requireActorOrg(actor, orgID); err != nil {
+	if err := requireAdminActor(actor, orgID); err != nil {
 		return Workflow{}, err
 	}
-	cleanName, err := cleanRequired("name", name, maxWorkflowNameLength)
+	redactedName, _ := redact.String(name)
+	cleanName, err := cleanRequired("name", redactedName, maxWorkflowNameLength)
 	if err != nil {
 		return Workflow{}, err
 	}
@@ -105,7 +107,7 @@ func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor
 	}
 
 	var result Workflow
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		project, err := loadProjectTx(ctx, tx, orgID, projectID)
 		if err != nil {
 			return err
@@ -126,15 +128,16 @@ func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor
 		created := len(rows) == 0
 		var workflowID string
 		version := 1
+		var workflowRows []map[string]any
 		if created {
 			workflowID, err = newID(id.PrefixWorkflow)
 			if err != nil {
 				return err
 			}
-			if err := tx.Exec(ctx,
+			workflowRows, err = queryRowsTx(ctx, tx,
 				`CREATE workflow SET id = $id, org_id = $org_id, workspace_id = $workspace_id,
 					project_id = $project_id, name = $name, version = $version,
-					definition_json = $definition_json;`,
+					definition_json = $definition_json RETURN AFTER;`,
 				map[string]any{
 					"id":              workflowID,
 					"org_id":          orgID,
@@ -143,7 +146,8 @@ func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor
 					"name":            cleanName,
 					"version":         version,
 					"definition_json": definitionJSON,
-				}); err != nil {
+				})
+			if err != nil {
 				return fmt.Errorf("work: create workflow: %w", err)
 			}
 		} else {
@@ -153,10 +157,10 @@ func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor
 			}
 			workflowID = existing.ID
 			version = existing.Version + 1
-			if err := tx.Exec(ctx,
+			workflowRows, err = queryRowsTx(ctx, tx,
 				`UPDATE workflow SET workspace_id = $workspace_id, name = $name, version = $version,
 					definition_json = $definition_json, updated_at = time::now()
-					WHERE record::id(id) = $workflow_id AND org_id = $org_id AND project_id = $project_id;`,
+					WHERE id = type::record('workflow', $workflow_id) AND org_id = $org_id AND project_id = $project_id RETURN AFTER;`,
 				map[string]any{
 					"workflow_id":     workflowID,
 					"org_id":          orgID,
@@ -165,9 +169,17 @@ func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor
 					"name":            cleanName,
 					"version":         version,
 					"definition_json": definitionJSON,
-				}); err != nil {
+				})
+			if err != nil {
 				return fmt.Errorf("work: update workflow: %w", err)
 			}
+		}
+		if len(workflowRows) != 1 {
+			return fmt.Errorf("work: workflow %s not found after upsert", workflowID)
+		}
+		workflow, err := decodeWorkflow(store.NormalizeRow(workflowRows[0]))
+		if err != nil {
+			return err
 		}
 
 		versionID, err := newID(prefixWorkflowVersion)
@@ -188,21 +200,6 @@ func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor
 				"created_by":      actor.PrincipalID,
 			}); err != nil {
 			return fmt.Errorf("work: create workflow version: %w", err)
-		}
-
-		wfRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+workflowProjection+` FROM workflow
-				WHERE record::id(id) = $workflow_id AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
-			map[string]any{"workflow_id": workflowID, "org_id": orgID, "project_id": projectID})
-		if err != nil {
-			return fmt.Errorf("work: read created workflow: %w", err)
-		}
-		if len(wfRows) != 1 {
-			return fmt.Errorf("work: workflow %s not found after upsert", workflowID)
-		}
-		workflow, err := decodeWorkflow(wfRows[0])
-		if err != nil {
-			return err
 		}
 
 		auditMeta := map[string]any{
@@ -345,7 +342,7 @@ func transitionAllowed(def WorkflowDefinition, from, to string) bool {
 func lockWorkflowForWIPTx(ctx context.Context, tx *store.Tx, orgID, projectID, workflowID string) error {
 	if err := tx.Exec(ctx,
 		`UPDATE workflow SET updated_at = time::now()
-			WHERE record::id(id) = $workflow_id AND org_id = $org_id AND project_id = $project_id;`,
+			WHERE id = type::record('workflow', $workflow_id) AND org_id = $org_id AND project_id = $project_id;`,
 		map[string]any{"workflow_id": workflowID, "org_id": orgID, "project_id": projectID}); err != nil {
 		return fmt.Errorf("work: lock workflow for WIP: %w", err)
 	}
@@ -370,22 +367,64 @@ func countTasksInStatusTx(ctx context.Context, tx *store.Tx, orgID, projectID, s
 	return total, nil
 }
 
-// enforceWIPLimitTx validates the destination state's WIP limit for a project
-// task. Callers must hold the workflow row lock (lockWorkflowForWIPTx) in the
-// same transaction whenever the destination has a limit.
-func enforceWIPLimitTx(ctx context.Context, tx *store.Tx, orgID, projectID string, def WorkflowDefinition, toStatus string) error {
-	state, ok := stateDefinition(def, toStatus)
-	if !ok {
+// loadCurrentWorkflowDefinitionTx reads the project's current workflow
+// definition (the latest published version). WIP limits are project-wide: if
+// the current definition sets a limit for a status, tasks pinned to older
+// workflow_version snapshots must obey it as well.
+func loadCurrentWorkflowDefinitionTx(ctx context.Context, tx *store.Tx, orgID, projectID, workflowID string) (WorkflowDefinition, error) {
+	rows, err := queryRowsTx(ctx, tx,
+		`SELECT definition_json FROM workflow
+			WHERE id = type::record('workflow', $workflow_id) AND org_id = $org_id AND project_id = $project_id LIMIT 1;`,
+		map[string]any{"workflow_id": workflowID, "org_id": orgID, "project_id": projectID})
+	if err != nil {
+		return WorkflowDefinition{}, fmt.Errorf("work: read current workflow: %w", err)
+	}
+	if len(rows) != 1 {
+		return WorkflowDefinition{}, fmt.Errorf("work: workflow %s not found", workflowID)
+	}
+	return decodeDefinition(stringValue(rows[0]["definition_json"]))
+}
+
+// effectiveWIPLimit resolves the WIP limit that applies to toStatus. The
+// project's current workflow definition is authoritative whenever it declares
+// the state (including an explicit removal of the limit, i.e. nil); otherwise
+// the task's immutable workflow_version snapshot is used for states that were
+// removed from the current definition.
+func effectiveWIPLimit(currentDef, snapshotDef WorkflowDefinition, toStatus string) *int {
+	if state, ok := stateDefinition(currentDef, toStatus); ok {
+		if state.WIPLimit == nil {
+			return nil
+		}
+		limit := *state.WIPLimit
+		return &limit
+	}
+	if state, ok := stateDefinition(snapshotDef, toStatus); ok && state.WIPLimit != nil {
+		limit := *state.WIPLimit
+		return &limit
+	}
+	return nil
+}
+
+// enforceWIPLimitTx validates the effective WIP limit for toStatus. When a
+// limit applies, it acquires the workflow row lock (lockWorkflowForWIPTx) in
+// the same transaction and counts all project tasks in that status across every
+// workflow version.
+func enforceWIPLimitTx(ctx context.Context, tx *store.Tx, orgID, projectID, workflowID string, currentDef, snapshotDef WorkflowDefinition, toStatus string) error {
+	if _, ok := stateDefinition(snapshotDef, toStatus); !ok {
 		return apperr.Conflict(fmt.Sprintf("state %q is not defined in the task workflow", toStatus))
 	}
-	if state.WIPLimit == nil {
+	limit := effectiveWIPLimit(currentDef, snapshotDef, toStatus)
+	if limit == nil {
 		return nil
+	}
+	if err := lockWorkflowForWIPTx(ctx, tx, orgID, projectID, workflowID); err != nil {
+		return err
 	}
 	count, err := countTasksInStatusTx(ctx, tx, orgID, projectID, toStatus)
 	if err != nil {
 		return err
 	}
-	if count >= *state.WIPLimit {
+	if count >= *limit {
 		return apperr.Conflict(fmt.Sprintf("WIP limit reached for state %q", toStatus))
 	}
 	return nil

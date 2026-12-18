@@ -272,7 +272,7 @@ const kindLabel = computed(() => (profile.value?.kind === 'agent' ? 'Agent' : 'H
               <button type="button" class="btn btn-danger btn-sm" @click="logout">
                 <Icon name="logout" :size="14" /> Log out
               </button>
-              <span class="text-[11px] text-mist-400">Logging out clears the token and cached state from this browser.</span>
+              <span class="text-[11px] text-mist-400">Logging out revokes the session token on the server, clears cookies, and clears cached state from this browser.</span>
             </div>
           </section>
 

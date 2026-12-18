@@ -14,6 +14,7 @@ import (
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
 	surrealdb "github.com/surrealdb/surrealdb.go/v2"
 )
@@ -32,7 +33,7 @@ const (
 		IF expires_at = NONE THEN NONE ELSE type::string(expires_at) END AS expires_at,
 		created_by, type::string(created_at) AS created_at, type::string(updated_at) AS updated_at`
 
-	ackProjection = `record::id(id) AS id, org_id, instruction_id, principal_id,
+	ackProjection = `record::id(id) AS id, org_id, instruction_id, principal_id, version,
 		type::string(acknowledged_at) AS acknowledged_at`
 )
 
@@ -50,7 +51,7 @@ func New(s *store.Store, w *events.Writer) *Service {
 	return &Service{s: s, w: w}
 }
 
-func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error {
+func (s *Service) withTx(ctx context.Context, orgID string, fn func(tx *store.Tx) error) error {
 	if s == nil || s.s == nil {
 		return errors.New("instructions: store is not configured")
 	}
@@ -59,7 +60,7 @@ func (s *Service) withTx(ctx context.Context, fn func(tx *store.Tx) error) error
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxTxAttempts; attempt++ {
-		lastErr = s.s.Tx(ctx, fn)
+		lastErr = s.s.OrgTx(ctx, orgID, fn)
 		if lastErr == nil {
 			return nil
 		}
@@ -111,6 +112,16 @@ func requireActorOrg(actor events.Actor, orgID string) error {
 	}
 	if strings.TrimSpace(actor.Kind) == "" {
 		return apperr.Forbidden("actor kind is required")
+	}
+	return nil
+}
+
+func requireAdminActor(actor events.Actor, orgID string) error {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return err
+	}
+	if !events.IsAdminActor(actor) {
+		return apperr.Forbidden("administrative human role (owner or admin) is required")
 	}
 	return nil
 }
@@ -354,11 +365,16 @@ func decodeInstruction(row map[string]any) (Instruction, error) {
 }
 
 func decodeAck(row map[string]any) Acknowledgement {
+	version, ok := intValue(row["version"])
+	if !ok {
+		version = 1
+	}
 	return Acknowledgement{
 		ID:             stringValue(row["id"]),
 		OrgID:          stringValue(row["org_id"]),
 		InstructionID:  stringValue(row["instruction_id"]),
 		PrincipalID:    stringValue(row["principal_id"]),
+		Version:        version,
 		AcknowledgedAt: stringValue(row["acknowledged_at"]),
 	}
 }
@@ -371,7 +387,7 @@ func resolveInstructionScopeTx(ctx context.Context, tx *store.Tx, orgID string, 
 	project := strings.TrimSpace(projectID)
 
 	orgRows, err := queryRowsTx(ctx, tx,
-		`SELECT record::id(id) AS id FROM organization WHERE record::id(id) = $org_id LIMIT 1;`,
+		`SELECT record::id(id) AS id FROM organization WHERE id = type::record('organization', $org_id) LIMIT 1;`,
 		map[string]any{"org_id": orgID})
 	if err != nil {
 		return nil, nil, fmt.Errorf("instructions: read organization: %w", err)
@@ -397,7 +413,7 @@ func resolveInstructionScopeTx(ctx context.Context, tx *store.Tx, orgID string, 
 			return nil, nil, apperr.Invalid("project_id must be empty for workspace scope")
 		}
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT record::id(id) AS id FROM workspace WHERE record::id(id) = $workspace_id AND org_id = $org_id LIMIT 1;`,
+			`SELECT record::id(id) AS id FROM workspace WHERE id = type::record('workspace', $workspace_id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"workspace_id": ws, "org_id": orgID})
 		if err != nil {
 			return nil, nil, fmt.Errorf("instructions: read workspace: %w", err)
@@ -411,7 +427,7 @@ func resolveInstructionScopeTx(ctx context.Context, tx *store.Tx, orgID string, 
 			return nil, nil, apperr.Invalid("project_id is required for project scope")
 		}
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT record::id(id) AS id, workspace_id FROM project WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			`SELECT record::id(id) AS id, workspace_id FROM project WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"project_id": project, "org_id": orgID})
 		if err != nil {
 			return nil, nil, fmt.Errorf("instructions: read project: %w", err)
@@ -442,18 +458,20 @@ func derefString(p *string) string {
 // CreateInstruction creates an active version-1 instruction and its initial
 // immutable revision snapshot. Blank priority defaults to normal.
 func (s *Service) CreateInstruction(ctx context.Context, actor events.Actor, meta events.Meta, in CreateInstructionInput) (Instruction, error) {
-	if err := requireActorOrg(actor, in.OrgID); err != nil {
+	if err := requireAdminActor(actor, in.OrgID); err != nil {
 		return Instruction{}, err
 	}
 	scope, err := parseScope(in.Scope)
 	if err != nil {
 		return Instruction{}, err
 	}
-	title, err := cleanRequired("title", in.Title, maxTitleLength)
+	redactedTitle, _ := redact.String(in.Title)
+	title, err := cleanRequired("title", redactedTitle, maxTitleLength)
 	if err != nil {
 		return Instruction{}, err
 	}
-	body, err := cleanBody("body", in.Body, maxBodyLength)
+	redactedBody, _ := redact.String(in.Body)
+	body, err := cleanBody("body", redactedBody, maxBodyLength)
 	if err != nil {
 		return Instruction{}, err
 	}
@@ -468,7 +486,7 @@ func (s *Service) CreateInstruction(ctx context.Context, actor events.Actor, met
 	}
 
 	var result Instruction
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		ws, project, err := resolveInstructionScopeTx(ctx, tx, in.OrgID, scope, in.WorkspaceID, in.ProjectID)
 		if err != nil {
 			return err
@@ -543,7 +561,7 @@ func (s *Service) CreateInstruction(ctx context.Context, actor events.Actor, met
 		}
 
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+instructionProjection+` FROM instruction WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			`SELECT `+instructionProjection+` FROM instruction WHERE id = type::record('instruction', $id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"id": instructionID, "org_id": in.OrgID})
 		if err != nil {
 			return fmt.Errorf("instructions: read instruction: %w", err)
@@ -625,18 +643,20 @@ func (s *Service) CreateInstruction(ctx context.Context, actor events.Actor, met
 // returned with the current version in Details. A blank status keeps the current
 // status. A nil expiresAt keeps the existing expiry; a non-nil value replaces it.
 func (s *Service) UpdateInstruction(ctx context.Context, actor events.Actor, meta events.Meta, orgID, instructionID string, expectedVersion int, title, body, priority, status string, expiresAt *time.Time) (Instruction, error) {
-	if err := requireActorOrg(actor, orgID); err != nil {
+	if err := requireAdminActor(actor, orgID); err != nil {
 		return Instruction{}, err
 	}
 	instructionID = strings.TrimSpace(instructionID)
 	if instructionID == "" {
 		return Instruction{}, apperr.Invalid("instruction_id is required")
 	}
-	cleanTitle, err := cleanRequired("title", title, maxTitleLength)
+	redactedTitle, _ := redact.String(title)
+	cleanTitle, err := cleanRequired("title", redactedTitle, maxTitleLength)
 	if err != nil {
 		return Instruction{}, err
 	}
-	cleanBodyValue, err := cleanBody("body", body, maxBodyLength)
+	redactedBody, _ := redact.String(body)
+	cleanBodyValue, err := cleanBody("body", redactedBody, maxBodyLength)
 	if err != nil {
 		return Instruction{}, err
 	}
@@ -659,9 +679,9 @@ func (s *Service) UpdateInstruction(ctx context.Context, actor events.Actor, met
 	}
 
 	var result Instruction
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+instructionProjection+` FROM instruction WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			`SELECT `+instructionProjection+` FROM instruction WHERE id = type::record('instruction', $id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"id": instructionID, "org_id": orgID})
 		if err != nil {
 			return fmt.Errorf("instructions: read instruction: %w", err)
@@ -699,7 +719,7 @@ func (s *Service) UpdateInstruction(ctx context.Context, actor events.Actor, met
 					version = $version,
 					expires_at = $expires_at,
 					updated_at = time::now()
-				WHERE record::id(id) = $id AND org_id = $org_id;`,
+				WHERE id = type::record('instruction', $id) AND org_id = $org_id;`,
 				map[string]any{
 					"id":         instructionID,
 					"org_id":     orgID,
@@ -721,7 +741,7 @@ func (s *Service) UpdateInstruction(ctx context.Context, actor events.Actor, met
 					status = $status,
 					version = $version,
 					updated_at = time::now()
-				WHERE record::id(id) = $id AND org_id = $org_id;`,
+				WHERE id = type::record('instruction', $id) AND org_id = $org_id;`,
 				map[string]any{
 					"id":       instructionID,
 					"org_id":   orgID,
@@ -782,7 +802,7 @@ func (s *Service) UpdateInstruction(ctx context.Context, actor events.Actor, met
 		}
 
 		updatedRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+instructionProjection+` FROM instruction WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			`SELECT `+instructionProjection+` FROM instruction WHERE id = type::record('instruction', $id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"id": instructionID, "org_id": orgID})
 		if err != nil {
 			return fmt.Errorf("instructions: read updated instruction: %w", err)
@@ -879,7 +899,7 @@ func (s *Service) ListEffective(ctx context.Context, actor events.Actor, orgID, 
 
 	if project != "" {
 		rows, err := queryRows(ctx, s.s,
-			`SELECT record::id(id) AS id, workspace_id FROM project WHERE record::id(id) = $project_id AND org_id = $org_id LIMIT 1;`,
+			`SELECT record::id(id) AS id, workspace_id FROM project WHERE id = type::record('project', $project_id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"project_id": project, "org_id": orgID})
 		if err != nil {
 			return nil, fmt.Errorf("instructions: read project: %w", err)
@@ -892,7 +912,7 @@ func (s *Service) ListEffective(ctx context.Context, actor events.Actor, orgID, 
 		}
 	} else if ws != "" {
 		rows, err := queryRows(ctx, s.s,
-			`SELECT record::id(id) AS id FROM workspace WHERE record::id(id) = $workspace_id AND org_id = $org_id LIMIT 1;`,
+			`SELECT record::id(id) AS id FROM workspace WHERE id = type::record('workspace', $workspace_id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"workspace_id": ws, "org_id": orgID})
 		if err != nil {
 			return nil, fmt.Errorf("instructions: read workspace: %w", err)
@@ -949,9 +969,12 @@ func (s *Service) ListEffective(ctx context.Context, actor events.Actor, orgID, 
 	return result, nil
 }
 
-// Acknowledge records that actor acknowledged instructionID. It is idempotent
-// per (instruction, principal): an existing acknowledgement is returned without
-// writing another row, audit event, or outbox event.
+// Acknowledge records that actor acknowledged the current version of
+// instructionID. Archived or expired instructions are rejected with
+// apperr.Conflict. Acknowledgements are idempotent per (instruction, principal,
+// version): acknowledging the same version again returns the existing row
+// without writing another audit/outbox event, while a new instruction version
+// creates a new acknowledgement row and preserves the prior version history.
 func (s *Service) Acknowledge(ctx context.Context, actor events.Actor, meta events.Meta, orgID, instructionID string) (Acknowledgement, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return Acknowledgement{}, err
@@ -962,9 +985,9 @@ func (s *Service) Acknowledge(ctx context.Context, actor events.Actor, meta even
 	}
 
 	var result Acknowledgement
-	err := s.withTx(ctx, func(tx *store.Tx) error {
+	err := s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+instructionProjection+` FROM instruction WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			`SELECT `+instructionProjection+` FROM instruction WHERE id = type::record('instruction', $id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"id": instructionID, "org_id": orgID})
 		if err != nil {
 			return fmt.Errorf("instructions: read instruction: %w", err)
@@ -976,11 +999,29 @@ func (s *Service) Acknowledge(ctx context.Context, actor events.Actor, meta even
 		if err != nil {
 			return err
 		}
+		if instr.Status != "active" {
+			return apperr.Conflict("instruction is archived and cannot be acknowledged")
+		}
+		if instr.ExpiresAt != nil {
+			expiresAt, err := time.Parse(time.RFC3339Nano, *instr.ExpiresAt)
+			if err != nil {
+				return fmt.Errorf("instructions: decode instruction expires_at: %w", err)
+			}
+			if !time.Now().UTC().Before(expiresAt.UTC()) {
+				return apperr.Conflict("instruction has expired and cannot be acknowledged")
+			}
+		}
 
 		existingRows, err := queryRowsTx(ctx, tx,
 			`SELECT `+ackProjection+` FROM instruction_ack
-			WHERE org_id = $org_id AND instruction_id = $instruction_id AND principal_id = $principal_id LIMIT 1;`,
-			map[string]any{"org_id": orgID, "instruction_id": instructionID, "principal_id": actor.PrincipalID})
+			WHERE org_id = $org_id AND instruction_id = $instruction_id AND principal_id = $principal_id
+				AND version = $version LIMIT 1;`,
+			map[string]any{
+				"org_id":         orgID,
+				"instruction_id": instructionID,
+				"principal_id":   actor.PrincipalID,
+				"version":        instr.Version,
+			})
 		if err != nil {
 			return fmt.Errorf("instructions: read acknowledgement: %w", err)
 		}
@@ -999,17 +1040,19 @@ func (s *Service) Acknowledge(ctx context.Context, actor events.Actor, meta even
 				org_id = $org_id,
 				instruction_id = $instruction_id,
 				principal_id = $principal_id,
+				version = $version,
 				acknowledged_at = time::now();`,
 			map[string]any{
 				"id":             ackID,
 				"org_id":         orgID,
 				"instruction_id": instructionID,
 				"principal_id":   actor.PrincipalID,
+				"version":        instr.Version,
 			}); err != nil {
 			return fmt.Errorf("instructions: create acknowledgement: %w", err)
 		}
 		ackRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+ackProjection+` FROM instruction_ack WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			`SELECT `+ackProjection+` FROM instruction_ack WHERE id = type::record('instruction_ack', $id) AND org_id = $org_id LIMIT 1;`,
 			map[string]any{"id": ackID, "org_id": orgID})
 		if err != nil {
 			return fmt.Errorf("instructions: read created acknowledgement: %w", err)
@@ -1048,6 +1091,7 @@ func (s *Service) Acknowledge(ctx context.Context, actor events.Actor, meta even
 					"instruction_id":  instructionID,
 					"ack_id":          ack.ID,
 					"principal_id":    actor.PrincipalID,
+					"version":         instr.Version,
 					"acknowledged_at": ack.AcknowledgedAt,
 				},
 			},

@@ -132,6 +132,13 @@ func TestCommandsAcrossDomains(t *testing.T) {
 			respStatus: http.StatusCreated, respBody: `{"id":"wsp_1","name":"WS"}`,
 		},
 		{
+			name:       "workspaces list",
+			args:       []string{"workspaces", "list", "--limit", "25"},
+			wantMethod: http.MethodGet, wantPath: "/v1/workspaces",
+			wantQuery: url.Values{"limit": {"25"}},
+			respBody:  `{"workspaces":[{"id":"wsp_1"}]}`,
+		},
+		{
 			name:       "projects create",
 			args:       []string{"projects", "create", "--workspace", "wsp_1", "--name", "Proj", "--description", "Desc"},
 			wantMethod: http.MethodPost, wantPath: "/v1/projects",
@@ -169,6 +176,36 @@ func TestCommandsAcrossDomains(t *testing.T) {
 			respStatus: http.StatusCreated, respBody: `{"principal":{"id":"prn_2"},"agent_profile":{"provider":"anthropic"}}`,
 		},
 		{
+			name:       "principals list",
+			args:       []string{"principals", "list", "--limit", "10"},
+			wantMethod: http.MethodGet, wantPath: "/v1/principals",
+			wantQuery: url.Values{"limit": {"10"}},
+			respBody:  `{"principals":[{"id":"prn_1"}],"agent_profiles":[]}`,
+		},
+		{
+			name: "principals create agent full parameters",
+			args: []string{"principals", "create", "--kind", "agent", "--name", "Full Bot", "--provider", "anthropic",
+				"--model", "claude-x", "--model-version", "2026-01", "--reasoning-mode", "extended",
+				"--reasoning-effort", "high", "--temperature", "0.2", "--top-p", "0.9",
+				"--harness", "opencode", "--harness-version", "1.2.3", "--client-version", "4.5.6",
+				"--prompt-template-id", "tpl_1", "--session-id", "sess_1", "--run-id", "run_1",
+				"--execution-mode", "auto", "--metadata", `{"team":"platform","ticket":"7"}`},
+			wantMethod: http.MethodPost, wantPath: "/v1/principals",
+			wantBody: map[string]any{
+				"kind": "agent", "display_name": "Full Bot",
+				"agent_parameters": map[string]any{
+					"provider": "anthropic", "model": "claude-x", "model_version": "2026-01",
+					"reasoning_mode": "extended", "reasoning_effort": "high",
+					"temperature": 0.2, "top_p": 0.9, "harness": "opencode",
+					"harness_version": "1.2.3", "client_version": "4.5.6",
+					"prompt_template_id": "tpl_1", "session_id": "sess_1", "run_id": "run_1",
+					"execution_mode": "auto",
+					"metadata":       map[string]any{"team": "platform", "ticket": "7"},
+				},
+			},
+			respStatus: http.StatusCreated, respBody: `{"principal":{"id":"prn_3"},"agent_profile":{"provider":"anthropic"}}`,
+		},
+		{
 			name:       "tokens issue",
 			args:       []string{"tokens", "issue", "--principal", "prn_1", "--label", "cli", "--expires-at", "2030-01-02T03:04:05Z"},
 			wantMethod: http.MethodPost, wantPath: "/v1/principals/prn_1/tokens",
@@ -181,6 +218,12 @@ func TestCommandsAcrossDomains(t *testing.T) {
 			wantMethod: http.MethodDelete, wantPath: "/v1/tokens/tok_1",
 			respStatus: http.StatusNoContent,
 			wantStdout: map[string]any{"revoked": true, "token_id": "tok_1"},
+		},
+		{
+			name:       "tokens list",
+			args:       []string{"tokens", "list"},
+			wantMethod: http.MethodGet, wantPath: "/v1/tokens",
+			respBody: `{"tokens":[{"id":"tok_1"}]}`,
 		},
 		{
 			name: "memories put",
@@ -444,13 +487,13 @@ func TestCommandsAcrossDomains(t *testing.T) {
 		},
 		{
 			name: "conflicts open",
-			args: []string{"conflicts", "open", "--kind", "memory_conflict", "--scope", "project",
+			args: []string{"conflicts", "open", "--kind", "memory", "--scope", "project",
 				"--workspace", "wsp_1", "--project", "prj_1", "--contenders", contenders,
 				"--requester-id", "prn_1", "--requester-kind", "agent", "--automated",
 				"--policy-floor", "safety", "--deadline", "2030-01-02T03:04:05Z"},
 			wantMethod: http.MethodPost, wantPath: "/v1/conflicts",
 			wantBody: map[string]any{
-				"kind": "memory_conflict", "scope": "project", "workspace_id": "wsp_1", "project_id": "prj_1",
+				"kind": "memory", "scope": "project", "workspace_id": "wsp_1", "project_id": "prj_1",
 				"contenders": []any{map[string]any{
 					"source": "memory", "scope": "project", "author": "alice", "consequence": "stale",
 				}},
@@ -588,6 +631,13 @@ func TestCommandsAcrossDomains(t *testing.T) {
 			respBody:  `{"lessons":[{"id":"les_1"}]}`,
 		},
 		{
+			name:       "lessons proposed",
+			args:       []string{"lessons", "proposed", "--project", "prj_1", "--limit", "15"},
+			wantMethod: http.MethodGet, wantPath: "/v1/lessons/proposed",
+			wantQuery: url.Values{"project_id": {"prj_1"}, "limit": {"15"}},
+			respBody:  `{"lessons":[{"id":"les_1"}]}`,
+		},
+		{
 			name:       "lessons retire",
 			args:       []string{"lessons", "retire", "--id", "les_1", "--note", "obsolete"},
 			wantMethod: http.MethodPost, wantPath: "/v1/lessons/les_1/retire",
@@ -595,6 +645,14 @@ func TestCommandsAcrossDomains(t *testing.T) {
 			respBody: `{"id":"les_1","status":"retired"}`,
 		},
 	}
+
+	cases = append(cases, commandCase{
+		name:       "confirmations pending",
+		args:       []string{"confirmations", "pending", "--project", "prj_1", "--limit", "20"},
+		wantMethod: http.MethodGet, wantPath: "/v1/confirmations/pending",
+		wantQuery: url.Values{"project_id": {"prj_1"}, "limit": {"20"}},
+		respBody:  `{"confirmations":[{"id":"cfm_1"}]}`,
+	})
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -704,6 +762,11 @@ func TestHelpExit0(t *testing.T) {
 		{"health", "--help"},
 		{"audit", "--help"},
 		{"memories", "put", "-h"},
+		{"workspaces", "list", "--help"},
+		{"principals", "list", "--help"},
+		{"tokens", "list", "--help"},
+		{"confirmations", "pending", "--help"},
+		{"lessons", "proposed", "--help"},
 	}
 	env := map[string]string{
 		"CORVO_URL":   srv.URL,
@@ -742,6 +805,14 @@ func TestUsageErrorsExit2(t *testing.T) {
 		{"confirmations", "decide", "--id", "cfm_1", "--reason", "r"},
 		{"tasks", "create", "--project", "prj_1", "--title", "t", "extra"},
 		{"lessons", "propose", "--project", "prj_1", "--title", "T", "--rule", "R", "--condition", "C"},
+		{"workspaces", "list", "--limit", "0"},
+		{"principals", "list", "--limit", "201"},
+		{"confirmations", "pending", "--limit", "abc"},
+		{"principals", "create", "--kind", "human", "--name", "H", "--provider", "p"},
+		{"principals", "create", "--kind", "agent", "--name", "A", "--provider", "p", "--model", "m", "--temperature", "3"},
+		{"principals", "create", "--kind", "agent", "--name", "A", "--provider", "p", "--model", "m", "--top-p", "0"},
+		{"principals", "create", "--kind", "agent", "--name", "A", "--provider", "p", "--model", "m", "--metadata", `{"k":1}`},
+		{"principals", "create", "--kind", "agent", "--name", "A", "--provider", "p", "--model", "m", "--metadata", `not-json`},
 	}
 	env := map[string]string{
 		"CORVO_URL":   srv.URL,

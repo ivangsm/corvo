@@ -208,7 +208,7 @@ func (w *Worker) ProcessOnce(ctx context.Context) (Result, error) {
 }
 
 func (w *Worker) processOrg(ctx context.Context, orgID string, result *Result) error {
-	cursor, err := w.ensureCursor(ctx, orgID)
+	cursor, found, err := w.readCursor(ctx, orgID)
 	if err != nil {
 		return fmt.Errorf("ensure cursor: %w", err)
 	}
@@ -216,9 +216,51 @@ func (w *Worker) processOrg(ctx context.Context, orgID string, result *Result) e
 	if err != nil {
 		return fmt.Errorf("fetch outbox events after sequence %d: %w", cursor, err)
 	}
+	if !found && len(events) == 0 {
+		return nil
+	}
+	if !found {
+		if _, err := w.ensureCursor(ctx, orgID); err != nil {
+			return fmt.Errorf("ensure cursor: %w", err)
+		}
+	}
+	// Deduplicate multiple memory.* events for the same memory_id within this
+	// batch, keeping only the newest sequence. Older events are superseded by
+	// the newer state and are safely skipped.
+	latest := make(map[string]int)
+	for _, event := range events {
+		if key := memoryEventMemoryID(event); key != "" && event.Sequence > latest[key] {
+			latest[key] = event.Sequence
+		}
+	}
+	lastProcessed := cursor
+	flushCursor := func() error {
+		if lastProcessed <= cursor {
+			return nil
+		}
+		if err := w.advanceCursor(ctx, orgID, lastProcessed); err != nil {
+			return fmt.Errorf("advance cursor to %d: %w", lastProcessed, err)
+		}
+		cursor = lastProcessed
+		return nil
+	}
 	for _, event := range events {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if key := memoryEventMemoryID(event); key != "" && event.Sequence < latest[key] {
+			w.logger.Debug("memory indexer skipped superseded event",
+				"worker", w.name,
+				"org_id", orgID,
+				"event_id", event.ID,
+				"event_type", event.EventType,
+				"sequence", event.Sequence,
+				"latest_sequence", latest[key],
+			)
+			lastProcessed = event.Sequence
+			result.EventsProcessed++
+			result.Skipped++
+			continue
 		}
 		outcome, handleErr := w.handleEvent(ctx, orgID, event)
 		if handleErr != nil {
@@ -231,19 +273,18 @@ func (w *Worker) processOrg(ctx context.Context, orgID string, result *Result) e
 					"sequence", event.Sequence,
 					"reason", handleErr.Error(),
 				)
-				if err := w.advanceCursor(ctx, orgID, event.Sequence); err != nil {
-					return fmt.Errorf("advance cursor to %d after skipped event %s: %w", event.Sequence, event.ID, err)
-				}
+				lastProcessed = event.Sequence
 				result.EventsProcessed++
 				result.Skipped++
 				continue
 			}
+			if flushErr := flushCursor(); flushErr != nil {
+				return flushErr
+			}
 			return fmt.Errorf("process outbox event %s sequence %d type %s: %w",
 				event.ID, event.Sequence, event.EventType, handleErr)
 		}
-		if err := w.advanceCursor(ctx, orgID, event.Sequence); err != nil {
-			return fmt.Errorf("advance cursor to %d after event %s: %w", event.Sequence, event.ID, err)
-		}
+		lastProcessed = event.Sequence
 		result.EventsProcessed++
 		switch outcome {
 		case outcomeIndexed:
@@ -254,7 +295,20 @@ func (w *Worker) processOrg(ctx context.Context, orgID string, result *Result) e
 			result.Skipped++
 		}
 	}
-	return nil
+	return flushCursor()
+}
+
+func memoryEventMemoryID(event outboxEvent) string {
+	switch event.EventType {
+	case "memory.stored", "memory.restored", "memory.archived":
+	default:
+		return ""
+	}
+	var payload memoryEventPayload
+	if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.MemoryID)
 }
 
 type memoryEventPayload struct {
@@ -342,6 +396,9 @@ func (w *Worker) indexMemoryEvent(ctx context.Context, orgID string, event outbo
 	indexed, err := w.retrieval.IndexMemory(ctx, actor, meta, orgID, mem.WorkspaceID, mem.ProjectID,
 		mem.ID, mem.Key, mem.Revision, mem.HeadHash, mem.Content)
 	if err != nil {
+		if errors.Is(err, retrieval.ErrIndexStale) || errors.Is(err, retrieval.ErrIndexArchived) {
+			return outcomeSkipped, skipf("memory indexing skipped: %v", err)
+		}
 		if isPermanentEventError(err) {
 			return outcomeSkipped, skipf("memory indexing skipped: %v", err)
 		}
@@ -448,14 +505,16 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 func (w *Worker) discoverOrgs(ctx context.Context) ([]string, error) {
-	res, err := w.store.Query(ctx, `SELECT org_id FROM outbox_event GROUP BY org_id ORDER BY org_id ASC;`, nil)
+	// Discover organizations from the small organization table instead of
+	// scanning the entire outbox_event table every poll cycle.
+	res, err := w.store.Query(ctx, `SELECT record::id(id) AS id FROM organization ORDER BY id ASC;`, nil)
 	rows, err := decodeRows(res, err)
 	if err != nil {
 		return nil, err
 	}
 	orgs := make([]string, 0, len(rows))
 	for _, row := range rows {
-		orgs = append(orgs, stringValue(row["org_id"]))
+		orgs = append(orgs, stringValue(row["id"]))
 	}
 	return orgs, nil
 }

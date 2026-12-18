@@ -38,8 +38,14 @@ func TestEmbeddedSPA(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
 		t.Fatalf("Content-Type = %q, want text/html; charset=utf-8", ct)
 	}
-	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
-		t.Fatalf("Cache-Control = %q, want no-cache", cc)
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	for _, directive := range []string{"default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data:", "connect-src 'self'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'"} {
+		if !strings.Contains(csp, directive) {
+			t.Fatalf("Content-Security-Policy = %q, missing %q", csp, directive)
+		}
 	}
 	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
@@ -124,8 +130,8 @@ func TestHandlerStaticAssetsAndFallback(t *testing.T) {
 		if robots.Code != http.StatusOK || !strings.Contains(robots.Body.String(), "User-agent") {
 			t.Fatalf("robots.txt = %d %q", robots.Code, robots.Body.String())
 		}
-		if cc := robots.Header().Get("Cache-Control"); cc != "no-cache" {
-			t.Fatalf("robots.txt Cache-Control = %q, want no-cache", cc)
+		if cc := robots.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("robots.txt Cache-Control = %q, want no-store", cc)
 		}
 	})
 
@@ -151,8 +157,8 @@ func TestHandlerStaticAssetsAndFallback(t *testing.T) {
 		if deep.Code != http.StatusOK || !strings.Contains(deep.Body.String(), "spa") {
 			t.Fatalf("deep route = %d %q", deep.Code, deep.Body.String())
 		}
-		if cc := deep.Header().Get("Cache-Control"); cc != "no-cache" {
-			t.Fatalf("deep route Cache-Control = %q, want no-cache", cc)
+		if cc := deep.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("deep route Cache-Control = %q, want no-store", cc)
 		}
 
 		for _, target := range []string{"/app/missing.js", "/app/assets/missing.css", "/app/assets/missing", "/app/assets/", "/app/unknown.json"} {

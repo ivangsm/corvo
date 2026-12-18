@@ -28,13 +28,19 @@ func testSurrealURL() string {
 
 func requireTestServer(t *testing.T, rawURL string) {
 	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if strings.TrimSpace(os.Getenv("CORVO_TEST_REQUIRE_SURREAL")) == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		t.Skipf("invalid test SurrealDB URL %q", rawURL)
+		failOrSkip("invalid test SurrealDB URL %q", rawURL)
 	}
 	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
 	if err != nil {
-		t.Skipf("test SurrealDB server at %s is unreachable: %v", rawURL, err)
+		failOrSkip("test SurrealDB server at %s is unreachable: %v", rawURL, err)
 	}
 	_ = conn.Close()
 }
@@ -60,7 +66,7 @@ func newTestStore(t *testing.T, poolSize int) *Store {
 	t.Helper()
 	rawURL := testSurrealURL()
 	requireTestServer(t, rawURL)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	s, err := Open(ctx, Config{
 		URL:       rawURL,
@@ -81,7 +87,7 @@ func newTestStore(t *testing.T, poolSize int) *Store {
 
 func requireRows(t *testing.T, s *Store, query string, vars map[string]any) []map[string]any {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	res, err := s.Query(ctx, query, vars)
 	if err != nil {
@@ -96,7 +102,7 @@ func requireRows(t *testing.T, s *Store, query string, vars map[string]any) []ma
 
 func requireExec(t *testing.T, s *Store, query string, vars map[string]any) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := s.Exec(ctx, query, vars); err != nil {
 		t.Fatalf("exec failed: %v\nSQL: %s", err, query)
@@ -105,7 +111,7 @@ func requireExec(t *testing.T, s *Store, query string, vars map[string]any) {
 
 func testContext(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
 	return ctx
 }

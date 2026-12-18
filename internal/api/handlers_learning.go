@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/httpapi"
@@ -96,7 +97,11 @@ func (s *server) handleRecordCapture(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	httpapi.WriteJSON(w, http.StatusCreated, result)
+	status := http.StatusCreated
+	if result.Deduplicated {
+		status = http.StatusOK
+	}
+	httpapi.WriteJSON(w, status, result)
 }
 
 func (s *server) handleListCaptureEvents(w http.ResponseWriter, r *http.Request) {
@@ -108,12 +113,22 @@ func (s *server) handleListCaptureEvents(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, apperr.Unavailable("learning service unavailable"))
 		return
 	}
+	query, err := parseListQuery(r, "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	events, err := s.learning.ListCaptureEvents(r.Context(), ac.actor, ac.actor.OrgID, project.ID)
+	events, err := s.learning.ListCaptureEvents(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -301,9 +316,18 @@ func (s *server) handleListActiveLessons(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, apperr.Unavailable("learning service unavailable"))
 		return
 	}
-	query := r.URL.Query()
-	lessons, err := s.learning.ListActiveLessons(r.Context(), ac.actor, ac.actor.OrgID,
-		query.Get("workspace_id"), query.Get("project_id"))
+	query, err := parseListQuery(r, "workspace_id", "project_id", "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	lessons, err := s.learning.ListActiveLessonsWithLimit(r.Context(), ac.actor, ac.actor.OrgID,
+		strings.TrimSpace(query["workspace_id"]), strings.TrimSpace(query["project_id"]), limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return

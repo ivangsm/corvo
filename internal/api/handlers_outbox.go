@@ -58,18 +58,22 @@ func (s *server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) 
 		httpapi.WriteError(w, r, apperr.Unavailable("outbox store unavailable"))
 		return
 	}
-	query := r.URL.Query()
-	limit, err := parseAuditPageLimit(query.Get("limit"))
+	query, err := parseListQuery(r, "limit", "after_sequence", "project_id")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	afterSequence, err := parseAfterSequence("after_sequence", query.Get("after_sequence"))
+	limit, err := parseAuditPageLimit(query["limit"])
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	projectID := strings.TrimSpace(query.Get("project_id"))
+	afterSequence, err := parseAfterSequence("after_sequence", query["after_sequence"])
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	projectID := strings.TrimSpace(query["project_id"])
 	if projectID != "" {
 		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
 		if err != nil {
@@ -79,35 +83,13 @@ func (s *server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) 
 		projectID = project.ID
 	}
 
-	sql := `SELECT ` + outboxEventColumns + `
-		FROM outbox_event
-		WHERE org_id = $org_id AND sequence > $after_sequence`
-	vars := map[string]any{
-		"org_id":         ac.actor.OrgID,
-		"after_sequence": afterSequence,
-		"limit":          limit,
-	}
-	if projectID != "" {
-		sql += ` AND project_id = $project_id`
-		vars["project_id"] = projectID
-	}
-	sql += ` ORDER BY sequence ASC LIMIT $limit;`
-
-	res, qerr := s.store.Query(r.Context(), sql, vars)
-	rows, err := decodeStoreRows(res, qerr)
+	records, err := s.queryOutboxEvents(r.Context(), ac.actor.OrgID, projectID, afterSequence, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, apperr.Internal("failed to read outbox events").WithCause(err))
 		return
 	}
-	records := make([]outboxEvent, 0, len(rows))
 	nextAfterSequence := afterSequence
-	for _, row := range rows {
-		record, err := decodeOutboxEventRow(row)
-		if err != nil {
-			httpapi.WriteError(w, r, apperr.Internal("failed to decode outbox events").WithCause(err))
-			return
-		}
-		records = append(records, record)
+	for _, record := range records {
 		nextAfterSequence = record.Sequence
 	}
 	httpapi.WriteJSON(w, http.StatusOK, listOutboxEventsResponse{

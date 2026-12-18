@@ -69,6 +69,12 @@ func integerPropRange(description string, minimum, maximum int) map[string]any {
 	return map[string]any{"type": "integer", "description": description, "minimum": minimum, "maximum": maximum}
 }
 
+func leaseTTLProp() map[string]any {
+	prop := integerPropRange("Lease duration in seconds (default 60 when omitted, maximum 86400).", 1, 86400)
+	prop["default"] = 60
+	return prop
+}
+
 func stringArrayProp(description string, minItems int) map[string]any {
 	return map[string]any{
 		"type":        "array",
@@ -86,7 +92,7 @@ func linksProp() map[string]any {
 			"type":                 "object",
 			"additionalProperties": false,
 			"properties": map[string]any{
-				"to_kind":  stringProp("Target anchor kind."),
+				"to_kind":  enumProp("Target anchor kind (normalized case-insensitively).", "memory", "task", "handoff", "file", "symbol", "service", "artifact"),
 				"to_ref":   stringProp("Target anchor reference."),
 				"relation": stringProp("Edge relation type."),
 				"evidence": stringProp("Evidence supporting the link."),
@@ -142,7 +148,8 @@ func buildTools() []toolSpec {
 				"rationale":            stringProp("Why this memory is being stored or changed."),
 				"digest":               stringProp("Optional content digest (computed by the server when omitted)."),
 				"expected_parent_hash": stringProp("Optional head hash expected from a prior read for optimistic concurrency."),
-				"force":                boolProp("Explicitly force overwrite despite a stale parent hash."),
+				"forced":               boolProp("Explicitly force overwrite despite a stale parent hash (API body field forced)."),
+				"force":                boolProp("Deprecated alias for forced; provide only one of forced or force."),
 				"links":                linksProp(),
 			},
 			[]string{"project_id", "key", "content", "rationale"},
@@ -181,7 +188,7 @@ func buildTools() []toolSpec {
 			map[string]any{
 				"project_id":        stringProp("Project ID."),
 				"task_id":           stringProp("Optional specific task ID to claim."),
-				"lease_ttl_seconds": integerPropRange("Lease duration in seconds (default 60, maximum 86400).", 1, 86400),
+				"lease_ttl_seconds": leaseTTLProp(),
 			},
 			[]string{"project_id"},
 			toolTaskClaim,
@@ -419,10 +426,21 @@ func toolMemoryStore(ctx context.Context, c *client.Client, a *argReader) (any, 
 	} else if ok {
 		body["expected_parent_hash"] = value
 	}
-	if value, ok, err := a.optionalBool("force"); err != nil {
+	forced, forcedSet, err := a.optionalBool("forced")
+	if err != nil {
 		return nil, err
-	} else if ok {
-		body["forced"] = value
+	}
+	force, forceSet, err := a.optionalBool("force")
+	if err != nil {
+		return nil, err
+	}
+	if forcedSet && forceSet {
+		return nil, paramErrorf("provide only one of %q or %q", "forced", "force")
+	}
+	if forcedSet {
+		body["forced"] = forced
+	} else if forceSet {
+		body["forced"] = force
 	}
 	if links, ok, err := a.optionalLinks("links"); err != nil {
 		return nil, err

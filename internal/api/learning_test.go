@@ -64,7 +64,7 @@ func TestLearningAPIFlow(t *testing.T) {
 			t.Fatalf("stored capture missing redaction marker: content=%q metadata=%q", storedContent, storedMetadata)
 		}
 
-		dup := decodeBodyAt[learning.RecordCaptureResult](t, env.doWithToken(http.MethodPost, base+"/captures", fx.Token, captureBody), http.StatusCreated)
+		dup := decodeBodyAt[learning.RecordCaptureResult](t, env.doWithToken(http.MethodPost, base+"/captures", fx.Token, captureBody), http.StatusOK)
 		if !dup.Deduplicated || dup.Event.ID != firstCapture.Event.ID {
 			t.Fatalf("duplicate capture = %+v, want same event %s", dup, firstCapture.Event.ID)
 		}
@@ -90,8 +90,8 @@ func TestLearningAPIFlow(t *testing.T) {
 
 	t.Run("feedback redaction and validation", func(t *testing.T) {
 		rec := env.doWithToken(http.MethodPost, base+"/feedback", fx.Token, map[string]any{
-			"target_type": "memory",
-			"target_id":   "mem:1",
+			"target_type": "capture",
+			"target_id":   firstCapture.Event.ID,
 			"outcome":     "corrected",
 			"note":        "password: secret123 was stale",
 		})
@@ -102,7 +102,7 @@ func TestLearningAPIFlow(t *testing.T) {
 			t.Fatalf("feedback = %+v", fb)
 		}
 		bad := env.doWithToken(http.MethodPost, base+"/feedback", fx.Token, map[string]any{
-			"target_type": "memory", "target_id": "mem:1", "outcome": "maybe", "note": "x",
+			"target_type": "capture", "target_id": firstCapture.Event.ID, "outcome": "maybe", "note": "x",
 		})
 		assertError(t, bad, http.StatusBadRequest, "invalid_argument", "")
 	})
@@ -169,11 +169,16 @@ func TestLearningAPIFlow(t *testing.T) {
 		})
 		assertError(t, badDecision, http.StatusBadRequest, "invalid_argument", "")
 
-		active := decodeBodyAt[learning.Lesson](t, env.doWithToken(http.MethodPost, "/v1/lessons/"+lesson.ID+"/review", fx.Token, map[string]any{
+		reviewer, reviewerToken := env.createHumanTokenWithRole(fx.Token, "Lesson Reviewer", "admin")
+		selfReview := env.doWithToken(http.MethodPost, "/v1/lessons/"+lesson.ID+"/review", fx.Token, map[string]any{
+			"decision": "approve", "note": "self",
+		})
+		assertError(t, selfReview, http.StatusForbidden, "forbidden", "")
+		active := decodeBodyAt[learning.Lesson](t, env.doWithToken(http.MethodPost, "/v1/lessons/"+lesson.ID+"/review", reviewerToken, map[string]any{
 			"decision": "approve",
 			"note":     "good evidence",
 		}), http.StatusOK)
-		if active.Status != "active" || active.ReviewedBy == nil || *active.ReviewedBy != fx.Owner.ID ||
+		if active.Status != "active" || active.ReviewedBy == nil || *active.ReviewedBy != reviewer.ID ||
 			active.ReviewNote == nil || *active.ReviewNote != "good evidence" {
 			t.Fatalf("approved lesson = %+v", active)
 		}
@@ -204,7 +209,7 @@ func TestLearningAPIFlow(t *testing.T) {
 		if after.Lessons == nil || len(after.Lessons) != 0 {
 			t.Fatalf("active lessons after retire = %#v", after.Lessons)
 		}
-		reviewAgain := env.doWithToken(http.MethodPost, "/v1/lessons/"+lesson.ID+"/review", fx.Token, map[string]any{
+		reviewAgain := env.doWithToken(http.MethodPost, "/v1/lessons/"+lesson.ID+"/review", reviewerToken, map[string]any{
 			"decision": "reject", "note": "too late",
 		})
 		assertError(t, reviewAgain, http.StatusConflict, "conflict", "")

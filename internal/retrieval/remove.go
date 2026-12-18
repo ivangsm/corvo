@@ -24,7 +24,7 @@ func (s *Service) RemoveMemory(ctx context.Context, actor events.Actor, orgID, p
 	if _, err := requiredToken("memory_id", memoryID); err != nil {
 		return err
 	}
-	return s.withTx(ctx, func(tx *store.Tx) error {
+	return s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		if _, err := projectTx(ctx, tx, orgID, projectID); err != nil {
 			return err
 		}

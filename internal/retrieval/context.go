@@ -62,6 +62,8 @@ func (s *Service) BuildContextPack(ctx context.Context, actor events.Actor, orgI
 		if pack.UsedTokens+cost > maxTokens {
 			break
 		}
+		// Return only the budgeted snippet as Text so the serialized payload
+		// matches the token cost charged against the budget.
 		pack.Citations = append(pack.Citations, Citation{
 			ChunkID:      hit.ChunkID,
 			MemoryID:     hit.MemoryID,
@@ -69,7 +71,7 @@ func (s *Service) BuildContextPack(ctx context.Context, actor events.Actor, orgI
 			RevisionSeq:  hit.RevisionSeq,
 			RevisionHash: hit.RevisionHash,
 			ChunkIndex:   hit.ChunkIndex,
-			Text:         hit.Text,
+			Text:         snippet,
 			Snippet:      snippet,
 			Score:        hit.Score,
 		})

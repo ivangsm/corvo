@@ -1,22 +1,22 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
-	"unicode"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/httpapi"
+	"github.com/ivangsm/corvo/internal/store"
 	surrealdb "github.com/surrealdb/surrealdb.go/v2"
 )
 
 const (
 	defaultAuditPageLimit = 50
 	maxAuditPageLimit     = 200
-	maxAuditReasonRunes   = 240
 )
 
 type auditEvent struct {
@@ -86,13 +86,17 @@ func (s *server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("audit store unavailable"))
 		return
 	}
-	query := r.URL.Query()
-	limit, err := parseAuditPageLimit(query.Get("limit"))
+	query, err := parseListQuery(r, "limit", "after_seq")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	afterSeq, err := parseAfterSequence("after_seq", query.Get("after_seq"))
+	limit, err := parseAuditPageLimit(query["limit"])
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	afterSeq, err := parseAfterSequence("after_seq", query["after_seq"])
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -102,17 +106,20 @@ func (s *server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	chainID := events.ChainID(events.RecordParams{OrgID: ac.actor.OrgID, ProjectID: project.ID})
 	res, qerr := s.store.Query(r.Context(),
 		`SELECT record::id(id) AS id, org_id, workspace_id, project_id, chain_id, chain_seq,
 			actor_principal_id, actor_kind, action, resource_type, resource_id, outcome,
 			request_id, trace_id, before_hash, after_hash, metadata_json,
 			previous_hash, hash, type::string(created_at) AS created_at
 		FROM audit_event
-		WHERE org_id = $org_id AND project_id = $project_id AND chain_seq > $after_seq
+		WHERE org_id = $org_id AND project_id = $project_id AND chain_id = $chain_id
+			AND chain_seq > $after_seq
 		ORDER BY chain_seq ASC LIMIT $limit;`,
 		map[string]any{
 			"org_id":     ac.actor.OrgID,
 			"project_id": project.ID,
+			"chain_id":   chainID,
 			"after_seq":  afterSeq,
 			"limit":      limit,
 		})
@@ -175,11 +182,19 @@ func (s *server) handleVerifyAuditChain(w http.ResponseWriter, r *http.Request) 
 	}
 	chainID := events.ChainID(events.RecordParams{OrgID: ac.actor.OrgID, ProjectID: project.ID})
 	if err := events.VerifyChain(r.Context(), s.store, chainID); err != nil {
-		conflict := apperr.New(apperr.CodeConflict, "audit chain verification failed").WithRetryable(false)
-		if reason := auditVerificationReason(err); reason != "" {
-			conflict = conflict.WithDetails(map[string]any{"reason": reason})
+		if errors.Is(err, events.ErrChainIntegrity) {
+			conflict := apperr.New(apperr.CodeConflict, "audit chain verification failed").WithRetryable(false)
+			if reason := auditVerificationReason(err); reason != "" {
+				conflict = conflict.WithDetails(map[string]any{"reason": reason})
+			}
+			httpapi.WriteError(w, r, conflict)
+			return
 		}
-		httpapi.WriteError(w, r, conflict)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, store.ErrClosed) {
+			httpapi.WriteError(w, r, apperr.Unavailable("audit chain verification unavailable"))
+			return
+		}
+		httpapi.WriteError(w, r, apperr.Internal("audit chain verification failed").WithCause(err))
 		return
 	}
 	httpapi.WriteJSON(w, http.StatusOK, verifyAuditChainResponse{
@@ -188,31 +203,33 @@ func (s *server) handleVerifyAuditChain(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// auditVerificationReason returns a controlled reason only for typed audit
+// chain integrity failures. Arbitrary operational error messages are never
+// surfaced through the API.
 func auditVerificationReason(err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := err.Error()
-	lower := strings.ToLower(msg)
-	if strings.Contains(lower, "select ") || strings.Contains(lower, " from ") {
-		return "audit chain verification failed"
+	var integrity *events.ChainIntegrityError
+	if !errors.As(err, &integrity) {
+		return ""
 	}
-	var b strings.Builder
-	for _, ru := range msg {
-		switch {
-		case ru == '\n' || ru == '\r' || ru == '\t':
-			b.WriteByte(' ')
-		case unicode.IsControl(ru):
-		default:
-			b.WriteRune(ru)
-		}
+	reason := "audit chain integrity violation"
+	if integrity.Reason != "" {
+		reason += ": " + integrity.Reason
 	}
-	clean := strings.TrimSpace(b.String())
-	runes := []rune(clean)
-	if len(runes) > maxAuditReasonRunes {
-		clean = string(runes[:maxAuditReasonRunes])
+	if integrity.EventID != "" {
+		reason = fmt.Sprintf("audit chain integrity violation (%s) at event %s (seq %d)",
+			orDefault(integrity.Reason, "invalid chain"), integrity.EventID, integrity.Seq)
 	}
-	return clean
+	return reason
+}
+
+func orDefault(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
 }
 
 func decodeStoreRows(res *[]surrealdb.QueryResult[any], err error) ([]map[string]any, error) {

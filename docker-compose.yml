@@ -36,9 +36,11 @@ services:
     stop_grace_period: 15s
     depends_on:
       surrealdb:
-        condition: service_started
+        condition: service_healthy
     environment:
       CORVO_LISTEN_ADDR: "0.0.0.0:8080"
+      # Internal bridge network; surrealdb is only reachable on the compose network.
+      # Use wss://surrealdb:8000 if TLS is terminated inside the compose network.
       CORVO_SURREAL_URL: "ws://surrealdb:8000"
       CORVO_SURREAL_USERNAME: "root"
       CORVO_SURREAL_PASSWORD: "${CORVO_SURREAL_PASSWORD:?set CORVO_SURREAL_PASSWORD}"
@@ -46,6 +48,21 @@ services:
       CORVO_SURREAL_DATABASE: "corvo"
       CORVO_POOL_SIZE: "8"
       CORVO_BOOTSTRAP_TOKEN: "${CORVO_BOOTSTRAP_TOKEN:?set CORVO_BOOTSTRAP_TOKEN}"
+      # Optional embedding provider; empty values leave embeddings disabled.
+      # No insecure defaults are supplied: set the provider explicitly and use
+      # https:// for any non-loopback embedding endpoint.
+      CORVO_EMBEDDING_PROVIDER: "${CORVO_EMBEDDING_PROVIDER:-}"
+      CORVO_EMBEDDING_BASE_URL: "${CORVO_EMBEDDING_BASE_URL:-}"
+      CORVO_EMBEDDING_MODEL: "${CORVO_EMBEDDING_MODEL:-}"
+      CORVO_EMBEDDING_API_KEY: "${CORVO_EMBEDDING_API_KEY:-}"
+      # Automated SurrealDB backups written atomically to the persistent
+      # corvo-backups volume (mode 0600 files, 0700 directory, nonroot UID).
+      CORVO_BACKUP_DIR: "/backups"
+      CORVO_BACKUP_INTERVAL: "${CORVO_BACKUP_INTERVAL:-24h}"
+      CORVO_BACKUP_RETENTION: "${CORVO_BACKUP_RETENTION:-7}"
+      CORVO_BACKUP_PREFIX: "${CORVO_BACKUP_PREFIX:-corvo}"
+    volumes:
+      - corvo-backups:/backups
     ports:
       - "127.0.0.1:8080:8080"
     networks:
@@ -57,3 +74,4 @@ networks:
 
 volumes:
   corvo-data:
+  corvo-backups:

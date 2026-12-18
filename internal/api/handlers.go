@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ivangsm/corvo/internal/agentmeta"
@@ -59,7 +60,7 @@ type meResponse struct {
 
 func (s *server) authenticated(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token, ok := bearerToken(r.Header)
+		token, viaCookie, ok := requestSessionToken(r)
 		if !ok {
 			httpapi.WriteError(w, r, apperr.Unauthenticated("missing or malformed bearer token"))
 			return
@@ -70,8 +71,21 @@ func (s *server) authenticated(next http.HandlerFunc) http.HandlerFunc {
 		}
 		auth, err := s.identity.AuthenticateToken(r.Context(), token)
 		if err != nil {
+			if viaCookie {
+				clearSessionCookies(w, r)
+			}
 			httpapi.WriteError(w, r, apperr.Unauthenticated("invalid or expired token"))
 			return
+		}
+		if viaCookie && !isSafeSessionMethod(r.Method) {
+			if !sameOriginRequest(r) {
+				httpapi.WriteError(w, r, apperr.Forbidden("cross-origin request rejected"))
+				return
+			}
+			if !validCSRFRequest(r) {
+				httpapi.WriteError(w, r, apperr.Forbidden("invalid or missing CSRF token"))
+				return
+			}
 		}
 		ac := authContext{
 			auth: auth,
@@ -81,7 +95,8 @@ func (s *server) authenticated(next http.HandlerFunc) http.HandlerFunc {
 				Kind:        auth.Principal.Kind,
 				Role:        auth.Principal.Role,
 			},
-			meta: requestMeta(r),
+			meta:      requestMeta(r),
+			viaCookie: viaCookie,
 		}
 		next(w, r.WithContext(withAuthContext(r.Context(), ac)))
 	}
@@ -175,8 +190,18 @@ func (s *server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unauthenticated("missing authenticated principal"))
 		return
 	}
-	workspaceID := r.URL.Query().Get("workspace_id")
-	projects, err := s.identity.ListProjects(r.Context(), ac.actor, ac.actor.OrgID, workspaceID)
+	query, err := parseListQuery(r, "workspace_id", "limit")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	workspaceID := strings.TrimSpace(query["workspace_id"])
+	projects, err := s.identity.ListProjects(r.Context(), ac.actor, ac.actor.OrgID, workspaceID, limit)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return

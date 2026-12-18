@@ -41,14 +41,26 @@ func chunkText(content string) []string {
 	if len(spans) == 0 {
 		return nil
 	}
+	// Precompute cumulative rune offsets at each span boundary once so the
+	// sliding-window scan below is O(total runes) instead of O(words * chars).
+	startRunes := make([]int, len(spans))
+	endRunes := make([]int, len(spans))
+	totalRunes := 0
+	prevByte := 0
+	for i, span := range spans {
+		totalRunes += utf8.RuneCountInString(content[prevByte:span.start])
+		startRunes[i] = totalRunes
+		totalRunes += utf8.RuneCountInString(content[span.start:span.end])
+		endRunes[i] = totalRunes
+		prevByte = span.end
+	}
 	chunks := make([]string, 0, len(spans)/maxChunkWords+1)
 
 	startSpan := 0
 	for startSpan < len(spans) {
 		endSpan := startSpan
 		for endSpan < len(spans) {
-			span := spans[endSpan]
-			chunkRunes := utf8.RuneCountInString(content[spans[startSpan].start:span.end])
+			chunkRunes := endRunes[endSpan] - startRunes[startSpan]
 			if endSpan > startSpan && (endSpan-startSpan >= maxChunkWords || chunkRunes > maxChunkChars) {
 				break
 			}

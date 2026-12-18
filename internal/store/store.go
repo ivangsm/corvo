@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	txCleanupTimeout = 2 * time.Second
-	closeTimeout     = 2 * time.Second
+	txCleanupTimeout   = 2 * time.Second
+	closeTimeout       = 2 * time.Second
+	replaceDialTimeout = 2 * time.Second
 )
 
 var (
@@ -258,6 +259,12 @@ func (s *Store) release(db *surrealdb.DB) {
 		_ = closeDB(db)
 		return
 	}
+	if db.Status() == surrealdb.StatusClosed {
+		s.stateMu.Unlock()
+		_ = closeDB(db)
+		s.replaceConnection()
+		return
+	}
 	select {
 	case s.pool <- db:
 		s.stateMu.Unlock()
@@ -266,6 +273,28 @@ func (s *Store) release(db *surrealdb.DB) {
 		// The pool can only be full if a connection was released twice; close
 		// rather than leak it.
 		_ = closeDB(db)
+	}
+}
+
+func (s *Store) replaceConnection() {
+	ctx, cancel := context.WithTimeout(context.Background(), replaceDialTimeout)
+	defer cancel()
+	replacement, err := dial(ctx, s.cfg)
+	if err != nil {
+		return
+	}
+	s.stateMu.Lock()
+	if s.closed.Load() {
+		s.stateMu.Unlock()
+		_ = closeDB(replacement)
+		return
+	}
+	select {
+	case s.pool <- replacement:
+		s.stateMu.Unlock()
+	default:
+		s.stateMu.Unlock()
+		_ = closeDB(replacement)
 	}
 }
 

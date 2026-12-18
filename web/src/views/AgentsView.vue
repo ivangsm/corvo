@@ -23,7 +23,7 @@ import {
   registerPrincipal,
 } from '../lib/store'
 import { toastError, toastSuccess } from '../lib/toast'
-import type { AgentProfile, IssuedToken, Principal, TokenMetadata } from '../lib/types'
+import type { AgentParameters, AgentProfile, IssuedToken, Principal, TokenMetadata } from '../lib/types'
 
 const enc = encodeURIComponent
 
@@ -103,18 +103,96 @@ const agentForm = reactive({
   role: '',
   provider: '',
   model: '',
-  executionMode: 'interactive',
+  modelVersion: '',
+  reasoningMode: '',
   reasoningEffort: '',
+  temperature: '',
+  topP: '',
+  harness: '',
+  harnessVersion: '',
+  clientVersion: '',
+  promptTemplateId: '',
+  sessionId: '',
+  runId: '',
+  executionMode: 'interactive',
+  metadata: '',
 })
 const agentNameRef = ref<HTMLInputElement | null>(null)
+
+const AGENT_FIELD_MAX = 128
+const AGENT_METADATA_MAX_ENTRIES = 64
+const AGENT_METADATA_KEY_MAX = 128
+const AGENT_METADATA_VALUE_MAX = 512
+
+function hasControl(value: string): boolean {
+  return /[\u0000-\u001F\u007F-\u009F]/.test(value)
+}
+
+function runeLength(value: string): number {
+  return Array.from(value).length
+}
+
+function validateAgentText(label: string, raw: string, required: boolean): string {
+  if (hasControl(raw)) return `${label} must not contain control characters.`
+  const value = raw.trim()
+  if (required && !value) return `${label} is required.`
+  if (runeLength(value) > AGENT_FIELD_MAX) return `${label} must be at most ${AGENT_FIELD_MAX} characters.`
+  return ''
+}
+
+function parseAgentMetadata(raw: string): { value: Record<string, string> | null; error: string } {
+  const text = raw.trim()
+  if (!text) return { value: null, error: '' }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return { value: null, error: 'Metadata must be a valid JSON object of string values.' }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { value: null, error: 'Metadata must be a JSON object of string values.' }
+  }
+  const entries = Object.entries(parsed as Record<string, unknown>)
+  if (entries.length > AGENT_METADATA_MAX_ENTRIES) {
+    return { value: null, error: `Metadata must have at most ${AGENT_METADATA_MAX_ENTRIES} entries.` }
+  }
+  const out: Record<string, string> = {}
+  for (const [key, value] of entries) {
+    if (!key.trim()) return { value: null, error: 'Metadata keys must not be blank.' }
+    if (hasControl(key)) return { value: null, error: 'Metadata keys must not contain control characters.' }
+    if (runeLength(key) > AGENT_METADATA_KEY_MAX) {
+      return { value: null, error: `Metadata keys must be at most ${AGENT_METADATA_KEY_MAX} characters.` }
+    }
+    if (typeof value !== 'string') {
+      return { value: null, error: `Metadata value for "${key}" must be a string.` }
+    }
+    if (hasControl(value)) return { value: null, error: 'Metadata values must not contain control characters.' }
+    if (runeLength(value) > AGENT_METADATA_VALUE_MAX) {
+      return { value: null, error: `Metadata values must be at most ${AGENT_METADATA_VALUE_MAX} characters.` }
+    }
+    out[key] = value
+  }
+  return { value: out, error: '' }
+}
 
 function openAgent() {
   agentForm.displayName = ''
   agentForm.role = ''
   agentForm.provider = ''
   agentForm.model = ''
-  agentForm.executionMode = 'interactive'
+  agentForm.modelVersion = ''
+  agentForm.reasoningMode = ''
   agentForm.reasoningEffort = ''
+  agentForm.temperature = ''
+  agentForm.topP = ''
+  agentForm.harness = ''
+  agentForm.harnessVersion = ''
+  agentForm.clientVersion = ''
+  agentForm.promptTemplateId = ''
+  agentForm.sessionId = ''
+  agentForm.runId = ''
+  agentForm.executionMode = 'interactive'
+  agentForm.metadata = ''
   agentError.value = ''
   agentPending.value = false
   agentOpen.value = true
@@ -126,29 +204,71 @@ function closeAgent() {
   agentOpen.value = false
 }
 
-async function submitAgent() {
-  if (agentPending.value) return
-  if (!agentForm.displayName.trim()) {
-    agentError.value = 'Display name is required.'
-    agentNameRef.value?.focus()
-    return
-  }
-  if (!agentForm.provider.trim()) {
-    agentError.value = 'Provider is required (for example anthropic, openai or local).'
-    return
-  }
-  if (!agentForm.model.trim()) {
-    agentError.value = 'Model is required.'
-    return
-  }
-  agentPending.value = true
-  agentError.value = ''
-  const params: Record<string, unknown> = {
+function buildAgentParameters(): { params: AgentParameters | null; error: string; errorField?: 'name' | 'provider' | 'model' } {
+  const nameError = validateAgentText('Display name', agentForm.displayName, true)
+  if (nameError) return { params: null, error: nameError, errorField: 'name' }
+  const providerError = validateAgentText('Provider', agentForm.provider, true)
+  if (providerError) return { params: null, error: providerError, errorField: 'provider' }
+  const modelError = validateAgentText('Model', agentForm.model, true)
+  if (modelError) return { params: null, error: modelError, errorField: 'model' }
+
+  const optionalFields: Array<[string, string, keyof AgentParameters]> = [
+    ['Model version', agentForm.modelVersion, 'model_version'],
+    ['Reasoning mode', agentForm.reasoningMode, 'reasoning_mode'],
+    ['Reasoning effort', agentForm.reasoningEffort, 'reasoning_effort'],
+    ['Harness', agentForm.harness, 'harness'],
+    ['Harness version', agentForm.harnessVersion, 'harness_version'],
+    ['Client version', agentForm.clientVersion, 'client_version'],
+    ['Prompt template ID', agentForm.promptTemplateId, 'prompt_template_id'],
+    ['Session ID', agentForm.sessionId, 'session_id'],
+    ['Run ID', agentForm.runId, 'run_id'],
+  ]
+  const params: AgentParameters = {
     provider: agentForm.provider.trim(),
     model: agentForm.model.trim(),
     execution_mode: agentForm.executionMode,
   }
-  if (agentForm.reasoningEffort.trim()) params['reasoning_effort'] = agentForm.reasoningEffort.trim()
+  for (const [label, raw, field] of optionalFields) {
+    const err = validateAgentText(label, raw, false)
+    if (err) return { params: null, error: err }
+    const value = raw.trim()
+    if (value) (params as unknown as Record<string, unknown>)[field] = value
+  }
+
+  const temperatureRaw = agentForm.temperature.trim()
+  if (temperatureRaw) {
+    const value = Number(temperatureRaw)
+    if (!Number.isFinite(value) || value < 0 || value > 2) {
+      return { params: null, error: 'Temperature must be a finite number in [0, 2].' }
+    }
+    params.temperature = value
+  }
+  const topPRaw = agentForm.topP.trim()
+  if (topPRaw) {
+    const value = Number(topPRaw)
+    if (!Number.isFinite(value) || value <= 0 || value > 1) {
+      return { params: null, error: 'Top P must be a finite number in (0, 1].' }
+    }
+    params.top_p = value
+  }
+
+  const metadata = parseAgentMetadata(agentForm.metadata)
+  if (metadata.error) return { params: null, error: metadata.error }
+  if (metadata.value) params.metadata = metadata.value
+  return { params, error: '' }
+}
+
+async function submitAgent() {
+  if (agentPending.value) return
+  const built = buildAgentParameters()
+  if (!built.params) {
+    agentError.value = built.error
+    if (built.errorField === 'name') agentNameRef.value?.focus()
+    return
+  }
+  const params = built.params
+  agentPending.value = true
+  agentError.value = ''
   const body: Record<string, unknown> = {
     kind: 'agent',
     display_name: agentForm.displayName.trim(),
@@ -159,7 +279,7 @@ async function submitAgent() {
     const res = await apiPost<{ principal: Principal; agent_profile?: AgentProfile }>('/v1/principals', body)
     if (res?.principal) registerPrincipal(res.principal, res.agent_profile ?? null)
     agentOpen.value = false
-    toastSuccess('Agent created', res?.principal ? `${res.principal.display_name} · ${params['provider']} / ${params['model']}` : 'Agent is ready')
+    toastSuccess('Agent created', res?.principal ? `${res.principal.display_name} · ${params.provider} / ${params.model}` : 'Agent is ready')
     await loadPrincipals()
   } catch (err) {
     agentError.value = errorText(err, 'Could not create agent')
@@ -615,6 +735,50 @@ const issuedPrincipalName = computed(() => (issued.value ? principalNameById(iss
               <option value="high"></option>
             </datalist>
           </div>
+          <div>
+            <label for="agent-model-version" class="label">Model version <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-model-version" v-model="agentForm.modelVersion" type="text" class="input" maxlength="128" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-reasoning-mode" class="label">Reasoning mode <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-reasoning-mode" v-model="agentForm.reasoningMode" type="text" class="input" maxlength="128" placeholder="e.g. extended, standard" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-temperature" class="label">Temperature <span class="normal-case opacity-60">(0–2, optional)</span></label>
+            <input id="agent-temperature" v-model="agentForm.temperature" type="number" min="0" max="2" step="0.1" class="input" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-top-p" class="label">Top P <span class="normal-case opacity-60">((0,1], optional)</span></label>
+            <input id="agent-top-p" v-model="agentForm.topP" type="number" min="0.01" max="1" step="0.05" class="input" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-harness" class="label">Harness <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-harness" v-model="agentForm.harness" type="text" class="input" maxlength="128" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-harness-version" class="label">Harness version <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-harness-version" v-model="agentForm.harnessVersion" type="text" class="input" maxlength="128" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-client-version" class="label">Client version <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-client-version" v-model="agentForm.clientVersion" type="text" class="input" maxlength="128" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-prompt-template" class="label">Prompt template ID <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-prompt-template" v-model="agentForm.promptTemplateId" type="text" class="input" maxlength="128" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-session-id" class="label">Session ID <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-session-id" v-model="agentForm.sessionId" type="text" class="input" maxlength="128" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-run-id" class="label">Run ID <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-run-id" v-model="agentForm.runId" type="text" class="input" maxlength="128" autocomplete="off" :disabled="agentPending" />
+          </div>
+        </div>
+        <div>
+          <label for="agent-metadata" class="label">Metadata <span class="normal-case opacity-60">(optional JSON object of string values)</span></label>
+          <input id="agent-metadata" v-model="agentForm.metadata" type="text" class="input font-mono text-xs" placeholder='{"team":"platform"}' autocomplete="off" spellcheck="false" :disabled="agentPending" />
         </div>
         <div>
           <label for="agent-role" class="label">Role <span class="normal-case opacity-60">(optional — defaults to “agent”)</span></label>

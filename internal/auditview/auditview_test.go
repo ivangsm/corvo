@@ -32,13 +32,19 @@ func testSurrealURL() string {
 
 func requireTestServer(t *testing.T, rawURL string) {
 	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if strings.TrimSpace(os.Getenv("CORVO_TEST_REQUIRE_SURREAL")) == "1" {
+			t.Fatalf(format, args...)
+		}
+		t.Skipf(format, args...)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		t.Skipf("invalid test SurrealDB URL %q", rawURL)
+		failOrSkip("invalid test SurrealDB URL %q", rawURL)
 	}
 	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
 	if err != nil {
-		t.Skipf("test SurrealDB server at %s is unreachable: %v", rawURL, err)
+		failOrSkip("test SurrealDB server at %s is unreachable: %v", rawURL, err)
 	}
 	_ = conn.Close()
 }
@@ -158,19 +164,28 @@ func newAuditFixture(t *testing.T) *auditFixture {
 		}
 	}
 
-	bootB, err := identitySvc.Bootstrap(ctx, events.Meta{RequestID: "req_boot_b"}, identity.BootstrapInput{
-		OrganizationName: "Audit Beta",
-		OwnerDisplayName: "Owner Beta",
-		OwnerEmail:       "beta@example.com",
-	})
-	if err != nil {
-		t.Fatalf("Bootstrap B: %v", err)
+	// Bootstrap is single-use; create the second tenant directly for isolation.
+	orgBID := mustID(t, id.PrefixOrganization)
+	ownerBID := mustID(t, id.PrefixPrincipal)
+	outboxBID := mustID(t, id.PrefixOutboxEvent)
+	if err := s.Exec(ctx, `CREATE organization SET id = $id, name = 'Audit Beta';`, map[string]any{"id": orgBID}); err != nil {
+		t.Fatalf("direct org B create: %v", err)
+	}
+	if err := s.Exec(ctx,
+		`CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Owner Beta', email = 'beta@example.com', role = 'owner', status = 'active';`,
+		map[string]any{"id": ownerBID, "org_id": orgBID}); err != nil {
+		t.Fatalf("direct principal B create: %v", err)
+	}
+	if err := s.Exec(ctx,
+		`CREATE outbox_event SET id = $id, org_id = $org_id, sequence = 1, event_type = 'organization.bootstrap', entity_type = 'organization', entity_id = $org_id, payload_json = $payload;`,
+		map[string]any{"id": outboxBID, "org_id": orgBID, "payload": fmt.Sprintf(`{"organization_id":%q,"owner_principal_id":%q}`, orgBID, ownerBID)}); err != nil {
+		t.Fatalf("direct outbox B create: %v", err)
 	}
 	actorB := events.Actor{
-		PrincipalID: bootB.Owner.ID,
-		OrgID:       bootB.Owner.OrgID,
-		Kind:        bootB.Owner.Kind,
-		Role:        bootB.Owner.Role,
+		PrincipalID: ownerBID,
+		OrgID:       orgBID,
+		Kind:        "human",
+		Role:        "owner",
 	}
 
 	return &auditFixture{
@@ -180,7 +195,7 @@ func newAuditFixture(t *testing.T) *auditFixture {
 		wsID:    ws.ID,
 		project: project.ID,
 		owner:   owner,
-		orgB:    bootB.Owner.OrgID,
+		orgB:    orgBID,
 		actorB:  actorB,
 	}
 }

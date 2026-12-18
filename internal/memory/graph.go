@@ -13,6 +13,10 @@ import (
 const (
 	minTraverseDepth = 1
 	maxTraverseDepth = 4
+	// Bounds prevent unbounded fanout graph traversals.
+	maxTraverseEdgesPerHop = 1000
+	maxTraverseNodes       = 5000
+	maxTraverseEdges       = 10000
 )
 
 // Traverse performs bounded breadth-first traversal from the start anchor over
@@ -23,8 +27,9 @@ const (
 // Nodes excludes the start anchor and contains every other anchor reached within
 // depth hops. Edges contains every traversed active edge (including edges that
 // close a cycle), deduplicated by edge ID. Both Nodes and Edges are returned in
-// ascending ID order and are non-nil. If the start anchor does not exist, an
-// empty result is returned.
+// ascending ID order and are non-nil. Traversals are bounded per hop and in
+// total nodes/edges; exceeding a bound returns apperr.Conflict. If the start
+// anchor does not exist, an empty result is returned.
 func (s *Service) Traverse(ctx context.Context, actor events.Actor, orgID, projectID string, start AnchorRef, depth int, direction string, relations []string) (GraphResult, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return GraphResult{}, err
@@ -32,7 +37,7 @@ func (s *Service) Traverse(ctx context.Context, actor events.Actor, orgID, proje
 	if err := requireNonBlankID("project_id", projectID); err != nil {
 		return GraphResult{}, err
 	}
-	startKind, err := requiredToken("start.kind", start.Kind)
+	startKind, err := validateAnchorKind("start.kind", start.Kind)
 	if err != nil {
 		return GraphResult{}, err
 	}
@@ -116,12 +121,16 @@ func (s *Service) Traverse(ctx context.Context, actor events.Actor, orgID, proje
 			cond += ` AND relation IN $relations`
 			vars["relations"] = relationFilter
 		}
+		vars["limit"] = maxTraverseEdgesPerHop + 1
 		query := `SELECT ` + edgeProjection + ` FROM knowledge_edge
 			WHERE org_id = $org_id AND project_id = $project_id AND active = true AND ` + cond + `
-			ORDER BY id ASC;`
+			ORDER BY id ASC LIMIT $limit;`
 		rows, err := queryRows(ctx, st, query, vars)
 		if err != nil {
 			return GraphResult{}, fmt.Errorf("memory: traverse edges: %w", err)
+		}
+		if len(rows) > maxTraverseEdgesPerHop {
+			return GraphResult{}, apperr.Conflict("graph traversal exceeds maximum edges per hop")
 		}
 		nextFrontier := make([]string, 0)
 		for _, row := range rows {
@@ -150,8 +159,14 @@ func (s *Service) Traverse(ctx context.Context, actor events.Actor, orgID, proje
 				nextFrontier = append(nextFrontier, candidate)
 				if candidate != startAnchor.ID {
 					discovered[candidate] = true
+					if len(discovered) > maxTraverseNodes {
+						return GraphResult{}, apperr.Conflict("graph traversal exceeds maximum node limit")
+					}
 				}
 			}
+		}
+		if len(edges) > maxTraverseEdges {
+			return GraphResult{}, apperr.Conflict("graph traversal exceeds maximum edge limit")
 		}
 		frontier = nextFrontier
 	}

@@ -550,8 +550,8 @@ func TestPrincipalsAndTokens(t *testing.T) {
 
 func TestCrossOrgIsolation(t *testing.T) {
 	env := newTestEnv(t, nil)
-	bootA, _ := env.bootstrap("Org A", "Owner A", "a@example.com")
-	bootB, _ := env.bootstrap("Org B", "Owner B", "b@example.com")
+	bootA := env.provisionOrg("Org A")
+	bootB := env.provisionOrg("Org B")
 	if bootA.Organization.ID == bootB.Organization.ID {
 		t.Fatalf("bootstrap orgs share id %q", bootA.Organization.ID)
 	}

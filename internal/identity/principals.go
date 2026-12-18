@@ -20,7 +20,7 @@ const agentProfileProjection = `record::id(id) AS id, principal_id, org_id, prov
 // CreateHumanPrincipal creates an active human principal in orgID. Blank role
 // defaults to "member"; blank email is stored as NONE.
 func (s *Service) CreateHumanPrincipal(ctx context.Context, actor events.Actor, meta events.Meta, orgID, displayName, email, role string) (Principal, error) {
-	if err := requireActorOrg(actor, orgID); err != nil {
+	if err := requireAdminActor(actor, orgID); err != nil {
 		return Principal{}, err
 	}
 	cleanDisplayName, err := cleanRequired("display_name", displayName, maxNameLength)
@@ -37,7 +37,7 @@ func (s *Service) CreateHumanPrincipal(ctx context.Context, actor events.Actor, 
 	}
 
 	var result Principal
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		exists, err := orgExistsTx(ctx, tx, orgID)
 		if err != nil {
 			return fmt.Errorf("identity: check organization: %w", err)
@@ -63,7 +63,7 @@ func (s *Service) CreateHumanPrincipal(ctx context.Context, actor events.Actor, 
 			return fmt.Errorf("identity: create human principal: %w", err)
 		}
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+principalProjection+` FROM principal WHERE record::id(id) = $id LIMIT 1;`,
+			`SELECT `+principalProjection+` FROM principal WHERE id = type::record('principal', $id) LIMIT 1;`,
 			map[string]any{"id": principalID})
 		if err != nil {
 			return fmt.Errorf("identity: read human principal: %w", err)
@@ -120,7 +120,7 @@ func (s *Service) CreateHumanPrincipal(ctx context.Context, actor events.Actor, 
 // defaults to "agent". normalized.Metadata is serialized into parameters_json;
 // empty optional fields are stored as NONE.
 func (s *Service) CreateAgentPrincipal(ctx context.Context, actor events.Actor, meta events.Meta, orgID, displayName, role string, params agentmeta.AgentParameters) (Principal, AgentProfile, error) {
-	if err := requireActorOrg(actor, orgID); err != nil {
+	if err := requireAdminActor(actor, orgID); err != nil {
 		return Principal{}, AgentProfile{}, err
 	}
 	cleanDisplayName, err := cleanRequired("display_name", displayName, maxNameLength)
@@ -151,7 +151,7 @@ func (s *Service) CreateAgentPrincipal(ctx context.Context, actor events.Actor, 
 
 	var resultPrincipal Principal
 	var resultProfile AgentProfile
-	err = s.withTx(ctx, func(tx *store.Tx) error {
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		exists, err := orgExistsTx(ctx, tx, orgID)
 		if err != nil {
 			return fmt.Errorf("identity: check organization: %w", err)
@@ -213,7 +213,7 @@ func (s *Service) CreateAgentPrincipal(ctx context.Context, actor events.Actor, 
 		}
 
 		rows, err := queryRowsTx(ctx, tx,
-			`SELECT `+principalProjection+` FROM principal WHERE record::id(id) = $id LIMIT 1;`,
+			`SELECT `+principalProjection+` FROM principal WHERE id = type::record('principal', $id) LIMIT 1;`,
 			map[string]any{"id": principalID})
 		if err != nil {
 			return fmt.Errorf("identity: read agent principal: %w", err)
@@ -226,7 +226,7 @@ func (s *Service) CreateAgentPrincipal(ctx context.Context, actor events.Actor, 
 			return err
 		}
 		profileRows, err := queryRowsTx(ctx, tx,
-			`SELECT `+agentProfileProjection+` FROM agent_profile WHERE record::id(id) = $id LIMIT 1;`,
+			`SELECT `+agentProfileProjection+` FROM agent_profile WHERE id = type::record('agent_profile', $id) LIMIT 1;`,
 			map[string]any{"id": profileID})
 		if err != nil {
 			return fmt.Errorf("identity: read agent profile: %w", err)

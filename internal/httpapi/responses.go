@@ -44,7 +44,10 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 	if status == 0 {
 		status = http.StatusOK
 	}
-	w.Header().Set("Content-Type", ContentTypeJSON)
+	header := w.Header()
+	header.Set("Content-Type", ContentTypeJSON)
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }

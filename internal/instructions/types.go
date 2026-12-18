@@ -65,11 +65,13 @@ type EffectiveInstruction struct {
 	Reason         string      `json:"reason"`
 }
 
-// Acknowledgement records that a principal acknowledged an instruction.
+// Acknowledgement records that a principal acknowledged one instruction
+// version.
 type Acknowledgement struct {
 	ID             string `json:"id"`
 	OrgID          string `json:"org_id"`
 	InstructionID  string `json:"instruction_id"`
 	PrincipalID    string `json:"principal_id"`
+	Version        int    `json:"version"`
 	AcknowledgedAt string `json:"acknowledged_at"`
 }
