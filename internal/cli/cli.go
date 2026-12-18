@@ -28,6 +28,7 @@ const (
 const rootUsage = `Usage: corvo <command> [subcommand] [flags]
 
 Commands:
+  doctor
   health
   ready
   bootstrap --organization NAME --owner NAME --email EMAIL
@@ -69,6 +70,18 @@ type usageError struct {
 }
 
 func (e *usageError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
+
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e *exitError) Error() string {
 	if e == nil {
 		return ""
 	}
@@ -126,6 +139,13 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 		return ExitUsage
 	}
+	var ee *exitError
+	if errors.As(err, &ee) {
+		if ee.msg != "" {
+			fmt.Fprintf(r.stderr, "corvo: %s\n", ee.msg)
+		}
+		return ee.code
+	}
 	fmt.Fprintf(r.stderr, "corvo: %v\n", err)
 	return ExitRuntime
 }
@@ -140,6 +160,8 @@ func (r *runner) dispatch(args []string) error {
 	}
 	rest := args[1:]
 	switch cmd {
+	case "doctor":
+		return r.cmdDoctor(rest)
 	case "health":
 		return r.cmdHealth(rest)
 	case "ready":

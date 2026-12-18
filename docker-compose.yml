@@ -1,0 +1,59 @@
+services:
+  surrealdb:
+    image: surrealdb/surrealdb:v4.1.1
+    command:
+      - start
+      - --log
+      - info
+      - --user
+      - root
+      - --pass
+      - "${CORVO_SURREAL_PASSWORD:?set CORVO_SURREAL_PASSWORD}"
+      - --bind
+      - 0.0.0.0:8000
+      - surrealkv:///data/corvo.db
+    volumes:
+      - corvo-data:/data
+    expose:
+      - "8000"
+    networks:
+      - corvo
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/surreal", "is-ready", "--endpoint", "ws://127.0.0.1:8000"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
+
+  corvod:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: corvo:local
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    depends_on:
+      surrealdb:
+        condition: service_started
+    environment:
+      CORVO_LISTEN_ADDR: "0.0.0.0:8080"
+      CORVO_SURREAL_URL: "ws://surrealdb:8000"
+      CORVO_SURREAL_USERNAME: "root"
+      CORVO_SURREAL_PASSWORD: "${CORVO_SURREAL_PASSWORD:?set CORVO_SURREAL_PASSWORD}"
+      CORVO_SURREAL_NAMESPACE: "corvo"
+      CORVO_SURREAL_DATABASE: "corvo"
+      CORVO_POOL_SIZE: "8"
+      CORVO_BOOTSTRAP_TOKEN: "${CORVO_BOOTSTRAP_TOKEN:?set CORVO_BOOTSTRAP_TOKEN}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - corvo
+
+networks:
+  corvo:
+    driver: bridge
+
+volumes:
+  corvo-data:

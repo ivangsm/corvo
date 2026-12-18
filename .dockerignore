@@ -1,0 +1,14 @@
+.git
+.gitignore
+docs
+web/node_modules
+web/.vite
+internal/webui/dist
+corvo
+corvod
+corvo-mcp
+*.test
+*.out
+coverage.*
+*.log
+.DS_Store
