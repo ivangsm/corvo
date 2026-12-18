@@ -196,7 +196,6 @@ func TestAuditOutboxContextBundleUsageExit2WithoutRequest(t *testing.T) {
 		{"context-bundle", "--project", "prj_1", "--max-memory-snippets", "-1"},
 		{"context-bundle", "--project", "prj_1", "--budget-tokens", "abc"},
 		{"audit"},
-		{"audit", "--help"},
 		{"audit", "bogus"},
 		{"audit", "list"},
 		{"audit", "list", "--project", "prj_1", "--limit", "0"},

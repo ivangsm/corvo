@@ -19,7 +19,7 @@ Checks API readiness (GET /readyz). Requires no token.
 `
 	bootstrapUsage = `Usage: corvo bootstrap --organization NAME --owner NAME --email EMAIL
 
-Bootstraps the first organization and owner. Uses CORVO_BOOTSTRAP_TOKEN.
+Provisions an organization and owner (can create additional organizations when CORVO_BOOTSTRAP_TOKEN is set).
 `
 	meUsage = `Usage: corvo me
 
@@ -389,5 +389,8 @@ func (r *runner) cmdTokensRevoke(args []string) error {
 	if err != nil {
 		return err
 	}
-	return cl.RevokeToken(r.ctx, *tokenID)
+	if err := cl.RevokeToken(r.ctx, *tokenID); err != nil {
+		return err
+	}
+	return r.writeJSON(map[string]any{"revoked": true, "token_id": *tokenID})
 }

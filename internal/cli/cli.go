@@ -64,6 +64,14 @@ Environment:
   CORVO_BOOTSTRAP_TOKEN  Bootstrap token used only by the bootstrap command
 `
 
+type helpRequest struct {
+	usage string
+}
+
+func (e *helpRequest) Error() string {
+	return "help requested"
+}
+
 type usageError struct {
 	msg   string
 	usage string
@@ -97,8 +105,9 @@ type runner struct {
 }
 
 // Run executes the corvo CLI with the given arguments and returns the process
-// exit code: 0 on success, 1 for API or runtime errors, and 2 for usage or
-// configuration errors (including help output and missing/blank tokens).
+// exit code: 0 on success (including explicit help output), 1 for API or
+// runtime errors, and 2 for usage or configuration errors (including
+// missing/blank tokens).
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
 	if ctx == nil {
 		ctx = context.Background()
@@ -124,6 +133,16 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	err := r.dispatch(args)
 	if err == nil {
+		return ExitOK
+	}
+	var hr *helpRequest
+	if errors.As(err, &hr) {
+		if hr.usage != "" {
+			fmt.Fprint(r.stdout, hr.usage)
+			if !strings.HasSuffix(hr.usage, "\n") {
+				fmt.Fprintln(r.stdout)
+			}
+		}
 		return ExitOK
 	}
 	var ue *usageError
@@ -156,7 +175,7 @@ func (r *runner) dispatch(args []string) error {
 	}
 	cmd := args[0]
 	if cmd == "-h" || cmd == "--help" || cmd == "help" {
-		return &usageError{usage: rootUsage}
+		return &helpRequest{usage: rootUsage}
 	}
 	rest := args[1:]
 	switch cmd {
@@ -223,7 +242,7 @@ func parseFlags(fs *flag.FlagSet, args []string, usage string) error {
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return &usageError{usage: usage}
+			return &helpRequest{usage: usage}
 		}
 		return &usageError{msg: err.Error(), usage: usage}
 	}
@@ -415,7 +434,7 @@ func (r *runner) subcommand(group string, args []string, usage string) (string, 
 	}
 	sub := args[0]
 	if sub == "-h" || sub == "--help" || sub == "help" {
-		return "", nil, &usageError{usage: usage}
+		return "", nil, &helpRequest{usage: usage}
 	}
 	return sub, args[1:], nil
 }

@@ -422,7 +422,10 @@ func (r *runner) cmdGraphUnlink(args []string) error {
 	if err != nil {
 		return err
 	}
-	return cl.RetireEdge(r.ctx, *project, *edgeID)
+	if err := cl.RetireEdge(r.ctx, *project, *edgeID); err != nil {
+		return err
+	}
+	return r.writeJSON(map[string]any{"unlinked": true, "project_id": *project, "edge_id": *edgeID})
 }
 
 func validateSearchMode(usage, mode string) error {

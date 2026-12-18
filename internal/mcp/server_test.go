@@ -450,6 +450,10 @@ func TestToolsListCatalog(t *testing.T) {
 	if !reflect.DeepEqual(feedbackOutcome, []any{"accepted", "rejected", "corrected"}) {
 		t.Fatalf("feedback outcome enum = %v", feedbackOutcome)
 	}
+	captureSource := byName["corvo_capture"]["inputSchema"].(map[string]any)["properties"].(map[string]any)["source"].(map[string]any)["enum"]
+	if !reflect.DeepEqual(captureSource, []any{"manual", "automatic", "mcp", "cli", "hook", "task", "session"}) {
+		t.Fatalf("capture source enum = %v", captureSource)
+	}
 	evidence := byName["corvo_task_handoff"]["inputSchema"].(map[string]any)["properties"].(map[string]any)["evidence"].(map[string]any)
 	if evidence["type"] != "array" || fmt.Sprint(evidence["minItems"]) != "1" {
 		t.Fatalf("handoff evidence schema = %#v", evidence)
@@ -948,6 +952,7 @@ func TestToolsCallValidationErrors(t *testing.T) {
 		{name: "unknown_tool", method: "tools/call", params: callParams("corvo_unknown", map[string]any{})},
 		{name: "unknown_argument", method: "tools/call", params: callParams("corvo_task_list", map[string]any{"project_id": "prj_1", "extra": true})},
 		{name: "invalid_feedback_outcome", method: "tools/call", params: callParams("corvo_feedback", map[string]any{"project_id": "prj_1", "target_type": "memory", "target_id": "mem_1", "outcome": "maybe", "note": "n"})},
+		{name: "invalid_capture_source", method: "tools/call", params: callParams("corvo_capture", map[string]any{"project_id": "prj_1", "source": "agent", "kind": "observation", "summary": "s", "content": "c"})},
 		{name: "invalid_search_mode", method: "tools/call", params: callParams("corvo_search", map[string]any{"project_id": "prj_1", "query": "q", "mode": "fuzzy"})},
 		{name: "handoff_missing_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s"})},
 		{name: "handoff_empty_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s", "evidence": []any{}})},

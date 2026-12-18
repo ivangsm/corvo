@@ -85,7 +85,7 @@ func TestCommandsAcrossDomains(t *testing.T) {
 		wantQuery  url.Values
 		wantBody   any // nil means expect no request body
 		wantAuth   string
-		noOutput   bool
+		wantStdout any
 		respStatus int
 		respBody   string
 	}
@@ -179,7 +179,8 @@ func TestCommandsAcrossDomains(t *testing.T) {
 			name:       "tokens revoke",
 			args:       []string{"tokens", "revoke", "--token-id", "tok_1"},
 			wantMethod: http.MethodDelete, wantPath: "/v1/tokens/tok_1",
-			respStatus: http.StatusNoContent, noOutput: true,
+			respStatus: http.StatusNoContent,
+			wantStdout: map[string]any{"revoked": true, "token_id": "tok_1"},
 		},
 		{
 			name: "memories put",
@@ -277,7 +278,8 @@ func TestCommandsAcrossDomains(t *testing.T) {
 			name:       "graph unlink",
 			args:       []string{"graph", "unlink", "--project", "prj_1", "--edge-id", "edg_1"},
 			wantMethod: http.MethodDelete, wantPath: "/v1/projects/prj_1/graph/edges/edg_1",
-			respStatus: http.StatusNoContent, noOutput: true,
+			respStatus: http.StatusNoContent,
+			wantStdout: map[string]any{"unlinked": true, "project_id": "prj_1", "edge_id": "edg_1"},
 		},
 		{
 			name:       "search",
@@ -638,15 +640,12 @@ func TestCommandsAcrossDomains(t *testing.T) {
 			if strings.Contains(res.stdout+res.stderr, normalTokenSecret) || strings.Contains(res.stdout+res.stderr, bootTokenSecret) {
 				t.Fatalf("configured token leaked into output: stdout=%q stderr=%q", res.stdout, res.stderr)
 			}
-			if tc.noOutput {
-				if res.stdout != "" {
-					t.Fatalf("stdout = %q, want empty for no-content response", res.stdout)
-				}
-			} else {
-				var decoded any
-				if err := json.Unmarshal([]byte(res.stdout), &decoded); err != nil {
-					t.Fatalf("stdout is not valid JSON: %v; stdout=%q", err, res.stdout)
-				}
+			var decoded any
+			if err := json.Unmarshal([]byte(res.stdout), &decoded); err != nil {
+				t.Fatalf("stdout is not valid JSON: %v; stdout=%q", err, res.stdout)
+			}
+			if tc.wantStdout != nil {
+				assertJSONEqual(t, []byte(res.stdout), tc.wantStdout)
 			}
 
 			var req recordedRequest
@@ -693,16 +692,49 @@ func TestCommandsAcrossDomains(t *testing.T) {
 	}
 }
 
-func TestHelpAndUsageExit2(t *testing.T) {
+func TestHelpExit0(t *testing.T) {
 	srv, called := newUncalledServer(t)
 	cases := [][]string{
-		nil,
 		{"--help"},
 		{"-h"},
 		{"help"},
+		{"memories", "--help"},
+		{"memories", "-h"},
+		{"memories", "help"},
+		{"health", "--help"},
+		{"audit", "--help"},
+		{"memories", "put", "-h"},
+	}
+	env := map[string]string{
+		"CORVO_URL":   srv.URL,
+		"CORVO_TOKEN": normalTokenSecret,
+	}
+	for _, args := range cases {
+		res := runCLI(t, args, "", env)
+		if res.code != ExitOK {
+			t.Fatalf("args %v exit code = %d, want %d; stderr=%q", args, res.code, ExitOK, res.stderr)
+		}
+		if res.stderr != "" {
+			t.Fatalf("args %v produced stderr %q, want empty", args, res.stderr)
+		}
+		if !strings.Contains(res.stdout, "Usage:") {
+			t.Fatalf("args %v stdout = %q, want usage text", args, res.stdout)
+		}
+		if strings.Contains(res.stdout+res.stderr, normalTokenSecret) {
+			t.Fatalf("args %v leaked configured token", args)
+		}
+	}
+	if called.Load() {
+		t.Fatalf("help requests must not contact the API")
+	}
+}
+
+func TestUsageErrorsExit2(t *testing.T) {
+	srv, called := newUncalledServer(t)
+	cases := [][]string{
+		nil,
 		{"bogus"},
 		{"memories"},
-		{"memories", "--help"},
 		{"memories", "bogus"},
 		{"health", "--bogus"},
 		{"projects", "create", "--workspace", "wsp_1"},

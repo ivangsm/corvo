@@ -220,7 +220,7 @@ func buildTools() []toolSpec {
 			"Record a structured, redacted capture observation for a project.",
 			map[string]any{
 				"project_id": stringProp("Project ID."),
-				"source":     stringProp("Capture source."),
+				"source":     enumProp("Capture source.", "manual", "automatic", "mcp", "cli", "hook", "task", "session"),
 				"kind":       stringProp("Capture kind."),
 				"summary":    stringProp("Short capture summary."),
 				"content":    stringProp("Capture content."),
@@ -581,6 +581,9 @@ func toolCapture(ctx context.Context, c *client.Client, a *argReader) (any, erro
 	}
 	source, err := a.requireString("source")
 	if err != nil {
+		return nil, err
+	}
+	if err := requireEnum("source", source, "manual", "automatic", "mcp", "cli", "hook", "task", "session"); err != nil {
 		return nil, err
 	}
 	kind, err := a.requireString("kind")
