@@ -111,7 +111,8 @@ func TestPanelListEndpoints(t *testing.T) {
 			t.Fatalf("X-Request-ID = %q", rec.Header().Get("X-Request-ID"))
 		}
 		list := decodeBodyAt[struct {
-			Principals []identity.Principal `json:"principals"`
+			Principals    []identity.Principal    `json:"principals"`
+			AgentProfiles []identity.AgentProfile `json:"agent_profiles"`
 		}](t, rec, http.StatusOK)
 		if list.Principals == nil || len(list.Principals) != 3 {
 			t.Fatalf("principals = %#v", list.Principals)
@@ -126,12 +127,23 @@ func TestPanelListEndpoints(t *testing.T) {
 		if seen[fx.Owner.ID] != "human" || seen[humanPrincipal.ID] != "human" || seen[agentPrincipal.ID] != "agent" {
 			t.Fatalf("principals = %+v", list.Principals)
 		}
+		if list.AgentProfiles == nil || len(list.AgentProfiles) != 1 {
+			t.Fatalf("agent_profiles = %#v", list.AgentProfiles)
+		}
+		ap := list.AgentProfiles[0]
+		if ap.OrgID != fx.Org.ID || ap.PrincipalID != agentPrincipal.ID || ap.Provider != "test" || ap.Model != "test-model" {
+			t.Fatalf("agent_profile = %+v", ap)
+		}
 
 		beta := decodeBodyAt[struct {
-			Principals []identity.Principal `json:"principals"`
+			Principals    []identity.Principal    `json:"principals"`
+			AgentProfiles []identity.AgentProfile `json:"agent_profiles"`
 		}](t, env.doWithToken(http.MethodGet, "/v1/principals", fxB.Token, nil), http.StatusOK)
 		if len(beta.Principals) != 1 || beta.Principals[0].ID != fxB.Owner.ID {
 			t.Fatalf("org2 principals = %+v", beta.Principals)
+		}
+		if beta.AgentProfiles == nil || len(beta.AgentProfiles) != 0 {
+			t.Fatalf("org2 agent_profiles = %#v, want empty non-nil slice", beta.AgentProfiles)
 		}
 	})
 

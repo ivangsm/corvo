@@ -17,7 +17,8 @@ type listWorkspacesResponse struct {
 }
 
 type listPrincipalsResponse struct {
-	Principals []identity.Principal `json:"principals"`
+	Principals    []identity.Principal    `json:"principals"`
+	AgentProfiles []identity.AgentProfile `json:"agent_profiles"`
 }
 
 type listTokensResponse struct {
@@ -95,7 +96,18 @@ func (s *server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
 	if principals == nil {
 		principals = []identity.Principal{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listPrincipalsResponse{Principals: principals})
+	agentProfiles, err := s.identity.ListAgentProfiles(r.Context(), ac.actor, ac.actor.OrgID)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	if agentProfiles == nil {
+		agentProfiles = []identity.AgentProfile{}
+	}
+	httpapi.WriteJSON(w, http.StatusOK, listPrincipalsResponse{
+		Principals:    principals,
+		AgentProfiles: agentProfiles,
+	})
 }
 
 func (s *server) handleListTokens(w http.ResponseWriter, r *http.Request) {

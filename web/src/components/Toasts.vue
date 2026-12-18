@@ -16,7 +16,7 @@ const styles: Record<ToastKind, { border: string; iconColor: string; icon: strin
 
 <template>
   <div
-    class="pointer-events-none fixed top-14 right-4 z-[200] flex w-[380px] max-w-[calc(100vw-2rem)] flex-col gap-2"
+    class="pointer-events-none fixed bottom-4 right-4 sm:top-14 sm:bottom-auto z-[65] flex w-[380px] max-w-[calc(100vw-2rem)] flex-col gap-2"
     aria-live="polite"
     aria-atomic="false"
   >

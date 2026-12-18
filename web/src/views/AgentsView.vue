@@ -706,7 +706,7 @@ const issuedPrincipalName = computed(() => (issued.value ? principalNameById(iss
           <div class="flex items-stretch gap-2">
             <code
               id="issued-token-value"
-              class="min-w-0 flex-1 rounded-lg border border-ink-600 bg-ink-950 px-3 py-2.5 font-mono text-[12.5px] break-all text-emerald-300 select-all"
+              class="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-lg border border-ink-600 bg-ink-950 px-3 py-2.5 font-mono text-[12.5px] text-emerald-300 select-all"
             >{{ issued.plain }}</code>
             <button type="button" class="btn btn-primary shrink-0 self-stretch" @click="copyIssued">
               <Icon :name="copied ? 'check' : 'copy'" :size="15" />
