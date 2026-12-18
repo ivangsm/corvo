@@ -16,8 +16,14 @@ import (
 	"github.com/ivangsm/corvo/internal/api"
 	"github.com/ivangsm/corvo/internal/config"
 	"github.com/ivangsm/corvo/internal/events"
+	"github.com/ivangsm/corvo/internal/governance"
 	"github.com/ivangsm/corvo/internal/identity"
+	"github.com/ivangsm/corvo/internal/instructions"
+	"github.com/ivangsm/corvo/internal/learning"
+	"github.com/ivangsm/corvo/internal/memory"
+	"github.com/ivangsm/corvo/internal/retrieval"
 	"github.com/ivangsm/corvo/internal/store"
+	"github.com/ivangsm/corvo/internal/work"
 )
 
 const (
@@ -73,9 +79,21 @@ func run() error {
 	}
 
 	writer := events.NewWriter()
-	svc := identity.New(st, writer)
+	identitySvc := identity.New(st, writer)
+	memorySvc := memory.New(st, writer)
+	retrievalSvc := retrieval.New(st, writer, nil)
+	workSvc := work.New(st, writer)
+	instructionsSvc := instructions.New(st, writer)
+	governanceSvc := governance.New(st, writer)
+	learningSvc := learning.New(st, writer)
 	handler := api.New(api.Options{
-		Identity:       svc,
+		Identity:       identitySvc,
+		Memory:         memorySvc,
+		Retrieval:      retrievalSvc,
+		Work:           workSvc,
+		Instructions:   instructionsSvc,
+		Governance:     governanceSvc,
+		Learning:       learningSvc,
 		BootstrapToken: cfg.BootstrapToken,
 		Logger:         logger,
 		Pinger:         st,

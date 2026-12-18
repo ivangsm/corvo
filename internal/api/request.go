@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
@@ -42,6 +44,37 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
+// decodeOptionalJSONBody strictly decodes a single JSON value from r.Body into
+// dst, treating a nil or empty body as an absent value. Non-empty bodies obey
+// the same 1 MiB cap, unknown-field rejection, and trailing-data rules as
+// decodeJSONBody.
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	limited := http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return decodeJSONError(err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return decodeJSONError(err)
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return apperr.Invalid("request body must contain a single JSON object with no trailing data")
+		}
+		return decodeJSONError(err)
+	}
+	return nil
+}
+
 func decodeJSONError(err error) error {
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {
@@ -51,6 +84,44 @@ func decodeJSONError(err error) error {
 		return apperr.Invalid("request body must contain a JSON object")
 	}
 	return apperr.Invalid("invalid request body: " + err.Error())
+}
+
+// parseOptionalTimestamp parses an optional RFC3339 timestamp field. A nil
+// pointer means the field was omitted; a provided empty or malformed value is
+// an invalid-argument error.
+func parseOptionalTimestamp(field string, raw *string) (*time.Time, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(*raw) == "" {
+		return nil, apperr.Invalid(field + " must not be empty")
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, *raw)
+	if err != nil {
+		return nil, apperr.Invalid(field + " must be an RFC3339 timestamp")
+	}
+	return &parsed, nil
+}
+
+// parseLeaseTTLSeconds converts a positive seconds count to a duration within
+// the work service's 24h maximum.
+func parseLeaseTTLSeconds(field string, seconds int) (time.Duration, error) {
+	if seconds <= 0 {
+		return 0, apperr.Invalid(field + " must be positive")
+	}
+	if seconds > int((24*time.Hour)/time.Second) {
+		return 0, apperr.Invalid(field + " must be at most 24h")
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+func requireAuthContext(w http.ResponseWriter, r *http.Request) (authContext, bool) {
+	ac, ok := authFromContext(r.Context())
+	if !ok {
+		httpapi.WriteError(w, r, apperr.Unauthenticated("missing authenticated principal"))
+		return authContext{}, false
+	}
+	return ac, true
 }
 
 // bearerToken extracts a token from the single Authorization header. The

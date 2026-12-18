@@ -1,0 +1,468 @@
+package api
+
+import (
+	"net/http"
+
+	"github.com/ivangsm/corvo/internal/apperr"
+	"github.com/ivangsm/corvo/internal/httpapi"
+	"github.com/ivangsm/corvo/internal/work"
+)
+
+type upsertWorkflowRequest struct {
+	Name       string                  `json:"name"`
+	Definition work.WorkflowDefinition `json:"definition"`
+}
+
+type createTaskRequest struct {
+	Title               string  `json:"title"`
+	Description         string  `json:"description,omitempty"`
+	Priority            int     `json:"priority,omitempty"`
+	ParentTaskID        string  `json:"parent_task_id,omitempty"`
+	AssigneePrincipalID string  `json:"assignee_principal_id,omitempty"`
+	DueAt               *string `json:"due_at,omitempty"`
+}
+
+type listTasksResponse struct {
+	Tasks []work.Task `json:"tasks"`
+}
+
+type claimTaskRequest struct {
+	TaskID          string `json:"task_id,omitempty"`
+	LeaseTTLSeconds int    `json:"lease_ttl_seconds"`
+}
+
+type renewLeaseRequest struct {
+	LeaseID    string `json:"lease_id"`
+	TTLSeconds int    `json:"ttl_seconds"`
+}
+
+type transitionTaskRequest struct {
+	ToStatus  string `json:"to_status"`
+	LeaseID   string `json:"lease_id,omitempty"`
+	Rationale string `json:"rationale,omitempty"`
+}
+
+type recordHandoffRequest struct {
+	LeaseID  string   `json:"lease_id"`
+	Outcome  string   `json:"outcome"`
+	Summary  string   `json:"summary"`
+	Evidence []string `json:"evidence"`
+	Complete bool     `json:"complete,omitempty"`
+	ToStatus string   `json:"to_status,omitempty"`
+}
+
+type addTimeEntryRequest struct {
+	TaskID          string  `json:"task_id,omitempty"`
+	DurationSeconds int     `json:"duration_seconds"`
+	StartedAt       *string `json:"started_at,omitempty"`
+	Notes           string  `json:"notes,omitempty"`
+}
+
+type timerRequest struct {
+	TaskID string `json:"task_id,omitempty"`
+	Notes  string `json:"notes,omitempty"`
+}
+
+func (s *server) handleUpsertWorkflow(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req upsertWorkflowRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	workflow, err := s.work.CreateOrUpdateWorkflow(r.Context(), ac.actor, ac.meta,
+		ac.actor.OrgID, project.WorkspaceID, project.ID, req.Name, req.Definition)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, workflow)
+}
+
+func (s *server) handleGetWorkflow(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	workflow, err := s.work.GetWorkflow(r.Context(), ac.actor, ac.actor.OrgID, project.ID)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, workflow)
+}
+
+func (s *server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req createTaskRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	dueAt, err := parseOptionalTimestamp("due_at", req.DueAt)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	task, err := s.work.CreateTask(r.Context(), ac.actor, ac.meta, work.CreateTaskInput{
+		OrgID:               ac.actor.OrgID,
+		WorkspaceID:         project.WorkspaceID,
+		ProjectID:           project.ID,
+		Title:               req.Title,
+		Description:         req.Description,
+		Priority:            req.Priority,
+		ParentTaskID:        req.ParentTaskID,
+		AssigneePrincipalID: req.AssigneePrincipalID,
+		DueAt:               dueAt,
+	})
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusCreated, task)
+}
+
+func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	query := r.URL.Query()
+	tasks, err := s.work.ListTasks(r.Context(), ac.actor, ac.actor.OrgID, project.ID, work.TaskFilter{
+		Status:              query.Get("status"),
+		AssigneePrincipalID: query.Get("assignee_principal_id"),
+		ParentTaskID:        query.Get("parent_task_id"),
+	})
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	if tasks == nil {
+		tasks = []work.Task{}
+	}
+	httpapi.WriteJSON(w, http.StatusOK, listTasksResponse{Tasks: tasks})
+}
+
+func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	task, err := s.work.GetTask(r.Context(), ac.actor, ac.actor.OrgID, project.ID, r.PathValue("task_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, task)
+}
+
+func (s *server) handleClaimTask(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req claimTaskRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	ttl, err := parseLeaseTTLSeconds("lease_ttl_seconds", req.LeaseTTLSeconds)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	task, err := s.work.ClaimTask(r.Context(), ac.actor, ac.meta, work.ClaimInput{
+		OrgID:       ac.actor.OrgID,
+		WorkspaceID: project.WorkspaceID,
+		ProjectID:   project.ID,
+		TaskID:      req.TaskID,
+		LeaseTTL:    ttl,
+	})
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, task)
+}
+
+func (s *server) handleRenewLease(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req renewLeaseRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	ttl, err := parseLeaseTTLSeconds("ttl_seconds", req.TTLSeconds)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	task, err := s.work.RenewLease(r.Context(), ac.actor, ac.meta, ac.actor.OrgID,
+		project.ID, r.PathValue("task_id"), req.LeaseID, ttl)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, task)
+}
+
+func (s *server) handleTransitionTask(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req transitionTaskRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	task, err := s.work.TransitionTask(r.Context(), ac.actor, ac.meta, ac.actor.OrgID,
+		project.ID, r.PathValue("task_id"), req.ToStatus, req.LeaseID, req.Rationale)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, task)
+}
+
+func (s *server) handleRecordHandoff(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req recordHandoffRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	handoff, err := s.work.RecordHandoff(r.Context(), ac.actor, ac.meta, work.HandoffInput{
+		OrgID:       ac.actor.OrgID,
+		WorkspaceID: project.WorkspaceID,
+		ProjectID:   project.ID,
+		TaskID:      r.PathValue("task_id"),
+		LeaseID:     req.LeaseID,
+		Outcome:     req.Outcome,
+		Summary:     req.Summary,
+		Evidence:    req.Evidence,
+		Complete:    req.Complete,
+		ToStatus:    req.ToStatus,
+	})
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusCreated, handoff)
+}
+
+func (s *server) handleAddTimeEntry(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req addTimeEntryRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	startedAt, err := parseOptionalTimestamp("started_at", req.StartedAt)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	entry, err := s.work.AddTimeEntry(r.Context(), ac.actor, ac.meta, work.TimeEntryInput{
+		OrgID:           ac.actor.OrgID,
+		WorkspaceID:     project.WorkspaceID,
+		ProjectID:       project.ID,
+		TaskID:          req.TaskID,
+		DurationSeconds: req.DurationSeconds,
+		StartedAt:       startedAt,
+		Notes:           req.Notes,
+	})
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusCreated, entry)
+}
+
+func (s *server) handleStartTimer(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req timerRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	entry, err := s.work.StartTimer(r.Context(), ac.actor, ac.meta, work.TimerInput{
+		OrgID:       ac.actor.OrgID,
+		WorkspaceID: project.WorkspaceID,
+		ProjectID:   project.ID,
+		TaskID:      req.TaskID,
+		Notes:       req.Notes,
+	})
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusCreated, entry)
+}
+
+func (s *server) handleStopTimer(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req struct{}
+	if err := decodeOptionalJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	entry, err := s.work.StopTimer(r.Context(), ac.actor, ac.meta, ac.actor.OrgID,
+		project.ID, r.PathValue("entry_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, entry)
+}
+
+func (s *server) handleProjectStats(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	stats, err := s.work.ProjectStats(r.Context(), ac.actor, ac.actor.OrgID, project.ID)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, stats)
+}

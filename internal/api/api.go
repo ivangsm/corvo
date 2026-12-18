@@ -1,5 +1,5 @@
 // Package api implements Corvo's versioned HTTP API on top of the shared
-// httpapi foundation and the identity domain service.
+// httpapi foundation and the domain services.
 package api
 
 import (
@@ -9,8 +9,14 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ivangsm/corvo/internal/governance"
 	"github.com/ivangsm/corvo/internal/httpapi"
 	"github.com/ivangsm/corvo/internal/identity"
+	"github.com/ivangsm/corvo/internal/instructions"
+	"github.com/ivangsm/corvo/internal/learning"
+	"github.com/ivangsm/corvo/internal/memory"
+	"github.com/ivangsm/corvo/internal/retrieval"
+	"github.com/ivangsm/corvo/internal/work"
 )
 
 // Options configures the Corvo API handler.
@@ -18,6 +24,24 @@ type Options struct {
 	// Identity is the identity domain service backing the API. A nil service
 	// fails closed with 503 on identity-backed routes.
 	Identity *identity.Service
+	// Memory is the versioned memory and evidence graph service. A nil service
+	// fails closed with 503 on its routes.
+	Memory *memory.Service
+	// Retrieval is the indexing, search, and context pack service. A nil
+	// service fails closed with 503 on its routes.
+	Retrieval *retrieval.Service
+	// Work is the workflow, task, handoff, time, and stats service. A nil
+	// service fails closed with 503 on its routes.
+	Work *work.Service
+	// Instructions is the prioritized instructions service. A nil service
+	// fails closed with 503 on its routes.
+	Instructions *instructions.Service
+	// Governance is the conflict and confirmation service. A nil service fails
+	// closed with 503 on its routes.
+	Governance *governance.Service
+	// Learning is the capture, feedback, mistake, and lesson service. A nil
+	// service fails closed with 503 on its routes.
+	Learning *learning.Service
 	// BootstrapToken is the shared secret that authorizes POST /v1/bootstrap.
 	// An empty value disables bootstrap (503) rather than bypassing auth.
 	BootstrapToken string
@@ -31,15 +55,27 @@ type Options struct {
 
 type server struct {
 	identity            *identity.Service
+	memory              *memory.Service
+	retrieval           *retrieval.Service
+	work                *work.Service
+	instructions        *instructions.Service
+	governance          *governance.Service
+	learning            *learning.Service
 	bootstrapDigest     [sha256.Size]byte
 	bootstrapConfigured bool
 }
 
-// New returns the Corvo HTTP API handler with health/readiness and identity
+// New returns the Corvo HTTP API handler with health/readiness and all domain
 // routes mounted.
 func New(opts Options) http.Handler {
 	s := &server{
 		identity:            opts.Identity,
+		memory:              opts.Memory,
+		retrieval:           opts.Retrieval,
+		work:                opts.Work,
+		instructions:        opts.Instructions,
+		governance:          opts.Governance,
+		learning:            opts.Learning,
 		bootstrapDigest:     sha256.Sum256([]byte(opts.BootstrapToken)),
 		bootstrapConfigured: opts.BootstrapToken != "",
 	}
@@ -60,6 +96,61 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/principals", s.authenticated(s.handleCreatePrincipal))
 	mux.HandleFunc("POST /v1/principals/{principal_id}/tokens", s.authenticated(s.handleIssueToken))
 	mux.HandleFunc("DELETE /v1/tokens/{token_id}", s.authenticated(s.handleRevokeToken))
+
+	// Memory, graph, retrieval.
+	mux.HandleFunc("POST /v1/projects/{project_id}/memories", s.authenticated(s.handleStoreMemory))
+	mux.HandleFunc("GET /v1/projects/{project_id}/memories", s.authenticated(s.handleListMemories))
+	mux.HandleFunc("GET /v1/projects/{project_id}/memories/by-key", s.authenticated(s.handleGetMemory))
+	mux.HandleFunc("GET /v1/projects/{project_id}/memories/history", s.authenticated(s.handleMemoryHistory))
+	mux.HandleFunc("POST /v1/projects/{project_id}/memories/archive", s.authenticated(s.handleArchiveMemory))
+	mux.HandleFunc("POST /v1/projects/{project_id}/memories/restore", s.authenticated(s.handleRestoreMemory))
+	mux.HandleFunc("POST /v1/projects/{project_id}/memories/index", s.authenticated(s.handleIndexMemory))
+	mux.HandleFunc("POST /v1/projects/{project_id}/graph/edges", s.authenticated(s.handleLinkEdge))
+	mux.HandleFunc("DELETE /v1/projects/{project_id}/graph/edges/{edge_id}", s.authenticated(s.handleRetireEdge))
+	mux.HandleFunc("GET /v1/projects/{project_id}/graph/traverse", s.authenticated(s.handleTraverseGraph))
+	mux.HandleFunc("POST /v1/projects/{project_id}/search", s.authenticated(s.handleSearch))
+	mux.HandleFunc("POST /v1/projects/{project_id}/context", s.authenticated(s.handleContextPack))
+
+	// Work.
+	mux.HandleFunc("PUT /v1/projects/{project_id}/workflow", s.authenticated(s.handleUpsertWorkflow))
+	mux.HandleFunc("GET /v1/projects/{project_id}/workflow", s.authenticated(s.handleGetWorkflow))
+	mux.HandleFunc("POST /v1/projects/{project_id}/tasks", s.authenticated(s.handleCreateTask))
+	mux.HandleFunc("GET /v1/projects/{project_id}/tasks", s.authenticated(s.handleListTasks))
+	mux.HandleFunc("GET /v1/projects/{project_id}/tasks/{task_id}", s.authenticated(s.handleGetTask))
+	mux.HandleFunc("POST /v1/projects/{project_id}/tasks/claim", s.authenticated(s.handleClaimTask))
+	mux.HandleFunc("POST /v1/projects/{project_id}/tasks/{task_id}/lease/renew", s.authenticated(s.handleRenewLease))
+	mux.HandleFunc("POST /v1/projects/{project_id}/tasks/{task_id}/transition", s.authenticated(s.handleTransitionTask))
+	mux.HandleFunc("POST /v1/projects/{project_id}/tasks/{task_id}/handoffs", s.authenticated(s.handleRecordHandoff))
+	mux.HandleFunc("POST /v1/projects/{project_id}/time-entries", s.authenticated(s.handleAddTimeEntry))
+	mux.HandleFunc("POST /v1/projects/{project_id}/timers/start", s.authenticated(s.handleStartTimer))
+	mux.HandleFunc("POST /v1/projects/{project_id}/timers/{entry_id}/stop", s.authenticated(s.handleStopTimer))
+	mux.HandleFunc("GET /v1/projects/{project_id}/stats", s.authenticated(s.handleProjectStats))
+
+	// Instructions.
+	mux.HandleFunc("POST /v1/instructions", s.authenticated(s.handleCreateInstruction))
+	mux.HandleFunc("PUT /v1/instructions/{instruction_id}", s.authenticated(s.handleUpdateInstruction))
+	mux.HandleFunc("GET /v1/instructions/effective", s.authenticated(s.handleListEffectiveInstructions))
+	mux.HandleFunc("POST /v1/instructions/{instruction_id}/ack", s.authenticated(s.handleAcknowledgeInstruction))
+
+	// Governance.
+	mux.HandleFunc("POST /v1/conflicts", s.authenticated(s.handleOpenConflict))
+	mux.HandleFunc("POST /v1/conflicts/{conflict_id}/resolve", s.authenticated(s.handleResolveConflict))
+	mux.HandleFunc("GET /v1/conflicts", s.authenticated(s.handleListPendingConflicts))
+	mux.HandleFunc("POST /v1/confirmations", s.authenticated(s.handleRequestConfirmation))
+	mux.HandleFunc("POST /v1/confirmations/{confirmation_id}/decision", s.authenticated(s.handleDecideConfirmation))
+	mux.HandleFunc("POST /v1/confirmations/{confirmation_id}/review", s.authenticated(s.handleReviewConfirmation))
+	mux.HandleFunc("GET /v1/confirmations/review-queue", s.authenticated(s.handleListReviewQueue))
+
+	// Learning.
+	mux.HandleFunc("POST /v1/projects/{project_id}/captures", s.authenticated(s.handleRecordCapture))
+	mux.HandleFunc("GET /v1/projects/{project_id}/captures", s.authenticated(s.handleListCaptureEvents))
+	mux.HandleFunc("POST /v1/projects/{project_id}/feedback", s.authenticated(s.handleRecordFeedback))
+	mux.HandleFunc("POST /v1/projects/{project_id}/mistakes", s.authenticated(s.handleRecordMistake))
+	mux.HandleFunc("PATCH /v1/mistakes/{mistake_id}/status", s.authenticated(s.handleUpdateMistakeStatus))
+	mux.HandleFunc("POST /v1/projects/{project_id}/lessons", s.authenticated(s.handleProposeLesson))
+	mux.HandleFunc("POST /v1/lessons/{lesson_id}/review", s.authenticated(s.handleReviewLesson))
+	mux.HandleFunc("GET /v1/lessons/active", s.authenticated(s.handleListActiveLessons))
+	mux.HandleFunc("POST /v1/lessons/{lesson_id}/retire", s.authenticated(s.handleRetireLesson))
 }
 
 func (s *server) verifyBootstrapToken(provided string) bool {

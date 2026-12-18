@@ -18,8 +18,14 @@ import (
 
 	"github.com/ivangsm/corvo/internal/api"
 	"github.com/ivangsm/corvo/internal/events"
+	"github.com/ivangsm/corvo/internal/governance"
 	"github.com/ivangsm/corvo/internal/identity"
+	"github.com/ivangsm/corvo/internal/instructions"
+	"github.com/ivangsm/corvo/internal/learning"
+	"github.com/ivangsm/corvo/internal/memory"
+	"github.com/ivangsm/corvo/internal/retrieval"
 	"github.com/ivangsm/corvo/internal/store"
+	"github.com/ivangsm/corvo/internal/work"
 )
 
 const (
@@ -113,8 +119,15 @@ func newTestEnv(t *testing.T, configure func(*api.Options)) *testEnv {
 
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	writer := events.NewWriter()
 	opts := api.Options{
-		Identity:       identity.New(st, events.NewWriter()),
+		Identity:       identity.New(st, writer),
+		Memory:         memory.New(st, writer),
+		Retrieval:      retrieval.New(st, writer, nil),
+		Work:           work.New(st, writer),
+		Instructions:   instructions.New(st, writer),
+		Governance:     governance.New(st, writer),
+		Learning:       learning.New(st, writer),
 		BootstrapToken: defaultBootstrapToken,
 		Logger:         logger,
 		Pinger:         st,
@@ -279,4 +292,107 @@ func containsString(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+type projectFixture struct {
+	Org       identity.Organization
+	Owner     identity.Principal
+	Token     string
+	Workspace identity.Workspace
+	Project   identity.Project
+}
+
+func (e *testEnv) newProjectFixture(orgName string) projectFixture {
+	e.t.Helper()
+	boot, _ := e.bootstrap(orgName, "Owner "+orgName, "owner@"+strings.ToLower(strings.ReplaceAll(orgName, " ", ""))+".example.com")
+	token := boot.Token.Plain
+	wsRec := e.doWithToken(http.MethodPost, "/v1/workspaces", token, map[string]any{"name": orgName + " WS"})
+	if wsRec.Code != http.StatusCreated {
+		e.t.Fatalf("create workspace status = %d; body=%s", wsRec.Code, wsRec.Body.String())
+	}
+	ws := decodeBody[identity.Workspace](e.t, wsRec)
+	projectRec := e.doWithToken(http.MethodPost, "/v1/projects", token, map[string]any{
+		"workspace_id": ws.ID,
+		"name":         orgName + " Project",
+	})
+	if projectRec.Code != http.StatusCreated {
+		e.t.Fatalf("create project status = %d; body=%s", projectRec.Code, projectRec.Body.String())
+	}
+	project := decodeBody[identity.Project](e.t, projectRec)
+	return projectFixture{
+		Org:       boot.Organization,
+		Owner:     boot.Owner,
+		Token:     token,
+		Workspace: ws,
+		Project:   project,
+	}
+}
+
+func (e *testEnv) createHumanToken(ownerToken, displayName string) (identity.Principal, string) {
+	e.t.Helper()
+	rec := e.doWithToken(http.MethodPost, "/v1/principals", ownerToken, map[string]any{
+		"kind":         "human",
+		"display_name": displayName,
+	})
+	if rec.Code != http.StatusCreated {
+		e.t.Fatalf("create human status = %d; body=%s", rec.Code, rec.Body.String())
+	}
+	principal := decodeBody[createPrincipalResponse](e.t, rec).Principal
+	issueRec := e.doWithToken(http.MethodPost, "/v1/principals/"+principal.ID+"/tokens", ownerToken, map[string]any{
+		"label": "test",
+	})
+	if issueRec.Code != http.StatusCreated {
+		e.t.Fatalf("issue token status = %d; body=%s", issueRec.Code, issueRec.Body.String())
+	}
+	issued := decodeBody[identity.IssuedToken](e.t, issueRec)
+	return principal, issued.Plain
+}
+
+func (e *testEnv) queryRows(query string, vars map[string]any) []map[string]any {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := e.store.Query(ctx, query, vars)
+	if err != nil {
+		e.t.Fatalf("query failed: %v", err)
+	}
+	if res == nil || len(*res) == 0 {
+		e.t.Fatalf("query returned no result")
+	}
+	last := (*res)[len(*res)-1]
+	if last.Error != nil {
+		e.t.Fatalf("query statement error: %v", last.Error)
+	}
+	switch rows := last.Result.(type) {
+	case nil:
+		return nil
+	case []any:
+		out := make([]map[string]any, 0, len(rows))
+		for _, item := range rows {
+			row, ok := item.(map[string]any)
+			if !ok {
+				e.t.Fatalf("unexpected row type %T", item)
+			}
+			out = append(out, row)
+		}
+		return out
+	case []map[string]any:
+		return rows
+	default:
+		e.t.Fatalf("unexpected result type %T", last.Result)
+		return nil
+	}
+}
+
+func assertStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if rec.Code != want {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, want, rec.Body.String())
+	}
+}
+
+func decodeBodyAt[T any](t *testing.T, rec *httptest.ResponseRecorder, wantStatus int) T {
+	t.Helper()
+	assertStatus(t, rec, wantStatus)
+	return decodeBody[T](t, rec)
 }
