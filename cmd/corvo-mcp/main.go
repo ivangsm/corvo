@@ -1,0 +1,58 @@
+// Command corvo-mcp runs Corvo's MCP JSON-RPC 2.0 server over stdio.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/ivangsm/corvo/internal/client"
+	"github.com/ivangsm/corvo/internal/mcp"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if code := run(ctx, os.Stdin, os.Stdout, os.Stderr, os.Getenv); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func run(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
+	token := strings.TrimSpace(getenv("CORVO_TOKEN"))
+	if token == "" {
+		fmt.Fprintln(stderr, "corvo-mcp: CORVO_TOKEN is required and must not be blank")
+		return 1
+	}
+	baseURL := strings.TrimSpace(getenv("CORVO_URL"))
+	if baseURL == "" {
+		baseURL = client.DefaultBaseURL
+	}
+	apiClient, err := client.New(client.Config{
+		BaseURL: baseURL,
+		Token:   token,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "corvo-mcp: %v\n", err)
+		return 1
+	}
+	server, err := mcp.New(mcp.Config{
+		Client:  apiClient,
+		Version: mcp.DefaultVersion,
+		Stderr:  stderr,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "corvo-mcp: %v\n", err)
+		return 1
+	}
+	if err := server.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "corvo-mcp: %v\n", err)
+		return 1
+	}
+	return 0
+}

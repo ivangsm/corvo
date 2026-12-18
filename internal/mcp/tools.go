@@ -1,0 +1,922 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/ivangsm/corvo/internal/client"
+	"github.com/ivangsm/corvo/internal/id"
+)
+
+type toolHandler func(ctx context.Context, c *client.Client, a *argReader) (any, error)
+
+type toolSpec struct {
+	Name        string
+	Description string
+	InputSchema map[string]any
+	handler     toolHandler
+	allowed     map[string]bool
+}
+
+func newTool(name, description string, properties map[string]any, required []string, handler toolHandler) toolSpec {
+	allowed := make(map[string]bool, len(properties))
+	for key := range properties {
+		allowed[key] = true
+	}
+	req := make([]string, len(required))
+	copy(req, required)
+	return toolSpec{
+		Name:        name,
+		Description: description,
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"properties":           properties,
+			"required":             req,
+			"additionalProperties": false,
+		},
+		handler: handler,
+		allowed: allowed,
+	}
+}
+
+func stringProp(description string) map[string]any {
+	return map[string]any{"type": "string", "description": description}
+}
+
+func enumProp(description string, values ...string) map[string]any {
+	return map[string]any{"type": "string", "description": description, "enum": values}
+}
+
+func boolProp(description string) map[string]any {
+	return map[string]any{"type": "boolean", "description": description}
+}
+
+func integerProp(description string) map[string]any {
+	return map[string]any{"type": "integer", "description": description}
+}
+
+func integerPropMin(description string, minimum int) map[string]any {
+	return map[string]any{"type": "integer", "description": description, "minimum": minimum}
+}
+
+func integerPropRange(description string, minimum, maximum int) map[string]any {
+	return map[string]any{"type": "integer", "description": description, "minimum": minimum, "maximum": maximum}
+}
+
+func stringArrayProp(description string, minItems int) map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": description,
+		"items":       map[string]any{"type": "string"},
+		"minItems":    minItems,
+	}
+}
+
+func linksProp() map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": "Optional outgoing evidence links from the memory anchor.",
+		"items": map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"to_kind":  stringProp("Target anchor kind."),
+				"to_ref":   stringProp("Target anchor reference."),
+				"relation": stringProp("Edge relation type."),
+				"evidence": stringProp("Evidence supporting the link."),
+			},
+			"required": []string{"to_kind", "to_ref", "relation", "evidence"},
+		},
+	}
+}
+
+func buildTools() []toolSpec {
+	return []toolSpec{
+		newTool(
+			"corvo_context",
+			"Build a budgeted, cited context bundle (effective instructions, active lessons, memory citations) for a project query.",
+			map[string]any{
+				"project_id":          stringProp("Project ID."),
+				"query":               stringProp("Optional query used to retrieve memory citations. A blank query skips memory retrieval."),
+				"budget_tokens":       integerPropMin("Optional total token budget.", 0),
+				"max_memory_snippets": integerPropMin("Optional maximum number of memory snippets.", 0),
+			},
+			[]string{"project_id"},
+			toolContext,
+		),
+		newTool(
+			"corvo_search",
+			"Search project memory using hybrid, lexical, or vector retrieval.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"query":      stringProp("Search query."),
+				"limit":      integerPropMin("Optional maximum number of hits.", 1),
+				"mode":       enumProp("Optional retrieval mode.", "hybrid", "lexical", "vector"),
+			},
+			[]string{"project_id", "query"},
+			toolSearch,
+		),
+		newTool(
+			"corvo_memory_get",
+			"Get the current head of a versioned memory key in a project.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"key":        stringProp("Memory key."),
+			},
+			[]string{"project_id", "key"},
+			toolMemoryGet,
+		),
+		newTool(
+			"corvo_memory_store",
+			"Create or update a versioned memory key with optimistic concurrency. Stale updates return conflict details including a diff; force is never enabled implicitly.",
+			map[string]any{
+				"project_id":           stringProp("Project ID."),
+				"key":                  stringProp("Memory key."),
+				"content":              stringProp("Canonical memory content."),
+				"rationale":            stringProp("Why this memory is being stored or changed."),
+				"digest":               stringProp("Optional content digest (computed by the server when omitted)."),
+				"expected_parent_hash": stringProp("Optional head hash expected from a prior read for optimistic concurrency."),
+				"force":                boolProp("Explicitly force overwrite despite a stale parent hash."),
+				"links":                linksProp(),
+			},
+			[]string{"project_id", "key", "content", "rationale"},
+			toolMemoryStore,
+		),
+		newTool(
+			"corvo_task_list",
+			"List tasks in a project with optional filters.",
+			map[string]any{
+				"project_id":            stringProp("Project ID."),
+				"status":                stringProp("Optional workflow status filter."),
+				"assignee_principal_id": stringProp("Optional assignee principal filter."),
+				"parent_task_id":        stringProp("Optional parent task filter."),
+			},
+			[]string{"project_id"},
+			toolTaskList,
+		),
+		newTool(
+			"corvo_task_create",
+			"Create a task in a project.",
+			map[string]any{
+				"project_id":            stringProp("Project ID."),
+				"title":                 stringProp("Task title."),
+				"description":           stringProp("Optional task description."),
+				"priority":              integerProp("Optional task priority."),
+				"parent_task_id":        stringProp("Optional parent task ID for a subtask."),
+				"assignee_principal_id": stringProp("Optional assignee principal ID."),
+				"due_at":                stringProp("Optional RFC3339 due timestamp."),
+			},
+			[]string{"project_id", "title"},
+			toolTaskCreate,
+		),
+		newTool(
+			"corvo_task_claim",
+			"Claim a specific task or the next claimable task in a project using a lease.",
+			map[string]any{
+				"project_id":        stringProp("Project ID."),
+				"task_id":           stringProp("Optional specific task ID to claim."),
+				"lease_ttl_seconds": integerPropRange("Lease duration in seconds (default 60, maximum 86400).", 1, 86400),
+			},
+			[]string{"project_id"},
+			toolTaskClaim,
+		),
+		newTool(
+			"corvo_task_transition",
+			"Transition a task to another workflow status.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"task_id":    stringProp("Task ID."),
+				"to_status":  stringProp("Destination workflow status."),
+				"lease_id":   stringProp("Optional active lease ID authorizing the transition."),
+				"rationale":  stringProp("Optional rationale for the transition."),
+			},
+			[]string{"project_id", "task_id", "to_status"},
+			toolTaskTransition,
+		),
+		newTool(
+			"corvo_task_handoff",
+			"Record a task handoff with at least one evidence item, optionally completing the task with a status transition.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"task_id":    stringProp("Task ID."),
+				"lease_id":   stringProp("Active lease ID for the task."),
+				"outcome":    stringProp("Handoff outcome."),
+				"summary":    stringProp("Handoff summary."),
+				"evidence":   stringArrayProp("Evidence references supporting the handoff (at least one).", 1),
+				"complete":   boolProp("Whether to complete the task atomically with a status transition."),
+				"to_status":  stringProp("Destination status when complete is true."),
+			},
+			[]string{"project_id", "task_id", "lease_id", "outcome", "summary", "evidence"},
+			toolTaskHandoff,
+		),
+		newTool(
+			"corvo_capture",
+			"Record a structured, redacted capture observation for a project.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"source":     stringProp("Capture source."),
+				"kind":       stringProp("Capture kind."),
+				"summary":    stringProp("Short capture summary."),
+				"content":    stringProp("Capture content."),
+				"metadata": map[string]any{
+					"type":                 "object",
+					"description":          "Optional structured metadata.",
+					"additionalProperties": true,
+				},
+			},
+			[]string{"project_id", "source", "kind", "summary", "content"},
+			toolCapture,
+		),
+		newTool(
+			"corvo_feedback",
+			"Record explicit feedback (accepted, rejected, or corrected) for a target in a project.",
+			map[string]any{
+				"project_id":  stringProp("Project ID."),
+				"target_type": stringProp("Target type."),
+				"target_id":   stringProp("Target ID."),
+				"outcome":     enumProp("Feedback outcome.", "accepted", "rejected", "corrected"),
+				"note":        stringProp("Feedback note."),
+			},
+			[]string{"project_id", "target_type", "target_id", "outcome", "note"},
+			toolFeedback,
+		),
+		newTool(
+			"corvo_mistake",
+			"Record a structured mistake with root cause, correction, recurrence trigger, and verification.",
+			map[string]any{
+				"project_id":         stringProp("Project ID."),
+				"task_id":            stringProp("Optional related task ID."),
+				"run_id":             stringProp("Optional agent run ID."),
+				"root_cause":         stringProp("Root cause of the mistake."),
+				"correction":         stringProp("Correction applied."),
+				"recurrence_trigger": stringProp("Condition that may trigger recurrence."),
+				"verification":       stringProp("How the correction was verified."),
+				"scope":              stringProp("Optional mistake scope."),
+			},
+			[]string{"project_id", "root_cause", "correction", "recurrence_trigger", "verification"},
+			toolMistake,
+		),
+		newTool(
+			"corvo_instructions_effective",
+			"List effective instructions in precedence order, optionally scoped to a workspace or project.",
+			map[string]any{
+				"workspace_id": stringProp("Optional workspace ID."),
+				"project_id":   stringProp("Optional project ID."),
+			},
+			nil,
+			toolInstructionsEffective,
+		),
+		newTool(
+			"corvo_lessons_active",
+			"List active lessons, optionally scoped to a workspace or project.",
+			map[string]any{
+				"workspace_id": stringProp("Optional workspace ID."),
+				"project_id":   stringProp("Optional project ID."),
+			},
+			nil,
+			toolLessonsActive,
+		),
+		newTool(
+			"corvo_confirmation_request",
+			"Record a destructive action request. Non-autonomous modes return a blocking/pending confirmation; autonomous modes record the action for later human review. This tool never approves or executes the action.",
+			map[string]any{
+				"workspace_id":   stringProp("Optional workspace ID."),
+				"project_id":     stringProp("Optional project ID."),
+				"action_type":    stringProp("Destructive action type."),
+				"action_digest":  stringProp("Canonical digest of the action payload."),
+				"target_type":    stringProp("Target resource type."),
+				"target_id":      stringProp("Target resource ID."),
+				"target_version": stringProp("Target resource version."),
+				"execution_mode": stringProp("Agent execution mode (interactive, auto, turbo, etc.)."),
+				"mode_source":    enumProp("Optional provenance of the execution mode.", "declared", "verified"),
+				"expires_at":     stringProp("Optional RFC3339 expiration timestamp."),
+			},
+			[]string{"action_type", "action_digest", "target_type", "target_id", "target_version", "execution_mode"},
+			toolConfirmationRequest,
+		),
+	}
+}
+
+func (s *Server) toolDescriptors() []map[string]any {
+	out := make([]map[string]any, 0, len(s.tools))
+	for i := range s.tools {
+		out = append(out, map[string]any{
+			"name":        s.tools[i].Name,
+			"description": s.tools[i].Description,
+			"inputSchema": s.tools[i].InputSchema,
+		})
+	}
+	return out
+}
+
+func toolContext(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{}
+	if value, ok, err := a.optionalString("query"); err != nil {
+		return nil, err
+	} else if ok {
+		body["query"] = value
+	}
+	if value, ok, err := a.optionalInt("budget_tokens"); err != nil {
+		return nil, err
+	} else if ok {
+		if value < 0 {
+			return nil, paramErrorf("argument %q must be >= 0", "budget_tokens")
+		}
+		body["budget_tokens"] = value
+	}
+	if value, ok, err := a.optionalInt("max_memory_snippets"); err != nil {
+		return nil, err
+	} else if ok {
+		if value < 0 {
+			return nil, paramErrorf("argument %q must be >= 0", "max_memory_snippets")
+		}
+		body["max_memory_snippets"] = value
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/context-bundle", nil, body)
+}
+
+func toolSearch(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	query, err := a.requireString("query")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"query": query}
+	if value, ok, err := a.optionalInt("limit"); err != nil {
+		return nil, err
+	} else if ok {
+		if value < 1 {
+			return nil, paramErrorf("argument %q must be >= 1", "limit")
+		}
+		body["limit"] = value
+	}
+	if value, ok, err := a.optionalString("mode"); err != nil {
+		return nil, err
+	} else if ok {
+		if err := requireEnum("mode", value, "hybrid", "lexical", "vector"); err != nil {
+			return nil, err
+		}
+		body["mode"] = value
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/search", nil, body)
+}
+
+func toolMemoryGet(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	key, err := a.requireString("key")
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{"key": {key}}
+	return doJSON(ctx, c, http.MethodGet, "/v1/projects/"+url.PathEscape(projectID)+"/memories/by-key", query, nil)
+}
+
+func toolMemoryStore(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	key, err := a.requireString("key")
+	if err != nil {
+		return nil, err
+	}
+	content, err := a.requireString("content")
+	if err != nil {
+		return nil, err
+	}
+	rationale, err := a.requireString("rationale")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"key":       key,
+		"content":   content,
+		"rationale": rationale,
+	}
+	if value, ok, err := a.optionalString("digest"); err != nil {
+		return nil, err
+	} else if ok {
+		body["digest"] = value
+	}
+	if value, ok, err := a.optionalString("expected_parent_hash"); err != nil {
+		return nil, err
+	} else if ok {
+		body["expected_parent_hash"] = value
+	}
+	if value, ok, err := a.optionalBool("force"); err != nil {
+		return nil, err
+	} else if ok {
+		body["forced"] = value
+	}
+	if links, ok, err := a.optionalLinks("links"); err != nil {
+		return nil, err
+	} else if ok {
+		body["links"] = links
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/memories", nil, body)
+}
+
+func toolTaskList(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{}
+	for _, field := range []string{"status", "assignee_principal_id", "parent_task_id"} {
+		value, ok, err := a.optionalString(field)
+		if err != nil {
+			return nil, err
+		}
+		if ok && value != "" {
+			query.Set(field, value)
+		}
+	}
+	return doJSON(ctx, c, http.MethodGet, "/v1/projects/"+url.PathEscape(projectID)+"/tasks", query, nil)
+}
+
+func toolTaskCreate(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	title, err := a.requireString("title")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"title": title}
+	if value, ok, err := a.optionalString("description"); err != nil {
+		return nil, err
+	} else if ok {
+		body["description"] = value
+	}
+	if value, ok, err := a.optionalInt("priority"); err != nil {
+		return nil, err
+	} else if ok {
+		body["priority"] = value
+	}
+	for _, field := range []string{"parent_task_id", "assignee_principal_id", "due_at"} {
+		value, ok, err := a.optionalString(field)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			body[field] = value
+		}
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/tasks", nil, body)
+}
+
+func toolTaskClaim(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"lease_ttl_seconds": 60}
+	if value, ok, err := a.optionalString("task_id"); err != nil {
+		return nil, err
+	} else if ok {
+		body["task_id"] = value
+	}
+	if value, ok, err := a.optionalInt("lease_ttl_seconds"); err != nil {
+		return nil, err
+	} else if ok {
+		if value <= 0 || value > 86400 {
+			return nil, paramErrorf("argument %q must be between 1 and 86400", "lease_ttl_seconds")
+		}
+		body["lease_ttl_seconds"] = value
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/tasks/claim", nil, body)
+}
+
+func toolTaskTransition(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	taskID, err := a.requireString("task_id")
+	if err != nil {
+		return nil, err
+	}
+	toStatus, err := a.requireString("to_status")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"to_status": toStatus}
+	for _, field := range []string{"lease_id", "rationale"} {
+		value, ok, err := a.optionalString(field)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			body[field] = value
+		}
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/tasks/"+url.PathEscape(taskID)+"/transition", nil, body)
+}
+
+func toolTaskHandoff(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	taskID, err := a.requireString("task_id")
+	if err != nil {
+		return nil, err
+	}
+	leaseID, err := a.requireString("lease_id")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := a.requireString("outcome")
+	if err != nil {
+		return nil, err
+	}
+	summary, err := a.requireString("summary")
+	if err != nil {
+		return nil, err
+	}
+	evidence, err := a.requireStringArray("evidence", 1)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"lease_id": leaseID,
+		"outcome":  outcome,
+		"summary":  summary,
+		"evidence": evidence,
+	}
+	if value, ok, err := a.optionalBool("complete"); err != nil {
+		return nil, err
+	} else if ok {
+		body["complete"] = value
+	}
+	if value, ok, err := a.optionalString("to_status"); err != nil {
+		return nil, err
+	} else if ok {
+		body["to_status"] = value
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/tasks/"+url.PathEscape(taskID)+"/handoffs", nil, body)
+}
+
+func toolCapture(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	source, err := a.requireString("source")
+	if err != nil {
+		return nil, err
+	}
+	kind, err := a.requireString("kind")
+	if err != nil {
+		return nil, err
+	}
+	summary, err := a.requireString("summary")
+	if err != nil {
+		return nil, err
+	}
+	content, err := a.requireString("content")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"source":  source,
+		"kind":    kind,
+		"summary": summary,
+		"content": content,
+	}
+	if metadata, ok, err := a.optionalObject("metadata"); err != nil {
+		return nil, err
+	} else if ok {
+		body["metadata"] = metadata
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/captures", nil, body)
+}
+
+func toolFeedback(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	targetType, err := a.requireString("target_type")
+	if err != nil {
+		return nil, err
+	}
+	targetID, err := a.requireString("target_id")
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := a.requireString("outcome")
+	if err != nil {
+		return nil, err
+	}
+	if err := requireEnum("outcome", outcome, "accepted", "rejected", "corrected"); err != nil {
+		return nil, err
+	}
+	note, err := a.requireString("note")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"target_type": targetType,
+		"target_id":   targetID,
+		"outcome":     outcome,
+		"note":        note,
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/feedback", nil, body)
+}
+
+func toolMistake(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	rootCause, err := a.requireString("root_cause")
+	if err != nil {
+		return nil, err
+	}
+	correction, err := a.requireString("correction")
+	if err != nil {
+		return nil, err
+	}
+	recurrenceTrigger, err := a.requireString("recurrence_trigger")
+	if err != nil {
+		return nil, err
+	}
+	verification, err := a.requireString("verification")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"root_cause":         rootCause,
+		"correction":         correction,
+		"recurrence_trigger": recurrenceTrigger,
+		"verification":       verification,
+	}
+	for _, field := range []string{"task_id", "run_id", "scope"} {
+		value, ok, err := a.optionalString(field)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			body[field] = value
+		}
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/mistakes", nil, body)
+}
+
+func queryFromOptional(a *argReader, fields ...string) (url.Values, error) {
+	query := url.Values{}
+	for _, field := range fields {
+		value, ok, err := a.optionalString(field)
+		if err != nil {
+			return nil, err
+		}
+		if ok && value != "" {
+			query.Set(field, value)
+		}
+	}
+	return query, nil
+}
+
+func toolInstructionsEffective(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	query, err := queryFromOptional(a, "workspace_id", "project_id")
+	if err != nil {
+		return nil, err
+	}
+	return doJSON(ctx, c, http.MethodGet, "/v1/instructions/effective", query, nil)
+}
+
+func toolLessonsActive(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	query, err := queryFromOptional(a, "workspace_id", "project_id")
+	if err != nil {
+		return nil, err
+	}
+	return doJSON(ctx, c, http.MethodGet, "/v1/lessons/active", query, nil)
+}
+
+func toolConfirmationRequest(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	actionType, err := a.requireString("action_type")
+	if err != nil {
+		return nil, err
+	}
+	actionDigest, err := a.requireString("action_digest")
+	if err != nil {
+		return nil, err
+	}
+	targetType, err := a.requireString("target_type")
+	if err != nil {
+		return nil, err
+	}
+	targetID, err := a.requireString("target_id")
+	if err != nil {
+		return nil, err
+	}
+	targetVersion, err := a.requireString("target_version")
+	if err != nil {
+		return nil, err
+	}
+	executionMode, err := a.requireString("execution_mode")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"action_type":    actionType,
+		"action_digest":  actionDigest,
+		"target_type":    targetType,
+		"target_id":      targetID,
+		"target_version": targetVersion,
+		"execution_mode": executionMode,
+	}
+	for _, field := range []string{"workspace_id", "project_id"} {
+		value, ok, err := a.optionalString(field)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			body[field] = value
+		}
+	}
+	if modeSource, ok, err := a.optionalString("mode_source"); err != nil {
+		return nil, err
+	} else if ok {
+		if err := requireEnum("mode_source", modeSource, "declared", "verified"); err != nil {
+			return nil, err
+		}
+		body["mode_source"] = modeSource
+	}
+	if value, ok, err := a.optionalString("expires_at"); err != nil {
+		return nil, err
+	} else if ok {
+		body["expires_at"] = value
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/confirmations", nil, body)
+}
+
+func doJSON(ctx context.Context, c *client.Client, method, path string, query url.Values, body any) (any, error) {
+	data, err := c.Do(ctx, method, path, query, body)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return map[string]any{}, nil
+	}
+	value, err := decodeJSONValue(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("decode Corvo API response: %w", err)
+	}
+	return value, nil
+}
+
+var errToolPanic = errors.New("mcp: tool panic")
+
+func invokeTool(ctx context.Context, c *client.Client, handler toolHandler, a *argReader) (result any, err error) {
+	defer func() {
+		if recover() != nil {
+			result = nil
+			err = errToolPanic
+		}
+	}()
+	return handler(ctx, c, a)
+}
+
+func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rpcError) {
+	trimmed := bytes.TrimSpace(params)
+	if len(trimmed) == 0 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid params: params with name and arguments are required"}
+	}
+	value, err := decodeJSONValue(trimmed)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid params: params must be an object"}
+	}
+	obj, ok := value.(map[string]any)
+	if !ok {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid params: params must be an object"}
+	}
+
+	rawName, ok := obj["name"]
+	if !ok {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid params: missing required parameter \"name\""}
+	}
+	name, ok := rawName.(string)
+	if !ok || strings.TrimSpace(name) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid params: parameter \"name\" must be a nonblank string"}
+	}
+	spec := s.toolByName[name]
+	if spec == nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("Invalid params: unknown tool %q", name)}
+	}
+
+	args := map[string]any{}
+	if rawArgs, exists := obj["arguments"]; exists {
+		argObj, ok := rawArgs.(map[string]any)
+		if !ok {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid params: parameter \"arguments\" must be an object"}
+		}
+		args = argObj
+	}
+	reader, err := newArgReader(spec, args)
+	if err != nil {
+		return nil, rpcErrorFromParam(err)
+	}
+
+	reqCtx := ctx
+	requestID := ""
+	if generated, idErr := id.New(id.PrefixRequest); idErr == nil {
+		requestID = generated
+		reqCtx = client.WithRequestID(ctx, requestID)
+	}
+
+	result, err := invokeTool(reqCtx, s.client, spec.handler, reader)
+	if err != nil {
+		var pe *paramError
+		if errors.As(err, &pe) {
+			return nil, rpcErrorFromParam(pe)
+		}
+		return toolErrorResult(requestID, err), nil
+	}
+	success, marshalErr := toolSuccessResult(result)
+	if marshalErr != nil {
+		return toolErrorResult(requestID, marshalErr), nil
+	}
+	return success, nil
+}
+
+func rpcErrorFromParam(err error) *rpcError {
+	var pe *paramError
+	if errors.As(err, &pe) {
+		return &rpcError{Code: codeInvalidParams, Message: "Invalid params: " + pe.msg}
+	}
+	return &rpcError{Code: codeInvalidParams, Message: "Invalid params: " + err.Error()}
+}
+
+func toolSuccessResult(value any) (any, error) {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": string(payload)},
+		},
+		"isError": false,
+	}, nil
+}
+
+func toolErrorResult(requestID string, err error) map[string]any {
+	envelope := map[string]any{}
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		rid := strings.TrimSpace(apiErr.RequestID)
+		if rid == "" {
+			rid = requestID
+		}
+		code := apiErr.Code
+		if code == "" {
+			code = "http_error"
+		}
+		message := apiErr.Message
+		if message == "" {
+			message = "request failed"
+		}
+		envelope["code"] = code
+		envelope["message"] = message
+		envelope["details"] = apiErr.Details
+		envelope["retryable"] = apiErr.Retryable
+		envelope["request_id"] = rid
+		envelope["status"] = apiErr.StatusCode
+	} else {
+		envelope["code"] = "internal"
+		envelope["message"] = "internal error while executing Corvo API request"
+		envelope["details"] = nil
+		envelope["retryable"] = false
+		envelope["request_id"] = requestID
+	}
+	payload, marshalErr := json.Marshal(map[string]any{"error": envelope})
+	if marshalErr != nil {
+		payload = []byte(`{"error":{"code":"internal","message":"internal error while executing Corvo API request","details":null,"retryable":false,"request_id":""}}`)
+	}
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": string(payload)},
+		},
+		"isError": true,
+	}
+}
