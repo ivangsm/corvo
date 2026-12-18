@@ -22,6 +22,15 @@ func mustID(t *testing.T, prefix string) string {
 	return value
 }
 
+func embeddedMigrationCount(t *testing.T) int {
+	t.Helper()
+	migs, err := loadEmbeddedMigrations()
+	if err != nil {
+		t.Fatalf("loadEmbeddedMigrations: %v", err)
+	}
+	return len(migs)
+}
+
 func TestParseMigrations(t *testing.T) {
 	fsys := fstest.MapFS{
 		"0010_beta.surql":  &fstest.MapFile{Data: []byte("SELECT 10;")},
@@ -66,11 +75,20 @@ func TestApplyMigrationsFreshDatabase(t *testing.T) {
 	}
 
 	history := requireRows(t, s, `SELECT version, name, checksum, applied_at FROM corvo_migration ORDER BY version ASC;`, nil)
-	if len(history) != 1 {
-		t.Fatalf("migration history rows = %d, want 1: %#v", len(history), history)
+	wantMigrations := embeddedMigrationCount(t)
+	if len(history) != wantMigrations {
+		t.Fatalf("migration history rows = %d, want %d: %#v", len(history), wantMigrations, history)
 	}
 	if v, ok := intValue(history[0]["version"]); !ok || v != 1 || history[0]["name"] != "0001_identity_core" {
 		t.Fatalf("unexpected migration record: %#v", history[0])
+	}
+	for i, row := range history {
+		if v, ok := intValue(row["version"]); !ok || v != i+1 {
+			t.Fatalf("unexpected migration version at index %d: %#v", i, row)
+		}
+		if c, ok := row["checksum"].(string); !ok || len(c) != 64 {
+			t.Fatalf("unexpected migration checksum: %#v", row["checksum"])
+		}
 	}
 	if c, ok := history[0]["checksum"].(string); !ok || len(c) != 64 {
 		t.Fatalf("unexpected migration checksum: %#v", history[0]["checksum"])
@@ -244,8 +262,9 @@ func TestApplyMigrationsFreshDatabase(t *testing.T) {
 		t.Fatalf("second ApplyMigrations: %v", err)
 	}
 	after := len(requireRows(t, s, `SELECT version FROM corvo_migration;`, nil))
-	if before != 1 || after != 1 {
-		t.Fatalf("migration history rows before=%d after=%d, want 1 and 1", before, after)
+	wantMigrations = embeddedMigrationCount(t)
+	if before != wantMigrations || after != wantMigrations {
+		t.Fatalf("migration history rows before=%d after=%d, want %d and %d", before, after, wantMigrations, wantMigrations)
 	}
 	// Existing data remains untouched.
 	if rows := requireRows(t, s, `SELECT name FROM organization;`, nil); len(rows) != 2 {
@@ -278,8 +297,9 @@ func TestApplyMigrationsConcurrent(t *testing.T) {
 		t.Fatalf("concurrent ApplyMigrations: %v", err)
 	}
 	rows := requireRows(t, s, `SELECT version FROM corvo_migration;`, nil)
-	if len(rows) != 1 {
-		t.Fatalf("migration history rows = %d, want 1", len(rows))
+	wantMigrations := embeddedMigrationCount(t)
+	if len(rows) != wantMigrations {
+		t.Fatalf("migration history rows = %d, want %d", len(rows), wantMigrations)
 	}
 }
 
@@ -429,8 +449,9 @@ func TestApplyMigrationsConcurrentAcrossStores(t *testing.T) {
 		}
 	}
 	rows := requireRows(t, first, `SELECT version FROM corvo_migration;`, nil)
-	if len(rows) != 1 {
-		t.Fatalf("migration history rows = %d, want 1", len(rows))
+	wantMigrations := embeddedMigrationCount(t)
+	if len(rows) != wantMigrations {
+		t.Fatalf("migration history rows = %d, want %d", len(rows), wantMigrations)
 	}
 }
 
