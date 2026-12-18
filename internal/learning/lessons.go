@@ -1,0 +1,493 @@
+package learning
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/ivangsm/corvo/internal/apperr"
+	"github.com/ivangsm/corvo/internal/events"
+	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/store"
+)
+
+func validateEvidence(evidence []string) (string, error) {
+	if len(evidence) == 0 {
+		return "", apperr.Invalid("evidence must contain at least one item")
+	}
+	if len(evidence) > maxEvidenceItems {
+		return "", apperr.Invalid(fmt.Sprintf("evidence must contain at most %d items", maxEvidenceItems))
+	}
+	cleaned := make([]string, 0, len(evidence))
+	for i, raw := range evidence {
+		redacted, _ := redactString(raw)
+		value, err := cleanText(fmt.Sprintf("evidence[%d]", i), redacted, maxEvidenceItemLength, true)
+		if err != nil {
+			return "", err
+		}
+		cleaned = append(cleaned, value)
+	}
+	encoded, err := json.Marshal(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("learning: encode evidence: %w", err)
+	}
+	return string(encoded), nil
+}
+
+func scopeRank(scope string) int {
+	switch scope {
+	case "project":
+		return 0
+	case "workspace":
+		return 1
+	case "org":
+		return 2
+	default:
+		return 3
+	}
+}
+
+// ProposeLesson creates a lesson candidate in status "proposed". It requires
+// at least one nonblank evidence reference and never writes canonical memory.
+// Blank Scope defaults to "project"; project scope requires ProjectID,
+// workspace scope requires WorkspaceID, and org scope requires only OrgID. The
+// title, rule, condition, and evidence strings are redacted before storage.
+func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta events.Meta, in ProposeLessonInput) (Lesson, error) {
+	if err := requireActorOrg(actor, in.OrgID); err != nil {
+		return Lesson{}, err
+	}
+	workspaceID, err := cleanOptionalToken("workspace_id", in.WorkspaceID, maxTokenLength)
+	if err != nil {
+		return Lesson{}, err
+	}
+	projectID, err := cleanOptionalToken("project_id", in.ProjectID, maxTokenLength)
+	if err != nil {
+		return Lesson{}, err
+	}
+	scope, err := normalizeScope(in.Scope)
+	if err != nil {
+		return Lesson{}, err
+	}
+	if err := validateScopeRequirement(scope, workspaceID, projectID); err != nil {
+		return Lesson{}, err
+	}
+	title, _, err := redactAndCleanText("title", in.Title, maxLessonTitleLength, true)
+	if err != nil {
+		return Lesson{}, err
+	}
+	rule, _, err := redactAndCleanText("rule", in.Rule, maxLessonTextLength, true)
+	if err != nil {
+		return Lesson{}, err
+	}
+	condition, _, err := redactAndCleanText("condition", in.Condition, maxLessonTextLength, true)
+	if err != nil {
+		return Lesson{}, err
+	}
+	evidenceJSON, err := validateEvidence(in.Evidence)
+	if err != nil {
+		return Lesson{}, err
+	}
+	hasExpires := in.ExpiresAt != nil
+	var expiresValue time.Time
+	if hasExpires {
+		expiresValue = in.ExpiresAt.UTC()
+	}
+
+	var result Lesson
+	err = s.withTx(ctx, func(tx *store.Tx) error {
+		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
+			return err
+		}
+		lessonID, err := newID(id.PrefixLesson)
+		if err != nil {
+			return err
+		}
+		if err := tx.Exec(ctx,
+			`CREATE lesson_candidate SET
+				id = $id,
+				org_id = $org_id,
+				workspace_id = IF $workspace_id = '' THEN NONE ELSE $workspace_id END,
+				project_id = IF $project_id = '' THEN NONE ELSE $project_id END,
+				title = $title,
+				rule = $rule,
+				condition_string = $condition_string,
+				scope = $scope,
+				evidence_json = $evidence_json,
+				status = 'proposed',
+				proposed_by = $proposed_by,
+				reviewed_by = NONE,
+				review_note = NONE,
+				expires_at = IF $has_expires THEN $expires_at ELSE NONE END;`,
+			map[string]any{
+				"id":               lessonID,
+				"org_id":           in.OrgID,
+				"workspace_id":     workspaceID,
+				"project_id":       projectID,
+				"title":            title,
+				"rule":             rule,
+				"condition_string": condition,
+				"scope":            scope,
+				"evidence_json":    evidenceJSON,
+				"proposed_by":      actor.PrincipalID,
+				"has_expires":      hasExpires,
+				"expires_at":       expiresValue,
+			}); err != nil {
+			return fmt.Errorf("learning: create lesson candidate: %w", err)
+		}
+
+		rows, err := queryRowsTx(ctx, tx,
+			`SELECT `+lessonProjection+` FROM lesson_candidate
+				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"id": lessonID, "org_id": in.OrgID})
+		if err != nil {
+			return fmt.Errorf("learning: read lesson candidate: %w", err)
+		}
+		if len(rows) != 1 {
+			return fmt.Errorf("learning: lesson candidate %s not found after create", lessonID)
+		}
+		lesson := decodeLesson(rows[0])
+
+		auditMeta := map[string]any{
+			"organization_id": in.OrgID,
+			"workspace_id":    workspaceID,
+			"project_id":      projectID,
+			"lesson_id":       lesson.ID,
+			"scope":           scope,
+			"status":          lesson.Status,
+			"proposed_by":     actor.PrincipalID,
+			"evidence_count":  len(in.Evidence),
+		}
+		if hasExpires {
+			auditMeta["expires_at"] = expiresValue.Format(time.RFC3339Nano)
+		}
+		if _, err := s.w.RecordTx(ctx, tx, events.RecordParams{
+			OrgID:            in.OrgID,
+			WorkspaceID:      workspaceID,
+			ProjectID:        projectID,
+			ActorPrincipalID: actor.PrincipalID,
+			ActorKind:        actor.Kind,
+			Action:           "lesson.propose",
+			ResourceType:     "lesson_candidate",
+			ResourceID:       lesson.ID,
+			Outcome:          "success",
+			RequestID:        meta.RequestID,
+			TraceID:          meta.TraceID,
+			Metadata:         auditMeta,
+			Outbox: &events.OutboxInput{
+				EventType:  "lesson.proposed",
+				EntityType: "lesson_candidate",
+				EntityID:   lesson.ID,
+				Payload:    auditMeta,
+			},
+		}); err != nil {
+			return err
+		}
+		result = lesson
+		return nil
+	})
+	if err != nil {
+		return Lesson{}, err
+	}
+	return result, nil
+}
+
+// ReviewLesson approves or rejects a proposed lesson. Decision must be
+// "approve" (status -> active) or "reject" (status -> rejected). Only proposed
+// lessons can be reviewed; other statuses return apperr.Conflict. The acting
+// principal is recorded as reviewed_by; the optional note is redacted and
+// stored as review_note (NONE when blank) and is never copied into audit or
+// outbox metadata.
+func (s *Service) ReviewLesson(ctx context.Context, actor events.Actor, meta events.Meta, in ReviewLessonInput) (Lesson, error) {
+	if err := requireActorOrg(actor, in.OrgID); err != nil {
+		return Lesson{}, err
+	}
+	lessonID, err := cleanRequiredToken("lesson_id", in.LessonID, maxTokenLength)
+	if err != nil {
+		return Lesson{}, err
+	}
+	decision, err := cleanRequiredToken("decision", in.Decision, maxTokenLength)
+	if err != nil {
+		return Lesson{}, err
+	}
+	var newStatus string
+	switch decision {
+	case "approve":
+		newStatus = "active"
+	case "reject":
+		newStatus = "rejected"
+	default:
+		return Lesson{}, apperr.Invalid("decision must be approve or reject")
+	}
+	note, _, err := redactAndCleanText("note", in.Note, maxReviewNoteLength, false)
+	if err != nil {
+		return Lesson{}, err
+	}
+
+	var result Lesson
+	err = s.withTx(ctx, func(tx *store.Tx) error {
+		if err := validateOrgExists(ctx, tx, in.OrgID); err != nil {
+			return err
+		}
+		rows, err := queryRowsTx(ctx, tx,
+			`SELECT `+lessonProjection+` FROM lesson_candidate
+				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"id": lessonID, "org_id": in.OrgID})
+		if err != nil {
+			return fmt.Errorf("learning: read lesson candidate: %w", err)
+		}
+		if len(rows) == 0 {
+			return apperr.NotFound("lesson not found")
+		}
+		existing := decodeLesson(rows[0])
+		workspaceID := ptrValue(existing.WorkspaceID)
+		projectID := ptrValue(existing.ProjectID)
+		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
+			return err
+		}
+		if existing.Status != "proposed" {
+			return apperr.Conflict(fmt.Sprintf("lesson cannot be reviewed from status %s", existing.Status))
+		}
+		if err := tx.Exec(ctx,
+			`UPDATE lesson_candidate SET
+				status = $status,
+				reviewed_by = $reviewed_by,
+				review_note = IF $review_note = '' THEN NONE ELSE $review_note END,
+				updated_at = time::now()
+			WHERE record::id(id) = $id AND org_id = $org_id;`,
+			map[string]any{
+				"id":          lessonID,
+				"org_id":      in.OrgID,
+				"status":      newStatus,
+				"reviewed_by": actor.PrincipalID,
+				"review_note": note,
+			}); err != nil {
+			return fmt.Errorf("learning: review lesson candidate: %w", err)
+		}
+		updatedRows, err := queryRowsTx(ctx, tx,
+			`SELECT `+lessonProjection+` FROM lesson_candidate
+				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"id": lessonID, "org_id": in.OrgID})
+		if err != nil {
+			return fmt.Errorf("learning: read reviewed lesson candidate: %w", err)
+		}
+		if len(updatedRows) != 1 {
+			return fmt.Errorf("learning: lesson candidate %s not found after review", lessonID)
+		}
+		updated := decodeLesson(updatedRows[0])
+
+		auditMeta := map[string]any{
+			"organization_id": in.OrgID,
+			"workspace_id":    workspaceID,
+			"project_id":      projectID,
+			"lesson_id":       updated.ID,
+			"scope":           updated.Scope,
+			"decision":        decision,
+			"previous_status": existing.Status,
+			"status":          updated.Status,
+			"reviewed_by":     actor.PrincipalID,
+			"note_length":     len(note),
+		}
+		if _, err := s.w.RecordTx(ctx, tx, events.RecordParams{
+			OrgID:            in.OrgID,
+			WorkspaceID:      workspaceID,
+			ProjectID:        projectID,
+			ActorPrincipalID: actor.PrincipalID,
+			ActorKind:        actor.Kind,
+			Action:           "lesson.review",
+			ResourceType:     "lesson_candidate",
+			ResourceID:       updated.ID,
+			Outcome:          "success",
+			RequestID:        meta.RequestID,
+			TraceID:          meta.TraceID,
+			Metadata:         auditMeta,
+			Outbox: &events.OutboxInput{
+				EventType:  "lesson.reviewed",
+				EntityType: "lesson_candidate",
+				EntityID:   updated.ID,
+				Payload:    auditMeta,
+			},
+		}); err != nil {
+			return err
+		}
+		result = updated
+		return nil
+	})
+	if err != nil {
+		return Lesson{}, err
+	}
+	return result, nil
+}
+
+// ListActiveLessons returns active, non-expired lessons applicable to the
+// supplied scope: org-scoped lessons always apply; workspace-scoped lessons
+// only when workspaceID is nonblank and matches; project-scoped lessons only
+// when projectID is nonblank and matches. Supplied workspace/project values are
+// validated against the organization. Results are ordered by specificity
+// (project, workspace, org), then created_at ASC, then id ASC. The returned
+// slice is always non-nil.
+func (s *Service) ListActiveLessons(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string) ([]Lesson, error) {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return nil, err
+	}
+	cleanWorkspaceID, err := cleanOptionalToken("workspace_id", workspaceID, maxTokenLength)
+	if err != nil {
+		return nil, err
+	}
+	cleanProjectID, err := cleanOptionalToken("project_id", projectID, maxTokenLength)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	if err := validateTenantScope(ctx, st, orgID, cleanWorkspaceID, cleanProjectID); err != nil {
+		return nil, err
+	}
+
+	rows, err := queryRows(ctx, st,
+		`SELECT `+lessonProjection+` FROM lesson_candidate
+			WHERE org_id = $org_id AND status = 'active'
+			AND (expires_at = NONE OR expires_at > time::now())
+			AND (
+				scope = 'org'
+				OR (scope = 'workspace' AND $workspace_id != '' AND workspace_id = $workspace_id)
+				OR (scope = 'project' AND $project_id != '' AND project_id = $project_id)
+			);`,
+		map[string]any{
+			"org_id":       orgID,
+			"workspace_id": cleanWorkspaceID,
+			"project_id":   cleanProjectID,
+		})
+	if err != nil {
+		return nil, fmt.Errorf("learning: list active lessons: %w", err)
+	}
+	out := make([]Lesson, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, decodeLesson(row))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := scopeRank(out[i].Scope), scopeRank(out[j].Scope)
+		if ri != rj {
+			return ri < rj
+		}
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+// RetireLesson retires an active lesson. Only active lessons can be retired;
+// proposed, rejected, already retired, or unknown-status lessons return
+// apperr.Conflict. The acting principal is recorded as reviewed_by, the
+// optional note is redacted and replaced in review_note (NONE when blank), and
+// audit/outbox metadata never contains the note text.
+func (s *Service) RetireLesson(ctx context.Context, actor events.Actor, meta events.Meta, orgID, lessonID, note string) (Lesson, error) {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return Lesson{}, err
+	}
+	cleanLessonID, err := cleanRequiredToken("lesson_id", lessonID, maxTokenLength)
+	if err != nil {
+		return Lesson{}, err
+	}
+	cleanNote, _, err := redactAndCleanText("note", note, maxReviewNoteLength, false)
+	if err != nil {
+		return Lesson{}, err
+	}
+
+	var result Lesson
+	err = s.withTx(ctx, func(tx *store.Tx) error {
+		if err := validateOrgExists(ctx, tx, orgID); err != nil {
+			return err
+		}
+		rows, err := queryRowsTx(ctx, tx,
+			`SELECT `+lessonProjection+` FROM lesson_candidate
+				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"id": cleanLessonID, "org_id": orgID})
+		if err != nil {
+			return fmt.Errorf("learning: read lesson candidate: %w", err)
+		}
+		if len(rows) == 0 {
+			return apperr.NotFound("lesson not found")
+		}
+		existing := decodeLesson(rows[0])
+		workspaceID := ptrValue(existing.WorkspaceID)
+		projectID := ptrValue(existing.ProjectID)
+		if err := validateTenantScope(ctx, tx, orgID, workspaceID, projectID); err != nil {
+			return err
+		}
+		if existing.Status != "active" {
+			return apperr.Conflict(fmt.Sprintf("lesson cannot be retired from status %s", existing.Status))
+		}
+		if err := tx.Exec(ctx,
+			`UPDATE lesson_candidate SET
+				status = 'retired',
+				reviewed_by = $reviewed_by,
+				review_note = IF $review_note = '' THEN NONE ELSE $review_note END,
+				updated_at = time::now()
+			WHERE record::id(id) = $id AND org_id = $org_id;`,
+			map[string]any{
+				"id":          cleanLessonID,
+				"org_id":      orgID,
+				"reviewed_by": actor.PrincipalID,
+				"review_note": cleanNote,
+			}); err != nil {
+			return fmt.Errorf("learning: retire lesson candidate: %w", err)
+		}
+		updatedRows, err := queryRowsTx(ctx, tx,
+			`SELECT `+lessonProjection+` FROM lesson_candidate
+				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"id": cleanLessonID, "org_id": orgID})
+		if err != nil {
+			return fmt.Errorf("learning: read retired lesson candidate: %w", err)
+		}
+		if len(updatedRows) != 1 {
+			return fmt.Errorf("learning: lesson candidate %s not found after retire", cleanLessonID)
+		}
+		updated := decodeLesson(updatedRows[0])
+
+		auditMeta := map[string]any{
+			"organization_id": orgID,
+			"workspace_id":    workspaceID,
+			"project_id":      projectID,
+			"lesson_id":       updated.ID,
+			"scope":           updated.Scope,
+			"previous_status": existing.Status,
+			"status":          updated.Status,
+			"reviewed_by":     actor.PrincipalID,
+			"note_length":     len(cleanNote),
+		}
+		if _, err := s.w.RecordTx(ctx, tx, events.RecordParams{
+			OrgID:            orgID,
+			WorkspaceID:      workspaceID,
+			ProjectID:        projectID,
+			ActorPrincipalID: actor.PrincipalID,
+			ActorKind:        actor.Kind,
+			Action:           "lesson.retire",
+			ResourceType:     "lesson_candidate",
+			ResourceID:       updated.ID,
+			Outcome:          "success",
+			RequestID:        meta.RequestID,
+			TraceID:          meta.TraceID,
+			Metadata:         auditMeta,
+			Outbox: &events.OutboxInput{
+				EventType:  "lesson.retired",
+				EntityType: "lesson_candidate",
+				EntityID:   updated.ID,
+				Payload:    auditMeta,
+			},
+		}); err != nil {
+			return err
+		}
+		result = updated
+		return nil
+	})
+	if err != nil {
+		return Lesson{}, err
+	}
+	return result, nil
+}

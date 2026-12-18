@@ -1,0 +1,260 @@
+package learning
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"hash/fnv"
+	"sync"
+
+	"github.com/ivangsm/corvo/internal/apperr"
+	"github.com/ivangsm/corvo/internal/events"
+	"github.com/ivangsm/corvo/internal/id"
+	"github.com/ivangsm/corvo/internal/store"
+)
+
+var (
+	captureDedupeLocks  [256]sync.Mutex
+	validCaptureSources = map[string]struct{}{
+		"manual":    {},
+		"automatic": {},
+		"mcp":       {},
+		"cli":       {},
+		"hook":      {},
+		"task":      {},
+		"session":   {},
+	}
+)
+
+func captureDedupeLock(key string) *sync.Mutex {
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(key))
+	return &captureDedupeLocks[hasher.Sum32()%uint32(len(captureDedupeLocks))]
+}
+
+func computeCaptureDedupeHash(orgID, projectID, source, kind, summary, content string) string {
+	hasher := sha256.New()
+	for _, field := range []string{orgID, projectID, source, kind, summary, content} {
+		fmt.Fprintf(hasher, "%d:", len(field))
+		_, _ = hasher.Write([]byte(field))
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+// RecordCapture records a structured, redacted capture observation. Content,
+// summary, and metadata string values are redacted before dedupe hashing and
+// persistence. A rolling 24-hour dedupe window returns the most recent matching
+// non-discarded event in the same organization/project without inserting a new
+// row or writing an audit/outbox event.
+func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta events.Meta, in RecordCaptureInput) (RecordCaptureResult, error) {
+	if err := requireActorOrg(actor, in.OrgID); err != nil {
+		return RecordCaptureResult{}, err
+	}
+	workspaceID, err := cleanOptionalToken("workspace_id", in.WorkspaceID, maxTokenLength)
+	if err != nil {
+		return RecordCaptureResult{}, err
+	}
+	projectID, err := cleanOptionalToken("project_id", in.ProjectID, maxTokenLength)
+	if err != nil {
+		return RecordCaptureResult{}, err
+	}
+	source, err := cleanRequiredToken("source", in.Source, maxTokenLength)
+	if err != nil {
+		return RecordCaptureResult{}, err
+	}
+	if _, ok := validCaptureSources[source]; !ok {
+		return RecordCaptureResult{}, apperr.Invalid("source must be one of manual, automatic, mcp, cli, hook, task, session")
+	}
+	kind, err := cleanRequiredToken("kind", in.Kind, maxKindLength)
+	if err != nil {
+		return RecordCaptureResult{}, err
+	}
+	summary, summaryRedacted, err := redactAndCleanText("summary", in.Summary, maxSummaryLength, true)
+	if err != nil {
+		return RecordCaptureResult{}, err
+	}
+	content, contentRedacted, err := redactAndCleanText("content", in.Content, maxContentLength, true)
+	if err != nil {
+		return RecordCaptureResult{}, err
+	}
+	metadataJSON, metadataRedacted, err := redactMetadataJSON(in.Metadata)
+	if err != nil {
+		return RecordCaptureResult{}, apperr.Invalid(fmt.Sprintf("metadata is not JSON-serializable: %v", err))
+	}
+	if len(metadataJSON) > maxMetadataJSONLength {
+		return RecordCaptureResult{}, apperr.Invalid(fmt.Sprintf("metadata_json must be at most %d bytes", maxMetadataJSONLength))
+	}
+	redacted := summaryRedacted || contentRedacted || metadataRedacted
+	dedupeHash := computeCaptureDedupeHash(in.OrgID, projectID, source, kind, summary, content)
+
+	lock := captureDedupeLock(in.OrgID + "\x00" + projectID + "\x00" + dedupeHash)
+	lock.Lock()
+	defer lock.Unlock()
+
+	var result RecordCaptureResult
+	err = s.withTx(ctx, func(tx *store.Tx) error {
+		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
+			return err
+		}
+
+		dedupeQuery := `SELECT ` + captureProjection + ` FROM capture_event
+			WHERE org_id = $org_id AND dedupe_hash = $dedupe_hash AND status != 'discarded'
+			AND created_at > time::now() - 24h`
+		dedupeVars := map[string]any{
+			"org_id":      in.OrgID,
+			"dedupe_hash": dedupeHash,
+		}
+		if projectID == "" {
+			dedupeQuery += ` AND project_id = NONE`
+		} else {
+			dedupeQuery += ` AND project_id = $project_id`
+			dedupeVars["project_id"] = projectID
+		}
+		dedupeQuery += ` ORDER BY created_at DESC LIMIT 1;`
+		existingRows, err := queryRowsTx(ctx, tx, dedupeQuery, dedupeVars)
+		if err != nil {
+			return fmt.Errorf("learning: check capture dedupe window: %w", err)
+		}
+		if len(existingRows) > 0 {
+			result = RecordCaptureResult{
+				Event:        decodeCapture(existingRows[0]),
+				Deduplicated: true,
+				Redacted:     redacted,
+			}
+			return nil
+		}
+
+		eventID, err := newID(id.PrefixCaptureEvent)
+		if err != nil {
+			return err
+		}
+		if err := tx.Exec(ctx,
+			`CREATE capture_event SET
+				id = $id,
+				org_id = $org_id,
+				workspace_id = IF $workspace_id = '' THEN NONE ELSE $workspace_id END,
+				project_id = IF $project_id = '' THEN NONE ELSE $project_id END,
+				source = $source,
+				kind = $kind,
+				summary = $summary,
+				content = $content,
+				dedupe_hash = $dedupe_hash,
+				status = 'recorded',
+				metadata_json = IF $metadata_json = '' THEN NONE ELSE $metadata_json END,
+				created_by = $created_by;`,
+			map[string]any{
+				"id":            eventID,
+				"org_id":        in.OrgID,
+				"workspace_id":  workspaceID,
+				"project_id":    projectID,
+				"source":        source,
+				"kind":          kind,
+				"summary":       summary,
+				"content":       content,
+				"dedupe_hash":   dedupeHash,
+				"metadata_json": metadataJSON,
+				"created_by":    actor.PrincipalID,
+			}); err != nil {
+			return fmt.Errorf("learning: create capture event: %w", err)
+		}
+
+		rows, err := queryRowsTx(ctx, tx,
+			`SELECT `+captureProjection+` FROM capture_event
+				WHERE record::id(id) = $id AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"id": eventID, "org_id": in.OrgID})
+		if err != nil {
+			return fmt.Errorf("learning: read capture event: %w", err)
+		}
+		if len(rows) != 1 {
+			return fmt.Errorf("learning: capture event %s not found after create", eventID)
+		}
+		event := decodeCapture(rows[0])
+
+		auditMeta := map[string]any{
+			"organization_id":  in.OrgID,
+			"workspace_id":     workspaceID,
+			"project_id":       projectID,
+			"capture_event_id": event.ID,
+			"source":           source,
+			"kind":             kind,
+			"dedupe_hash":      dedupeHash,
+			"status":           event.Status,
+			"redacted":         redacted,
+			"summary_length":   len(summary),
+			"content_length":   len(content),
+			"metadata_present": metadataJSON != "",
+		}
+		if _, err := s.w.RecordTx(ctx, tx, events.RecordParams{
+			OrgID:            in.OrgID,
+			WorkspaceID:      workspaceID,
+			ProjectID:        projectID,
+			ActorPrincipalID: actor.PrincipalID,
+			ActorKind:        actor.Kind,
+			Action:           "capture.record",
+			ResourceType:     "capture_event",
+			ResourceID:       event.ID,
+			Outcome:          "success",
+			RequestID:        meta.RequestID,
+			TraceID:          meta.TraceID,
+			Metadata:         auditMeta,
+			Outbox: &events.OutboxInput{
+				EventType:  "capture.recorded",
+				EntityType: "capture_event",
+				EntityID:   event.ID,
+				Payload:    auditMeta,
+			},
+		}); err != nil {
+			return err
+		}
+		result = RecordCaptureResult{
+			Event:        event,
+			Deduplicated: false,
+			Redacted:     redacted,
+		}
+		return nil
+	})
+	if err != nil {
+		return RecordCaptureResult{}, err
+	}
+	return result, nil
+}
+
+// ListCaptureEvents returns capture events in orgID ordered by created_at ASC,
+// id ASC. When projectID is nonblank the list is restricted to that project
+// after verifying the project belongs to the organization; when blank, all
+// capture events in the organization are returned. The slice is always
+// non-nil.
+func (s *Service) ListCaptureEvents(ctx context.Context, actor events.Actor, orgID, projectID string) ([]CaptureEvent, error) {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return nil, err
+	}
+	cleanProjectID, err := cleanOptionalToken("project_id", projectID, maxTokenLength)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	if err := validateTenantScope(ctx, st, orgID, "", cleanProjectID); err != nil {
+		return nil, err
+	}
+
+	query := `SELECT ` + captureProjection + ` FROM capture_event WHERE org_id = $org_id`
+	vars := map[string]any{"org_id": orgID}
+	if cleanProjectID != "" {
+		query += ` AND project_id = $project_id`
+		vars["project_id"] = cleanProjectID
+	}
+	query += ` ORDER BY created_at ASC, id ASC;`
+	rows, err := queryRows(ctx, st, query, vars)
+	if err != nil {
+		return nil, fmt.Errorf("learning: list capture events: %w", err)
+	}
+	out := make([]CaptureEvent, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, decodeCapture(row))
+	}
+	return out, nil
+}
