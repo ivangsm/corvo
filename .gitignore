@@ -1,0 +1,10 @@
+.env
+.env.*
+/corvo
+/corvod
+/corvo-mcp
+/bin/
+coverage.*
+*.test
+*.log
+.DS_Store

@@ -1,6 +1,5 @@
 .git
 .gitignore
-docs
 web/node_modules
 web/.vite
 internal/webui/dist
