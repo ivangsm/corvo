@@ -71,6 +71,11 @@ type Options struct {
 	// Web is the optional server-rendered web panel handler. When nil no panel
 	// routes are mounted; health/readiness and /v1/* routes are unaffected.
 	Web *web.Handler
+	// SPA is the optional single-page application panel handler served under
+	// /app/. When non-nil it is mounted under /app/, legacy panel URLs (/,
+	// /panel, /login) redirect to /app/ with 302, and health/readiness and
+	// /v1/* routes are unaffected.
+	SPA http.Handler
 }
 
 type server struct {
@@ -89,6 +94,7 @@ type server struct {
 	outboxStreamPollInterval      time.Duration
 	outboxStreamHeartbeatInterval time.Duration
 	web                           *web.Handler
+	spa                           http.Handler
 }
 
 // New returns the Corvo HTTP API handler with health/readiness and all domain
@@ -118,6 +124,7 @@ func New(opts Options) http.Handler {
 		outboxStreamPollInterval:      pollInterval,
 		outboxStreamHeartbeatInterval: heartbeatInterval,
 		web:                           opts.Web,
+		spa:                           opts.SPA,
 	}
 	return httpapi.New(httpapi.Options{
 		Pinger:           opts.Pinger,
@@ -131,10 +138,13 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("GET /v1/me", s.authenticated(s.handleMe))
 	mux.HandleFunc("POST /v1/workspaces", s.authenticated(s.handleCreateWorkspace))
+	mux.HandleFunc("GET /v1/workspaces", s.authenticated(s.handleListWorkspaces))
 	mux.HandleFunc("POST /v1/projects", s.authenticated(s.handleCreateProject))
 	mux.HandleFunc("GET /v1/projects", s.authenticated(s.handleListProjects))
 	mux.HandleFunc("POST /v1/principals", s.authenticated(s.handleCreatePrincipal))
+	mux.HandleFunc("GET /v1/principals", s.authenticated(s.handleListPrincipals))
 	mux.HandleFunc("POST /v1/principals/{principal_id}/tokens", s.authenticated(s.handleIssueToken))
+	mux.HandleFunc("GET /v1/tokens", s.authenticated(s.handleListTokens))
 	mux.HandleFunc("DELETE /v1/tokens/{token_id}", s.authenticated(s.handleRevokeToken))
 
 	// Memory, graph, retrieval.
@@ -187,6 +197,7 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/confirmations/{confirmation_id}/decision", s.authenticated(s.handleDecideConfirmation))
 	mux.HandleFunc("POST /v1/confirmations/{confirmation_id}/review", s.authenticated(s.handleReviewConfirmation))
 	mux.HandleFunc("GET /v1/confirmations/review-queue", s.authenticated(s.handleListReviewQueue))
+	mux.HandleFunc("GET /v1/confirmations/pending", s.authenticated(s.handleListPendingConfirmations))
 
 	// Learning.
 	mux.HandleFunc("POST /v1/projects/{project_id}/captures", s.authenticated(s.handleRecordCapture))
@@ -197,11 +208,29 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/projects/{project_id}/lessons", s.authenticated(s.handleProposeLesson))
 	mux.HandleFunc("POST /v1/lessons/{lesson_id}/review", s.authenticated(s.handleReviewLesson))
 	mux.HandleFunc("GET /v1/lessons/active", s.authenticated(s.handleListActiveLessons))
+	mux.HandleFunc("GET /v1/lessons/proposed", s.authenticated(s.handleListProposedLessons))
 	mux.HandleFunc("POST /v1/lessons/{lesson_id}/retire", s.authenticated(s.handleRetireLesson))
 
+	if s.spa != nil {
+		s.registerSPARoutes(mux)
+	}
 	if s.web != nil {
 		s.web.RegisterRoutes(mux)
 	}
+}
+
+// registerSPARoutes mounts the SPA handler under /app/ and redirects legacy
+// panel entry points to it. The root pattern is exact (GET /{$}) so unknown
+// API paths still fall through to the JSON 404/405 handling.
+func (s *server) registerSPARoutes(mux *http.ServeMux) {
+	mux.Handle("GET /app/", s.spa)
+	mux.Handle("GET /app", s.spa)
+	redirectToSPA := func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/app/", http.StatusFound)
+	}
+	mux.HandleFunc("GET /{$}", redirectToSPA)
+	mux.HandleFunc("GET /panel", redirectToSPA)
+	mux.HandleFunc("GET /login", redirectToSPA)
 }
 
 func (s *server) verifyBootstrapToken(provided string) bool {

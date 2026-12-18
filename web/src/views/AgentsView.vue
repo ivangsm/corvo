@@ -1,0 +1,764 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import Avatar from '../components/Avatar.vue'
+import EmptyState from '../components/EmptyState.vue'
+import ErrorBanner from '../components/ErrorBanner.vue'
+import Icon from '../components/Icon.vue'
+import Modal from '../components/Modal.vue'
+import Spinner from '../components/Spinner.vue'
+import { apiDelete, apiGet, apiPost, errorDetail, errorText } from '../lib/api'
+import {
+  copyToClipboard,
+  datetimeLocalToRFC3339,
+  formatDate,
+  formatDateTime,
+  relativeTime,
+  shortHash,
+} from '../lib/format'
+import {
+  loadPrincipals,
+  principals,
+  principalsError,
+  profileForPrincipal,
+  registerPrincipal,
+} from '../lib/store'
+import { toastError, toastSuccess } from '../lib/toast'
+import type { AgentProfile, IssuedToken, Principal, TokenMetadata } from '../lib/types'
+
+const enc = encodeURIComponent
+
+const refreshing = ref(false)
+
+/* ------------------------------- Tokens ------------------------------- */
+
+const tokens = ref<TokenMetadata[]>([])
+const tokensLoading = ref(false)
+const tokensError = ref('')
+
+async function loadTokens() {
+  tokensLoading.value = true
+  tokensError.value = ''
+  try {
+    const data = await apiGet<{ tokens?: TokenMetadata[] }>('/v1/tokens')
+    tokens.value = Array.isArray(data?.tokens) ? data.tokens : []
+  } catch (err) {
+    tokensError.value = errorText(err, 'Could not load tokens')
+  } finally {
+    tokensLoading.value = false
+  }
+}
+
+async function refreshAll() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    await Promise.allSettled([loadPrincipals(), loadTokens()])
+  } finally {
+    refreshing.value = false
+  }
+}
+
+onMounted(() => {
+  void refreshAll()
+})
+
+const agentCount = computed(() => principals.value.filter((p) => p.kind === 'agent').length)
+const humanCount = computed(() => principals.value.filter((p) => p.kind !== 'agent').length)
+
+function principalNameById(id: string | null | undefined): string {
+  if (!id) return 'Unknown principal'
+  const p = principals.value.find((x) => x.id === id)
+  return p ? p.display_name : shortHash(id, 10, 4)
+}
+
+function tokenStatus(token: TokenMetadata): { label: string; cls: string } {
+  const status = (token.status || '').toLowerCase()
+  if (status === 'active') return { label: 'Active', cls: 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30' }
+  if (status === 'revoked') return { label: 'Revoked', cls: 'bg-red-500/15 text-red-300 ring-1 ring-red-500/30' }
+  if (status === 'expired') return { label: 'Expired', cls: 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30' }
+  return { label: status || 'Unknown', cls: 'bg-ink-700/70 text-mist-300 ring-1 ring-ink-600' }
+}
+
+function profileLabel(key: keyof AgentProfile, profile: AgentProfile | null): string {
+  if (!profile) return '—'
+  const value = profile[key]
+  return value === null || value === undefined || value === '' ? '—' : String(value)
+}
+
+function modeClass(mode: string | null | undefined): string {
+  const m = (mode ?? '').toLowerCase()
+  if (m === 'turbo') return 'bg-rose-500/15 text-rose-300 ring-1 ring-rose-500/30'
+  if (m === 'auto') return 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30'
+  if (m === 'interactive') return 'bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30'
+  return 'bg-ink-700/70 text-mist-300 ring-1 ring-ink-600'
+}
+
+/* --------------------------- Create agent form -------------------------- */
+
+const agentOpen = ref(false)
+const agentPending = ref(false)
+const agentError = ref('')
+const agentForm = reactive({
+  displayName: '',
+  role: '',
+  provider: '',
+  model: '',
+  executionMode: 'interactive',
+  reasoningEffort: '',
+})
+const agentNameRef = ref<HTMLInputElement | null>(null)
+
+function openAgent() {
+  agentForm.displayName = ''
+  agentForm.role = ''
+  agentForm.provider = ''
+  agentForm.model = ''
+  agentForm.executionMode = 'interactive'
+  agentForm.reasoningEffort = ''
+  agentError.value = ''
+  agentPending.value = false
+  agentOpen.value = true
+  nextTick(() => agentNameRef.value?.focus())
+}
+
+function closeAgent() {
+  if (agentPending.value) return
+  agentOpen.value = false
+}
+
+async function submitAgent() {
+  if (agentPending.value) return
+  if (!agentForm.displayName.trim()) {
+    agentError.value = 'Display name is required.'
+    agentNameRef.value?.focus()
+    return
+  }
+  if (!agentForm.provider.trim()) {
+    agentError.value = 'Provider is required (for example anthropic, openai or local).'
+    return
+  }
+  if (!agentForm.model.trim()) {
+    agentError.value = 'Model is required.'
+    return
+  }
+  agentPending.value = true
+  agentError.value = ''
+  const params: Record<string, unknown> = {
+    provider: agentForm.provider.trim(),
+    model: agentForm.model.trim(),
+    execution_mode: agentForm.executionMode,
+  }
+  if (agentForm.reasoningEffort.trim()) params['reasoning_effort'] = agentForm.reasoningEffort.trim()
+  const body: Record<string, unknown> = {
+    kind: 'agent',
+    display_name: agentForm.displayName.trim(),
+    agent_parameters: params,
+  }
+  if (agentForm.role.trim()) body['role'] = agentForm.role.trim()
+  try {
+    const res = await apiPost<{ principal: Principal; agent_profile?: AgentProfile }>('/v1/principals', body)
+    if (res?.principal) registerPrincipal(res.principal, res.agent_profile ?? null)
+    agentOpen.value = false
+    toastSuccess('Agent created', res?.principal ? `${res.principal.display_name} · ${params['provider']} / ${params['model']}` : 'Agent is ready')
+    await loadPrincipals()
+  } catch (err) {
+    agentError.value = errorText(err, 'Could not create agent')
+    toastError(agentError.value, errorDetail(err))
+  } finally {
+    agentPending.value = false
+  }
+}
+
+/* --------------------------- Create human form -------------------------- */
+
+const humanOpen = ref(false)
+const humanPending = ref(false)
+const humanError = ref('')
+const humanForm = reactive({ displayName: '', email: '', role: '' })
+const humanNameRef = ref<HTMLInputElement | null>(null)
+
+function openHuman() {
+  humanForm.displayName = ''
+  humanForm.email = ''
+  humanForm.role = ''
+  humanError.value = ''
+  humanPending.value = false
+  humanOpen.value = true
+  nextTick(() => humanNameRef.value?.focus())
+}
+
+function closeHuman() {
+  if (humanPending.value) return
+  humanOpen.value = false
+}
+
+async function submitHuman() {
+  if (humanPending.value) return
+  if (!humanForm.displayName.trim()) {
+    humanError.value = 'Display name is required.'
+    humanNameRef.value?.focus()
+    return
+  }
+  humanPending.value = true
+  humanError.value = ''
+  const body: Record<string, unknown> = { kind: 'human', display_name: humanForm.displayName.trim() }
+  if (humanForm.email.trim()) body['email'] = humanForm.email.trim()
+  if (humanForm.role.trim()) body['role'] = humanForm.role.trim()
+  try {
+    const res = await apiPost<{ principal: Principal; agent_profile?: AgentProfile }>('/v1/principals', body)
+    if (res?.principal) registerPrincipal(res.principal, null)
+    humanOpen.value = false
+    toastSuccess('Human principal created', res?.principal?.display_name ?? humanForm.displayName.trim())
+    await loadPrincipals()
+  } catch (err) {
+    humanError.value = errorText(err, 'Could not create principal')
+    toastError(humanError.value, errorDetail(err))
+  } finally {
+    humanPending.value = false
+  }
+}
+
+/* ----------------------------- Issue token ----------------------------- */
+
+const issueOpen = ref(false)
+const issuePending = ref(false)
+const issueError = ref('')
+const issuePrincipalId = ref('')
+const issueLabel = ref('')
+const issueExpires = ref('')
+const issueLabelRef = ref<HTMLInputElement | null>(null)
+
+const revealOpen = ref(false)
+const issued = ref<IssuedToken | null>(null)
+const copied = ref(false)
+let copyTimer: number | undefined
+
+function openIssue(principal?: Principal) {
+  issuePrincipalId.value = principal?.id ?? principals.value[0]?.id ?? ''
+  issueLabel.value = ''
+  issueExpires.value = ''
+  issueError.value = ''
+  issuePending.value = false
+  issueOpen.value = true
+  nextTick(() => issueLabelRef.value?.focus())
+}
+
+function closeIssue() {
+  if (issuePending.value) return
+  issueOpen.value = false
+}
+
+async function submitIssue() {
+  if (issuePending.value) return
+  if (!issuePrincipalId.value) {
+    issueError.value = 'Select a principal for this token.'
+    return
+  }
+  if (!issueLabel.value.trim()) {
+    issueError.value = 'Token label is required.'
+    issueLabelRef.value?.focus()
+    return
+  }
+  issuePending.value = true
+  issueError.value = ''
+  const body: Record<string, unknown> = { label: issueLabel.value.trim() }
+  const expiresAt = datetimeLocalToRFC3339(issueExpires.value)
+  if (expiresAt) body['expires_at'] = expiresAt
+  try {
+    const res = await apiPost<IssuedToken>(`/v1/principals/${enc(issuePrincipalId.value)}/tokens`, body)
+    issueOpen.value = false
+    issued.value = res
+    copied.value = false
+    revealOpen.value = true
+    void loadTokens()
+    await loadPrincipals()
+  } catch (err) {
+    issueError.value = errorText(err, 'Could not issue token')
+    toastError(issueError.value, errorDetail(err))
+  } finally {
+    issuePending.value = false
+  }
+}
+
+async function copyIssued() {
+  const plain = issued.value?.plain
+  if (!plain) return
+  const ok = await copyToClipboard(plain)
+  if (ok) {
+    copied.value = true
+    toastSuccess('Token copied to clipboard')
+    if (copyTimer) window.clearTimeout(copyTimer)
+    copyTimer = window.setTimeout(() => {
+      copied.value = false
+    }, 2200)
+  } else {
+    toastError('Could not copy automatically', 'Select the token text and copy it manually.')
+  }
+}
+
+function closeReveal() {
+  revealOpen.value = false
+  issued.value = null
+  copied.value = false
+}
+
+/* ----------------------------- Revoke token ----------------------------- */
+
+const revokeTarget = ref<TokenMetadata | null>(null)
+const revokePending = ref(false)
+const revokeError = ref('')
+
+function askRevoke(token: TokenMetadata) {
+  revokeTarget.value = token
+  revokeError.value = ''
+  revokePending.value = false
+}
+
+function closeRevoke() {
+  if (revokePending.value) return
+  revokeTarget.value = null
+}
+
+async function confirmRevoke() {
+  const target = revokeTarget.value
+  if (!target || revokePending.value) return
+  revokePending.value = true
+  revokeError.value = ''
+  try {
+    await apiDelete(`/v1/tokens/${enc(target.id)}`)
+    revokeTarget.value = null
+    toastSuccess('Token revoked', target.label || shortHash(target.token_hint, 10, 4))
+    await loadTokens()
+  } catch (err) {
+    revokeError.value = errorText(err, 'Could not revoke token')
+    toastError(revokeError.value, errorDetail(err))
+  } finally {
+    revokePending.value = false
+  }
+}
+
+const issuedPrincipalName = computed(() => (issued.value ? principalNameById(issued.value.token.principal_id) : ''))
+</script>
+
+<template>
+  <div class="h-full overflow-y-auto">
+    <div class="mx-auto max-w-6xl px-5 py-5">
+      <!-- Header -->
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 class="flex items-center gap-2 text-xl font-bold tracking-tight text-mist-100">
+            <Icon name="agent" :size="20" class="text-brand-400" /> Agents &amp; Principals
+          </h1>
+          <p class="mt-1 text-[13px] text-mist-400">
+            Humans and agents that can act in this organization, plus the API tokens they authenticate with.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="refreshing" title="Refresh principals and tokens" @click="refreshAll">
+            <Spinner v-if="refreshing" :size="13" />
+            <Icon v-else name="refresh" :size="14" />
+            Refresh
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" @click="openHuman">
+            <Icon name="user" :size="14" /> New Human
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" @click="openAgent">
+            <Icon name="plus" :size="14" /> New Agent
+          </button>
+        </div>
+      </div>
+
+      <!-- Principals -->
+      <section class="mt-5">
+        <div class="mb-2.5 flex flex-wrap items-center gap-2">
+          <h2 class="text-sm font-semibold text-mist-100">Principals</h2>
+          <span class="chip bg-ink-700/70 text-mist-300 ring-1 ring-ink-600">{{ agentCount }} agent{{ agentCount === 1 ? '' : 's' }}</span>
+          <span class="chip bg-ink-700/70 text-mist-300 ring-1 ring-ink-600">{{ humanCount }} human{{ humanCount === 1 ? '' : 's' }}</span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm ml-auto"
+            :disabled="principals.length === 0"
+            title="Issue an API token for a principal"
+            @click="openIssue()"
+          >
+            <Icon name="key" :size="13" /> Issue token
+          </button>
+        </div>
+
+        <ErrorBanner v-if="principalsError" :message="principalsError" show-retry tone="warning" @retry="loadPrincipals" />
+
+        <div v-if="principals.length === 0 && !principalsError" class="mt-3">
+          <EmptyState icon="agent" title="No principals found" description="Create an agent or human principal to assign work and issue API tokens.">
+            <button type="button" class="btn btn-primary btn-sm" @click="openAgent">
+              <Icon name="plus" :size="14" /> New Agent
+            </button>
+          </EmptyState>
+        </div>
+
+        <div v-else class="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <article v-for="p in principals" :key="p.id" class="card flex flex-col p-4">
+            <div class="flex items-start gap-3">
+              <Avatar :name="p.display_name" :seed="p.id" :size="40" />
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <h3 class="truncate text-sm font-semibold text-mist-100" :title="p.display_name">{{ p.display_name }}</h3>
+                </div>
+                <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                  <span
+                    class="chip ring-1"
+                    :class="
+                      p.kind === 'agent'
+                        ? 'bg-brand-500/15 text-brand-400 ring-brand-500/30'
+                        : 'bg-sky-500/15 text-sky-300 ring-sky-500/30'
+                    "
+                  >
+                    <Icon :name="p.kind === 'agent' ? 'agent' : 'user'" :size="11" />
+                    {{ p.kind === 'agent' ? 'Agent' : 'Human' }}
+                  </span>
+                  <span class="chip bg-ink-700/70 text-mist-300 ring-1 ring-ink-600" title="Role">{{ p.role || 'member' }}</span>
+                  <span
+                    class="chip ring-1"
+                    :class="
+                      p.status === 'active'
+                        ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/30'
+                        : 'bg-ink-700/70 text-mist-400 ring-ink-600'
+                    "
+                  >{{ p.status || 'unknown' }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Agent metadata -->
+            <div v-if="p.kind === 'agent'" class="mt-3 rounded-lg border border-ink-700 bg-ink-900/50 px-3 py-2.5 text-xs">
+              <template v-if="profileForPrincipal(p)">
+                <dl class="grid grid-cols-2 gap-x-3 gap-y-2">
+                  <div class="min-w-0">
+                    <dt class="text-[10px] font-semibold tracking-wider text-mist-400 uppercase">Provider</dt>
+                    <dd class="truncate text-mist-200">{{ profileLabel('provider', profileForPrincipal(p)) }}</dd>
+                  </div>
+                  <div class="min-w-0">
+                    <dt class="text-[10px] font-semibold tracking-wider text-mist-400 uppercase">Model</dt>
+                    <dd class="truncate font-mono text-[11px] text-mist-200" :title="profileLabel('model', profileForPrincipal(p))">
+                      {{ profileLabel('model', profileForPrincipal(p)) }}
+                    </dd>
+                  </div>
+                  <div class="min-w-0">
+                    <dt class="text-[10px] font-semibold tracking-wider text-mist-400 uppercase">Execution mode</dt>
+                    <dd>
+                      <span class="chip ring-1" :class="modeClass(profileForPrincipal(p)?.execution_mode)">
+                        {{ profileForPrincipal(p)?.execution_mode || 'unknown' }}
+                      </span>
+                    </dd>
+                  </div>
+                  <div class="min-w-0">
+                    <dt class="text-[10px] font-semibold tracking-wider text-mist-400 uppercase">Reasoning effort</dt>
+                    <dd class="truncate text-mist-200">{{ profileLabel('reasoning_effort', profileForPrincipal(p)) }}</dd>
+                  </div>
+                </dl>
+              </template>
+              <p v-else class="text-[11px] leading-relaxed text-mist-400">
+                Profile details aren't available for this agent yet. Provider, model and execution mode are shown once the agent is created from this panel.
+              </p>
+            </div>
+
+            <!-- Human metadata -->
+            <div v-else class="mt-3 rounded-lg border border-ink-700 bg-ink-900/50 px-3 py-2.5 text-xs">
+              <p class="flex items-center gap-1.5 text-mist-300">
+                <Icon name="mail" :size="13" class="shrink-0 text-mist-400" />
+                <span class="truncate">{{ p.email || 'No email on file' }}</span>
+              </p>
+              <p class="mt-1.5 text-[11px] text-mist-400">Joined {{ formatDate(p.created_at, { withYear: true }) }}</p>
+            </div>
+
+            <div class="mt-3 flex items-center justify-between gap-2 border-t border-ink-700/70 pt-3">
+              <span class="truncate font-mono text-[10px] text-mist-400" :title="p.id">{{ shortHash(p.id, 10, 4) }}</span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :title="`Issue an API token for ${p.display_name}`"
+                @click="openIssue(p)"
+              >
+                <Icon name="key" :size="13" /> Issue Token
+              </button>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Tokens -->
+      <section class="mt-8">
+        <div class="mb-2.5 flex flex-wrap items-center gap-2">
+          <h2 class="flex items-center gap-1.5 text-sm font-semibold text-mist-100">
+            <Icon name="key" :size="15" class="text-brand-400" /> API Tokens
+          </h2>
+          <span class="chip bg-ink-700/70 text-mist-300 ring-1 ring-ink-600">{{ tokens.length }}</span>
+          <span class="hidden text-[11px] text-mist-400 sm:inline">Plaintext tokens are shown once at issue time and never stored.</span>
+          <div class="ml-auto flex items-center gap-2">
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="tokensLoading" title="Reload tokens" @click="loadTokens">
+              <Spinner v-if="tokensLoading" :size="13" />
+              <Icon v-else name="refresh" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="principals.length === 0"
+              :title="principals.length ? 'Issue a new API token' : 'Create a principal first'"
+              @click="openIssue()"
+            >
+              <Icon name="plus" :size="14" /> Issue Token
+            </button>
+          </div>
+        </div>
+
+        <ErrorBanner v-if="tokensError" :message="tokensError" show-retry tone="warning" @retry="loadTokens" />
+
+        <div v-if="tokensLoading && tokens.length === 0" class="space-y-2" aria-busy="true">
+          <div v-for="n in 3" :key="n" class="skeleton h-12 rounded-xl"></div>
+        </div>
+
+        <EmptyState
+          v-else-if="!tokensError && tokens.length === 0"
+          icon="key"
+          title="No API tokens yet"
+          description="Issue a token for a human or agent principal. The plaintext value is displayed once, right after issuing."
+        >
+          <button type="button" class="btn btn-primary btn-sm" :disabled="principals.length === 0" @click="openIssue()">
+            <Icon name="plus" :size="14" /> Issue Token
+          </button>
+        </EmptyState>
+
+        <div v-else-if="tokens.length > 0" class="card overflow-x-auto">
+          <table class="w-full min-w-[820px] text-left text-[13px]">
+            <thead>
+              <tr class="border-b border-ink-700 text-[11px] tracking-wider text-mist-400 uppercase">
+                <th class="px-4 py-2.5 font-semibold">Token</th>
+                <th class="px-4 py-2.5 font-semibold">Principal</th>
+                <th class="px-4 py-2.5 font-semibold">Status</th>
+                <th class="px-4 py-2.5 font-semibold">Expires</th>
+                <th class="px-4 py-2.5 font-semibold">Created</th>
+                <th class="px-4 py-2.5 font-semibold">Last used</th>
+                <th class="px-4 py-2.5 text-right font-semibold">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="t in tokens" :key="t.id" class="border-b border-ink-700/50 last:border-b-0 hover:bg-ink-750/40">
+                <td class="px-4 py-2.5">
+                  <div class="font-medium text-mist-100">{{ t.label || 'Untitled token' }}</div>
+                  <code class="font-mono text-[11px] text-mist-400" :title="`Token hint: ${t.token_hint}`">{{ t.token_hint || shortHash(t.id, 8, 4) }}</code>
+                </td>
+                <td class="px-4 py-2.5">
+                  <div class="flex items-center gap-2">
+                    <Avatar :name="principalNameById(t.principal_id)" :seed="t.principal_id" :size="22" />
+                    <span class="truncate text-mist-200">{{ principalNameById(t.principal_id) }}</span>
+                  </div>
+                </td>
+                <td class="px-4 py-2.5">
+                  <span class="chip" :class="tokenStatus(t).cls">{{ tokenStatus(t).label }}</span>
+                </td>
+                <td class="px-4 py-2.5 text-xs text-mist-300" :title="t.expires_at ? formatDateTime(t.expires_at) : 'No expiry'">
+                  {{ t.expires_at ? formatDate(t.expires_at, { withYear: true }) : 'Never' }}
+                </td>
+                <td class="px-4 py-2.5 text-xs text-mist-300" :title="formatDateTime(t.created_at)">
+                  {{ formatDate(t.created_at, { withYear: true }) }}
+                </td>
+                <td class="px-4 py-2.5 text-xs text-mist-300" :title="t.last_used_at ? formatDateTime(t.last_used_at) : 'Never used'">
+                  {{ t.last_used_at ? relativeTime(t.last_used_at) : 'Never' }}
+                </td>
+                <td class="px-4 py-2.5 text-right">
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-sm"
+                    :disabled="t.status === 'revoked'"
+                    :title="t.status === 'revoked' ? 'Token already revoked' : 'Revoke this token'"
+                    @click="askRevoke(t)"
+                  >
+                    <Icon name="trash" :size="13" /> Revoke
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- Create Agent modal -->
+    <Modal :open="agentOpen" title="New agent" subtitle="Create an agent principal with declared model metadata." max-width="max-w-lg" :closeable="!agentPending" @close="closeAgent">
+      <form id="create-agent-form" class="space-y-3.5" @submit.prevent="submitAgent">
+        <div>
+          <label for="agent-name" class="label">Display name</label>
+          <input id="agent-name" ref="agentNameRef" v-model="agentForm.displayName" type="text" class="input" placeholder="e.g. Builder Bot" maxlength="120" autocomplete="off" :disabled="agentPending" />
+        </div>
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label for="agent-provider" class="label">Provider</label>
+            <input id="agent-provider" v-model="agentForm.provider" type="text" class="input" placeholder="anthropic, openai, local…" autocomplete="off" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-model" class="label">Model</label>
+            <input id="agent-model" v-model="agentForm.model" type="text" class="input font-mono text-xs" placeholder="model name" autocomplete="off" spellcheck="false" :disabled="agentPending" />
+          </div>
+          <div>
+            <label for="agent-exec-mode" class="label">Execution mode</label>
+            <select id="agent-exec-mode" v-model="agentForm.executionMode" class="input" :disabled="agentPending">
+              <option value="interactive">interactive</option>
+              <option value="auto">auto</option>
+              <option value="turbo">turbo</option>
+            </select>
+          </div>
+          <div>
+            <label for="agent-reasoning" class="label">Reasoning effort <span class="normal-case opacity-60">(optional)</span></label>
+            <input id="agent-reasoning" v-model="agentForm.reasoningEffort" type="text" class="input" placeholder="low, medium, high…" list="reasoning-effort-options" autocomplete="off" :disabled="agentPending" />
+            <datalist id="reasoning-effort-options">
+              <option value="low"></option>
+              <option value="medium"></option>
+              <option value="high"></option>
+            </datalist>
+          </div>
+        </div>
+        <div>
+          <label for="agent-role" class="label">Role <span class="normal-case opacity-60">(optional — defaults to “agent”)</span></label>
+          <input id="agent-role" v-model="agentForm.role" type="text" class="input" placeholder="agent" maxlength="60" autocomplete="off" :disabled="agentPending" />
+        </div>
+        <p class="text-[11px] leading-relaxed text-mist-400">
+          Execution modes <span class="text-mist-300">auto</span> and <span class="text-mist-300">turbo</span> are autonomous. Interactive agents ask for confirmation on destructive actions.
+        </p>
+        <p v-if="agentError" class="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-200" role="alert">{{ agentError }}</p>
+      </form>
+      <template #footer>
+        <button type="button" class="btn btn-ghost" :disabled="agentPending" @click="closeAgent">Cancel</button>
+        <button type="submit" form="create-agent-form" class="btn btn-primary" :disabled="agentPending">
+          <Spinner v-if="agentPending" :size="14" />
+          {{ agentPending ? 'Creating…' : 'Create agent' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Create Human modal -->
+    <Modal :open="humanOpen" title="New human principal" subtitle="Add a teammate who can own tasks and review decisions." max-width="max-w-md" :closeable="!humanPending" @close="closeHuman">
+      <form id="create-human-form" class="space-y-3.5" @submit.prevent="submitHuman">
+        <div>
+          <label for="human-name" class="label">Display name</label>
+          <input id="human-name" ref="humanNameRef" v-model="humanForm.displayName" type="text" class="input" placeholder="e.g. Alex Rivera" maxlength="120" autocomplete="off" :disabled="humanPending" />
+        </div>
+        <div>
+          <label for="human-email" class="label">Email <span class="normal-case opacity-60">(optional)</span></label>
+          <input id="human-email" v-model="humanForm.email" type="email" class="input" placeholder="alex@example.com" autocomplete="off" :disabled="humanPending" />
+        </div>
+        <div>
+          <label for="human-role" class="label">Role <span class="normal-case opacity-60">(optional — defaults to “member”)</span></label>
+          <input id="human-role" v-model="humanForm.role" type="text" class="input" placeholder="member" maxlength="60" autocomplete="off" :disabled="humanPending" />
+        </div>
+        <p v-if="humanError" class="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-200" role="alert">{{ humanError }}</p>
+      </form>
+      <template #footer>
+        <button type="button" class="btn btn-ghost" :disabled="humanPending" @click="closeHuman">Cancel</button>
+        <button type="submit" form="create-human-form" class="btn btn-primary" :disabled="humanPending">
+          <Spinner v-if="humanPending" :size="14" />
+          {{ humanPending ? 'Creating…' : 'Create human' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Issue Token modal -->
+    <Modal :open="issueOpen" title="Issue API token" subtitle="The plaintext token is shown once, right after issuing." max-width="max-w-md" :closeable="!issuePending" @close="closeIssue">
+      <form id="issue-token-form" class="space-y-3.5" @submit.prevent="submitIssue">
+        <div>
+          <label for="issue-principal" class="label">Principal</label>
+          <select id="issue-principal" v-model="issuePrincipalId" class="input" :disabled="issuePending">
+            <option value="" disabled>Select a principal…</option>
+            <option v-for="p in principals" :key="p.id" :value="p.id">
+              {{ p.display_name }}{{ p.kind === 'agent' ? ' (agent)' : ' (human)' }}
+            </option>
+          </select>
+        </div>
+        <div>
+          <label for="issue-label" class="label">Label</label>
+          <input id="issue-label" ref="issueLabelRef" v-model="issueLabel" type="text" class="input" placeholder="e.g. local-dev-laptop" maxlength="120" autocomplete="off" :disabled="issuePending" />
+        </div>
+        <div>
+          <label for="issue-expires" class="label">Expires <span class="normal-case opacity-60">(optional — never expires when blank)</span></label>
+          <input id="issue-expires" v-model="issueExpires" type="datetime-local" class="input" :disabled="issuePending" />
+        </div>
+        <p v-if="issueError" class="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-200" role="alert">{{ issueError }}</p>
+      </form>
+      <template #footer>
+        <button type="button" class="btn btn-ghost" :disabled="issuePending" @click="closeIssue">Cancel</button>
+        <button type="submit" form="issue-token-form" class="btn btn-primary" :disabled="issuePending || !issuePrincipalId">
+          <Spinner v-if="issuePending" :size="14" />
+          <Icon v-else name="key" :size="14" />
+          {{ issuePending ? 'Issuing…' : 'Issue token' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Token reveal modal -->
+    <Modal :open="revealOpen" title="Token issued" :subtitle="issued ? `${issued.token.label || 'API token'} · ${issuedPrincipalName}` : ''" max-width="max-w-lg" @close="closeReveal">
+      <div v-if="issued" class="space-y-3.5">
+        <div class="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200" role="alert">
+          <Icon name="alertTriangle" :size="16" class="mt-0.5 shrink-0" />
+          <p class="leading-relaxed">
+            <span class="font-semibold">Copy this token now.</span> It is shown only once and cannot be retrieved again. Store it in a secure secret manager.
+          </p>
+        </div>
+        <div>
+          <label class="label" for="issued-token-value">Plaintext token</label>
+          <div class="flex items-stretch gap-2">
+            <code
+              id="issued-token-value"
+              class="min-w-0 flex-1 rounded-lg border border-ink-600 bg-ink-950 px-3 py-2.5 font-mono text-[12.5px] break-all text-emerald-300 select-all"
+            >{{ issued.plain }}</code>
+            <button type="button" class="btn btn-primary shrink-0 self-stretch" @click="copyIssued">
+              <Icon :name="copied ? 'check' : 'copy'" :size="15" />
+              {{ copied ? 'Copied' : 'Copy' }}
+            </button>
+          </div>
+        </div>
+        <dl class="grid grid-cols-2 gap-x-4 gap-y-2 rounded-lg border border-ink-700 bg-ink-900/50 px-3 py-2.5 text-xs">
+          <div>
+            <dt class="text-[10px] font-semibold tracking-wider text-mist-400 uppercase">Token hint</dt>
+            <dd class="font-mono text-mist-200">{{ issued.token.token_hint }}</dd>
+          </div>
+          <div>
+            <dt class="text-[10px] font-semibold tracking-wider text-mist-400 uppercase">Expires</dt>
+            <dd class="text-mist-200">{{ issued.token.expires_at ? formatDateTime(issued.token.expires_at) : 'Never' }}</dd>
+          </div>
+          <div>
+            <dt class="text-[10px] font-semibold tracking-wider text-mist-400 uppercase">Principal</dt>
+            <dd class="truncate text-mist-200">{{ issuedPrincipalName }}</dd>
+          </div>
+          <div>
+            <dt class="text-[10px] font-semibold tracking-wider text-mist-400 uppercase">Token ID</dt>
+            <dd class="font-mono text-[11px] break-all text-mist-200">{{ issued.token.id }}</dd>
+          </div>
+        </dl>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-primary" @click="closeReveal">
+          <Icon name="check" :size="14" /> I've copied the token
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Revoke confirm modal -->
+    <Modal :open="!!revokeTarget" title="Revoke token" max-width="max-w-md" :closeable="!revokePending" @close="closeRevoke">
+      <div v-if="revokeTarget" class="space-y-3">
+        <p class="text-[13px] leading-relaxed text-mist-200">
+          Revoke <span class="font-semibold text-mist-100">{{ revokeTarget.label || 'this token' }}</span>
+          (<code class="font-mono text-[11px] text-mist-300">{{ revokeTarget.token_hint || shortHash(revokeTarget.id) }}</code>)
+          for <span class="font-semibold text-mist-100">{{ principalNameById(revokeTarget.principal_id) }}</span>?
+        </p>
+        <p class="text-xs text-mist-400">Requests using this token will start failing immediately. This cannot be undone.</p>
+        <p v-if="revokeError" class="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-200" role="alert">{{ revokeError }}</p>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-ghost" :disabled="revokePending" @click="closeRevoke">Cancel</button>
+        <button type="button" class="btn btn-danger" :disabled="revokePending" @click="confirmRevoke">
+          <Spinner v-if="revokePending" :size="14" />
+          <Icon v-else name="trash" :size="14" />
+          {{ revokePending ? 'Revoking…' : 'Revoke token' }}
+        </button>
+      </template>
+    </Modal>
+  </div>
+</template>

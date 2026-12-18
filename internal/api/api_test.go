@@ -739,10 +739,10 @@ func TestRequestValidationAndMethodHandling(t *testing.T) {
 			t.Fatalf("Allow = %q, want POST", allow)
 		}
 
-		rec = env.do(http.MethodGet, "/v1/workspaces", authHeaders(token), nil)
+		rec = env.do(http.MethodPatch, "/v1/workspaces", authHeaders(token), nil)
 		assertError(t, rec, http.StatusMethodNotAllowed, "method_not_allowed", "")
-		if allow := rec.Header().Get("Allow"); allow != "POST" {
-			t.Fatalf("Allow = %q, want POST", allow)
+		if allow := rec.Header().Get("Allow"); allow != "GET, HEAD, POST" {
+			t.Fatalf("Allow = %q, want GET, HEAD, POST", allow)
 		}
 
 		rec = env.do(http.MethodDelete, "/v1/principals/prn_x/tokens", authHeaders(token), nil)
