@@ -1,0 +1,417 @@
+package retrieval
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/ivangsm/corvo/internal/apperr"
+	"github.com/ivangsm/corvo/internal/events"
+)
+
+const (
+	rrfK          = 60.0
+	rrfWeightText = 0.35
+	rrfWeightVec  = 0.65
+	vectorKNNEF   = 100
+)
+
+func resolveMode(mode SearchMode) (SearchMode, error) {
+	if mode == "" {
+		return ModeHybrid, nil
+	}
+	switch mode {
+	case ModeHybrid, ModeLexical, ModeVector:
+		return mode, nil
+	default:
+		return "", apperr.Invalid(fmt.Sprintf("invalid search mode %q", mode))
+	}
+}
+
+func normalizeLimit(limit int) (int, error) {
+	if limit == 0 {
+		return defaultLimit, nil
+	}
+	if limit < 0 || limit > maxLimit {
+		return 0, apperr.Invalid(fmt.Sprintf("limit must be between 1 and %d", maxLimit))
+	}
+	return limit, nil
+}
+
+// Search runs a scoped lexical, vector, or hybrid query over indexed chunks.
+// Query embedding failures or a missing/mismatched embedder degrade vector and
+// hybrid searches to warnings and lexical-only results where available.
+func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, projectID string, req SearchRequest) (SearchResult, error) {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return SearchResult{}, err
+	}
+	if _, err := requiredToken("project_id", projectID); err != nil {
+		return SearchResult{}, err
+	}
+	if req.OrgID != "" && req.OrgID != orgID {
+		return SearchResult{}, apperr.Forbidden("actor is not allowed to access this organization")
+	}
+	if req.ProjectID != "" && req.ProjectID != projectID {
+		return SearchResult{}, apperr.Invalid("project_id does not match project scope")
+	}
+	mode, err := resolveMode(req.Mode)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	limit, err := normalizeLimit(req.Limit)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	terms := sanitizeQueryTokens(req.Query)
+	if len(terms) == 0 {
+		return SearchResult{}, apperr.Invalid("query must contain at least one alphanumeric term")
+	}
+	workspaceID := ""
+	if strings.TrimSpace(req.WorkspaceID) != "" {
+		workspaceID, err = requiredToken("workspace_id", req.WorkspaceID)
+		if err != nil {
+			return SearchResult{}, err
+		}
+	}
+	scope, err := s.projectRead(ctx, orgID, projectID)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	if workspaceID != "" && scope.WorkspaceID != workspaceID {
+		return SearchResult{}, apperr.NotFound("project not found")
+	}
+	if mode != ModeLexical && req.QueryEmbedding != nil {
+		if !isFiniteVector(req.QueryEmbedding, VectorDimensions) {
+			return SearchResult{}, apperr.Invalid(fmt.Sprintf("query_embedding must contain %d finite dimensions", VectorDimensions))
+		}
+	}
+
+	result := SearchResult{
+		Hits: make([]SearchHit, 0),
+		Mode: mode,
+	}
+	switch mode {
+	case ModeLexical:
+		hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, limit)
+		if err != nil {
+			return SearchResult{}, err
+		}
+		result.Hits = hits
+		return result, nil
+
+	case ModeVector:
+		vec, warning, ok := s.resolveQueryEmbedding(ctx, req)
+		if !ok {
+			result.Degraded = true
+			result.Warnings = []string{warning}
+			return result, nil
+		}
+		hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, limit)
+		if err != nil {
+			return SearchResult{}, err
+		}
+		result.Hits = hits
+		return result, nil
+
+	case ModeHybrid:
+		lexicalHits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, limit)
+		if err != nil {
+			return SearchResult{}, err
+		}
+		vec, warning, ok := s.resolveQueryEmbedding(ctx, req)
+		if !ok {
+			result.Hits = fuseRRF(lexicalHits, nil, limit)
+			result.Degraded = true
+			result.Warnings = []string{warning}
+			return result, nil
+		}
+		vectorHits, verr := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, limit)
+		if verr != nil {
+			result.Hits = fuseRRF(lexicalHits, nil, limit)
+			result.Degraded = true
+			result.Warnings = []string{fmt.Sprintf("vector search degraded: %v", verr)}
+			return result, nil
+		}
+		result.Hits = fuseRRF(lexicalHits, vectorHits, limit)
+		return result, nil
+	}
+	return result, nil
+}
+
+func (s *Service) resolveQueryEmbedding(ctx context.Context, req SearchRequest) ([]float64, string, bool) {
+	if req.QueryEmbedding != nil {
+		return req.QueryEmbedding, "", true
+	}
+	if s.embedder == nil {
+		return nil, "vector search degraded: embedder is not configured", false
+	}
+	if s.embedder.Dimensions() != VectorDimensions {
+		return nil, fmt.Sprintf("vector search degraded: embedder dimensions %d do not match %d", s.embedder.Dimensions(), VectorDimensions), false
+	}
+	vecs, err := s.embedder.Embed(ctx, []string{req.Query})
+	if err != nil {
+		return nil, fmt.Sprintf("vector search degraded: query embedding failed: %v", err), false
+	}
+	if len(vecs) != 1 || !isFiniteVector(vecs[0], VectorDimensions) {
+		return nil, "vector search degraded: invalid query embedding", false
+	}
+	return vecs[0], "", true
+}
+
+func buildFTSMatch(tokens []string) (string, string, map[string]any) {
+	conditions := make([]string, len(tokens))
+	scores := make([]string, len(tokens))
+	vars := make(map[string]any, len(tokens))
+	for i, token := range tokens {
+		ref := i + 1
+		name := fmt.Sprintf("term_%d", i)
+		vars[name] = token
+		conditions[i] = fmt.Sprintf("text @%d@ $%s", ref, name)
+		scores[i] = fmt.Sprintf("search::score(%d)", ref)
+	}
+	scoreExpr := strings.Join(scores, " + ")
+	if len(conditions) == 1 {
+		return conditions[0], scoreExpr, vars
+	}
+	return "(" + strings.Join(conditions, " OR ") + ")", scoreExpr, vars
+}
+
+func (s *Service) lexicalSearch(ctx context.Context, orgID, projectID, workspaceID string, terms []string, limit int) ([]SearchHit, error) {
+	st, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	matchExpr, scoreExpr, termVars := buildFTSMatch(terms)
+	query := `SELECT ` + chunkProjection + `, ` + scoreExpr + ` AS score
+		FROM memory_chunk
+		WHERE org_id = $org_id AND project_id = $project_id`
+	vars := map[string]any{
+		"org_id":     orgID,
+		"project_id": projectID,
+		"limit":      limit,
+	}
+	for name, value := range termVars {
+		vars[name] = value
+	}
+	if workspaceID != "" {
+		query += ` AND workspace_id = $workspace_id`
+		vars["workspace_id"] = workspaceID
+	}
+	query += ` AND ` + matchExpr + ` ORDER BY score DESC, record::id(id) ASC LIMIT $limit;`
+
+	rows, err := queryRows(ctx, st, query, vars)
+	if err != nil {
+		return nil, fmt.Errorf("retrieval: lexical search: %w", err)
+	}
+	type scoredRow struct {
+		chunk Chunk
+		score float64
+	}
+	scored := make([]scoredRow, 0, len(rows))
+	for _, row := range rows {
+		chunk, err := decodeChunk(row)
+		if err != nil {
+			return nil, err
+		}
+		score, _ := floatValue(row["score"])
+		scored = append(scored, scoredRow{chunk: chunk, score: score})
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].chunk.ID < scored[j].chunk.ID
+	})
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	hits := make([]SearchHit, 0, len(scored))
+	for i, item := range scored {
+		rank := i + 1
+		chunk := item.chunk
+		hits = append(hits, SearchHit{
+			ChunkID:      chunk.ID,
+			MemoryID:     chunk.MemoryID,
+			MemoryKey:    chunk.MemoryKey,
+			RevisionSeq:  chunk.RevisionSeq,
+			RevisionHash: chunk.RevisionHash,
+			ChunkIndex:   chunk.ChunkIndex,
+			Text:         chunk.Text,
+			Snippet:      buildSnippet(chunk.Text, terms, maxSnippetRunes),
+			Score:        item.score,
+			LexicalRank:  &rank,
+		})
+	}
+	return hits, nil
+}
+
+func (s *Service) vectorSearch(ctx context.Context, orgID, projectID, workspaceID string, queryEmbedding []float64, terms []string, limit int) ([]SearchHit, error) {
+	st, err := s.requireStore()
+	if err != nil {
+		return nil, err
+	}
+	query := fmt.Sprintf(`SELECT chunk_id, memory_id, memory_key, revision_seq, revision_hash,
+			vector::distance::knn() AS dist
+		FROM memory_chunk_vector
+		WHERE org_id = $org_id AND project_id = $project_id`)
+	vars := map[string]any{
+		"org_id":     orgID,
+		"project_id": projectID,
+		"qvec":       queryEmbedding,
+		"limit":      limit,
+	}
+	if workspaceID != "" {
+		query += ` AND workspace_id = $workspace_id`
+		vars["workspace_id"] = workspaceID
+	}
+	query += fmt.Sprintf(` AND embedding <|%d,%d|> $qvec ORDER BY dist ASC LIMIT $limit;`, limit, vectorKNNEF)
+
+	rows, err := queryRows(ctx, st, query, vars)
+	if err != nil {
+		return nil, fmt.Errorf("retrieval: vector search: %w", err)
+	}
+	type candidate struct {
+		chunkID string
+		dist    float64
+	}
+	candidates := make([]candidate, 0, len(rows))
+	for _, row := range rows {
+		dist, ok := floatValue(row["dist"])
+		if !ok {
+			return nil, fmt.Errorf("retrieval: decode vector distance: unexpected %T", row["dist"])
+		}
+		candidates = append(candidates, candidate{
+			chunkID: stringValue(row["chunk_id"]),
+			dist:    dist,
+		})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].dist != candidates[j].dist {
+			return candidates[i].dist < candidates[j].dist
+		}
+		return candidates[i].chunkID < candidates[j].chunkID
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	if len(candidates) == 0 {
+		return []SearchHit{}, nil
+	}
+	ids := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		ids = append(ids, c.chunkID)
+	}
+
+	hydrateQuery := `SELECT ` + chunkProjection + ` FROM memory_chunk
+		WHERE org_id = $org_id AND project_id = $project_id`
+	hydrateVars := map[string]any{
+		"org_id":     orgID,
+		"project_id": projectID,
+		"chunk_ids":  ids,
+	}
+	if workspaceID != "" {
+		hydrateQuery += ` AND workspace_id = $workspace_id`
+		hydrateVars["workspace_id"] = workspaceID
+	}
+	hydrateQuery += ` AND record::id(id) IN $chunk_ids;`
+	chunkRows, err := queryRows(ctx, st, hydrateQuery, hydrateVars)
+	if err != nil {
+		return nil, fmt.Errorf("retrieval: hydrate vector hits: %w", err)
+	}
+	byID := make(map[string]Chunk, len(chunkRows))
+	for _, row := range chunkRows {
+		chunk, err := decodeChunk(row)
+		if err != nil {
+			return nil, err
+		}
+		byID[chunk.ID] = chunk
+	}
+
+	hits := make([]SearchHit, 0, len(candidates))
+	for _, c := range candidates {
+		chunk, ok := byID[c.chunkID]
+		if !ok {
+			continue
+		}
+		rank := len(hits) + 1
+		score := 1.0 / (1.0 + c.dist)
+		hits = append(hits, SearchHit{
+			ChunkID:      chunk.ID,
+			MemoryID:     chunk.MemoryID,
+			MemoryKey:    chunk.MemoryKey,
+			RevisionSeq:  chunk.RevisionSeq,
+			RevisionHash: chunk.RevisionHash,
+			ChunkIndex:   chunk.ChunkIndex,
+			Text:         chunk.Text,
+			Snippet:      buildSnippet(chunk.Text, terms, maxSnippetRunes),
+			Score:        score,
+			VectorRank:   &rank,
+		})
+	}
+	return hits, nil
+}
+
+type rrfEntry struct {
+	hit     SearchHit
+	score   float64
+	lexRank *int
+	vecRank *int
+}
+
+func fuseRRF(lexicalHits, vectorHits []SearchHit, limit int) []SearchHit {
+	entries := make(map[string]*rrfEntry, len(lexicalHits)+len(vectorHits))
+	order := make([]string, 0, len(lexicalHits)+len(vectorHits))
+	get := func(hit SearchHit) *rrfEntry {
+		if entry, ok := entries[hit.ChunkID]; ok {
+			return entry
+		}
+		entry := &rrfEntry{hit: hit}
+		entries[hit.ChunkID] = entry
+		order = append(order, hit.ChunkID)
+		return entry
+	}
+	for i, hit := range lexicalHits {
+		rank := i + 1
+		if hit.LexicalRank != nil {
+			rank = *hit.LexicalRank
+		}
+		entry := get(hit)
+		r := rank
+		entry.lexRank = &r
+		entry.score += rrfWeightText / (rrfK + float64(rank))
+	}
+	for i, hit := range vectorHits {
+		rank := i + 1
+		if hit.VectorRank != nil {
+			rank = *hit.VectorRank
+		}
+		entry := get(hit)
+		r := rank
+		entry.vecRank = &r
+		entry.score += rrfWeightVec / (rrfK + float64(rank))
+	}
+
+	out := make([]SearchHit, 0, len(order))
+	for _, id := range order {
+		entry := entries[id]
+		hit := entry.hit
+		hit.Score = entry.score
+		hit.LexicalRank = entry.lexRank
+		hit.VectorRank = entry.vecRank
+		out = append(out, hit)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].ChunkID < out[j].ChunkID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	if out == nil {
+		out = []SearchHit{}
+	}
+	return out
+}
