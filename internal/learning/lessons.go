@@ -10,31 +10,35 @@ import (
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
+	"github.com/ivangsm/corvo/internal/evidence"
 	"github.com/ivangsm/corvo/internal/id"
 	"github.com/ivangsm/corvo/internal/store"
 )
 
-func validateEvidence(evidence []string) (string, error) {
-	if len(evidence) == 0 {
-		return "", apperr.Invalid("evidence must contain at least one item")
+func validateEvidence(items []string) ([]string, string, error) {
+	if len(items) == 0 {
+		return nil, "", apperr.Invalid("evidence must contain at least one item")
 	}
-	if len(evidence) > maxEvidenceItems {
-		return "", apperr.Invalid(fmt.Sprintf("evidence must contain at most %d items", maxEvidenceItems))
+	if len(items) > maxEvidenceItems {
+		return nil, "", apperr.Invalid(fmt.Sprintf("evidence must contain at most %d items", maxEvidenceItems))
 	}
-	cleaned := make([]string, 0, len(evidence))
-	for i, raw := range evidence {
+	cleaned := make([]string, 0, len(items))
+	for i, raw := range items {
 		redacted, _ := redactString(raw)
 		value, err := cleanText(fmt.Sprintf("evidence[%d]", i), redacted, maxEvidenceItemLength, true)
 		if err != nil {
-			return "", err
+			return nil, "", err
 		}
 		cleaned = append(cleaned, value)
 	}
+	if err := evidence.ValidateDurability(cleaned); err != nil {
+		return nil, "", err
+	}
 	encoded, err := json.Marshal(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("learning: encode evidence: %w", err)
+		return nil, "", fmt.Errorf("learning: encode evidence: %w", err)
 	}
-	return string(encoded), nil
+	return cleaned, string(encoded), nil
 }
 
 func scopeRank(scope string) int {
@@ -86,7 +90,7 @@ func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta ev
 	if err != nil {
 		return Lesson{}, err
 	}
-	evidenceJSON, err := validateEvidence(in.Evidence)
+	evidenceItems, evidenceJSON, err := validateEvidence(in.Evidence)
 	if err != nil {
 		return Lesson{}, err
 	}
@@ -99,6 +103,13 @@ func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta ev
 	var result Lesson
 	err = s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
 		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
+			return err
+		}
+		memoryScope := evidence.Scope{OrgID: in.OrgID}
+		if scope == "project" {
+			memoryScope.ProjectID = projectID
+		}
+		if err := evidence.VerifyMemoryReferences(ctx, tx, evidenceItems, memoryScope); err != nil {
 			return err
 		}
 		lessonID, err := newID(id.PrefixLesson)
