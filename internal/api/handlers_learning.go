@@ -19,6 +19,7 @@ type recordCaptureRequest struct {
 
 type listCaptureEventsResponse struct {
 	Events []learning.CaptureEvent `json:"events"`
+	ListPage
 }
 
 type recordFeedbackRequest struct {
@@ -62,6 +63,7 @@ type retireLessonRequest struct {
 
 type listLessonsResponse struct {
 	Lessons []learning.Lesson `json:"lessons"`
+	ListPage
 }
 
 func (s *server) handleRecordCapture(w http.ResponseWriter, r *http.Request) {
@@ -113,7 +115,7 @@ func (s *server) handleListCaptureEvents(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, apperr.Unavailable("learning service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "limit")
+	query, err := parseListQuery(r, "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -123,12 +125,17 @@ func (s *server) handleListCaptureEvents(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	events, err := s.learning.ListCaptureEvents(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit)
+	events, hasMore, err := s.learning.ListCaptureEventsPage(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -136,7 +143,7 @@ func (s *server) handleListCaptureEvents(w http.ResponseWriter, r *http.Request)
 	if events == nil {
 		events = []learning.CaptureEvent{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listCaptureEventsResponse{Events: events})
+	httpapi.WriteJSON(w, http.StatusOK, listCaptureEventsResponse{Events: events, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleRecordFeedback(w http.ResponseWriter, r *http.Request) {
@@ -316,7 +323,7 @@ func (s *server) handleListActiveLessons(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, apperr.Unavailable("learning service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "workspace_id", "project_id", "limit")
+	query, err := parseListQuery(r, "workspace_id", "project_id", "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -326,8 +333,13 @@ func (s *server) handleListActiveLessons(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	lessons, err := s.learning.ListActiveLessonsWithLimit(r.Context(), ac.actor, ac.actor.OrgID,
-		strings.TrimSpace(query["workspace_id"]), strings.TrimSpace(query["project_id"]), limit)
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	lessons, hasMore, err := s.learning.ListActiveLessonsPage(r.Context(), ac.actor, ac.actor.OrgID,
+		strings.TrimSpace(query["workspace_id"]), strings.TrimSpace(query["project_id"]), limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -335,7 +347,7 @@ func (s *server) handleListActiveLessons(w http.ResponseWriter, r *http.Request)
 	if lessons == nil {
 		lessons = []learning.Lesson{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listLessonsResponse{Lessons: lessons})
+	httpapi.WriteJSON(w, http.StatusOK, listLessonsResponse{Lessons: lessons, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleRetireLesson(w http.ResponseWriter, r *http.Request) {

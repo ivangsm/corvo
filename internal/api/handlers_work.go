@@ -25,6 +25,7 @@ type createTaskRequest struct {
 
 type listTasksResponse struct {
 	Tasks []work.Task `json:"tasks"`
+	ListPage
 }
 
 type claimTaskRequest struct {
@@ -170,7 +171,7 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	query, err := parseListQuery(r, "status", "assignee_principal_id", "parent_task_id", "limit")
+	query, err := parseListQuery(r, "status", "assignee_principal_id", "parent_task_id", "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -180,12 +181,17 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	tasks, err := s.work.ListTasks(r.Context(), ac.actor, ac.actor.OrgID, project.ID, work.TaskFilter{
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	tasks, hasMore, err := s.work.ListTasksPage(r.Context(), ac.actor, ac.actor.OrgID, project.ID, work.TaskFilter{
 		Status:              strings.TrimSpace(query["status"]),
 		AssigneePrincipalID: strings.TrimSpace(query["assignee_principal_id"]),
 		ParentTaskID:        strings.TrimSpace(query["parent_task_id"]),
 		Limit:               limit,
-	})
+	}, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -193,7 +199,7 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	if tasks == nil {
 		tasks = []work.Task{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listTasksResponse{Tasks: tasks})
+	httpapi.WriteJSON(w, http.StatusOK, listTasksResponse{Tasks: tasks, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {

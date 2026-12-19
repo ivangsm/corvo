@@ -1574,38 +1574,51 @@ func sortConfirmations(rows []ConfirmationRecord) {
 // conflicts in the organization. Results are ordered oldest first and the slice
 // is never nil. An optional limit defaults to 200 and is capped at 200.
 func (s *Service) ListPendingConflicts(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]ConflictRecord, error) {
+	items, _, err := s.ListPendingConflictsPage(ctx, actor, orgID, projectID, normalizeListLimitArg(limit), 0)
+	return items, err
+}
+
+func (s *Service) ListPendingConflictsPage(ctx context.Context, actor events.Actor, orgID, projectID string, limit, offset int) ([]ConflictRecord, bool, error) {
 	if err := requireOrgRead(actor, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if s == nil || s.s == nil {
-		return nil, errors.New("governance: store is not configured")
+		return nil, false, errors.New("governance: store is not configured")
 	}
 	project := strings.TrimSpace(projectID)
 	if err := validateProjectFilterRead(ctx, s.s, orgID, project); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	query := `SELECT ` + conflictProjection + ` FROM conflict_record
 		WHERE org_id = $org_id AND state IN ['open', 'awaiting_user']`
-	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
+	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
 	if project != "" {
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = project
 	}
-	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
 	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
-		return nil, fmt.Errorf("governance: list pending conflicts: %w", err)
+		return nil, false, fmt.Errorf("governance: list pending conflicts: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
 	}
 	result := make([]ConflictRecord, 0, len(rows))
 	for _, row := range rows {
 		rec, err := decodeConflict(row)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		result = append(result, rec)
 	}
 	sortConflicts(result)
-	return result, nil
+	return result, hasMore, nil
 }
 
 // ListAwaitingConfirmations returns blocking destructive actions in state
@@ -1614,38 +1627,51 @@ func (s *Service) ListPendingConflicts(ctx context.Context, actor events.Actor, 
 // confirmations in the organization. Results are ordered oldest first and the
 // slice is never nil. An optional limit defaults to 200 and is capped at 200.
 func (s *Service) ListAwaitingConfirmations(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]ConfirmationRecord, error) {
+	items, _, err := s.ListAwaitingConfirmationsPage(ctx, actor, orgID, projectID, normalizeListLimitArg(limit), 0)
+	return items, err
+}
+
+func (s *Service) ListAwaitingConfirmationsPage(ctx context.Context, actor events.Actor, orgID, projectID string, limit, offset int) ([]ConfirmationRecord, bool, error) {
 	if err := requireOrgRead(actor, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if s == nil || s.s == nil {
-		return nil, errors.New("governance: store is not configured")
+		return nil, false, errors.New("governance: store is not configured")
 	}
 	project := strings.TrimSpace(projectID)
 	if err := validateProjectFilterRead(ctx, s.s, orgID, project); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	query := `SELECT ` + confirmationProjection + ` FROM confirmation_record
 		WHERE org_id = $org_id AND state = 'awaiting_confirmation' AND requires_blocking = true`
-	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
+	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
 	if project != "" {
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = project
 	}
-	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
 	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
-		return nil, fmt.Errorf("governance: list awaiting confirmations: %w", err)
+		return nil, false, fmt.Errorf("governance: list awaiting confirmations: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
 	}
 	result := make([]ConfirmationRecord, 0, len(rows))
 	for _, row := range rows {
 		rec, err := decodeConfirmation(row)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		result = append(result, rec)
 	}
 	sortConfirmations(result)
-	return result, nil
+	return result, hasMore, nil
 }
 
 // ListReviewQueue returns non-blocking recorded destructive actions awaiting
@@ -1655,36 +1681,49 @@ func (s *Service) ListAwaitingConfirmations(ctx context.Context, actor events.Ac
 // organization. Results are ordered oldest first and the slice is never nil. An
 // optional limit defaults to 200 and is capped at 200.
 func (s *Service) ListReviewQueue(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]ConfirmationRecord, error) {
+	items, _, err := s.ListReviewQueuePage(ctx, actor, orgID, projectID, normalizeListLimitArg(limit), 0)
+	return items, err
+}
+
+func (s *Service) ListReviewQueuePage(ctx context.Context, actor events.Actor, orgID, projectID string, limit, offset int) ([]ConfirmationRecord, bool, error) {
 	if err := requireOrgRead(actor, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if s == nil || s.s == nil {
-		return nil, errors.New("governance: store is not configured")
+		return nil, false, errors.New("governance: store is not configured")
 	}
 	project := strings.TrimSpace(projectID)
 	if err := validateProjectFilterRead(ctx, s.s, orgID, project); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	query := `SELECT ` + confirmationProjection + ` FROM confirmation_record
 		WHERE org_id = $org_id AND state = 'recorded_for_review' AND review_state = 'pending_review'`
-	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
+	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
 	if project != "" {
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = project
 	}
-	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
 	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
-		return nil, fmt.Errorf("governance: list review queue: %w", err)
+		return nil, false, fmt.Errorf("governance: list review queue: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
 	}
 	result := make([]ConfirmationRecord, 0, len(rows))
 	for _, row := range rows {
 		rec, err := decodeConfirmation(row)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		result = append(result, rec)
 	}
 	sortConfirmations(result)
-	return result, nil
+	return result, hasMore, nil
 }

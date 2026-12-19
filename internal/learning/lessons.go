@@ -319,16 +319,42 @@ func (s *Service) ReviewLesson(ctx context.Context, actor events.Actor, meta eve
 // (project, workspace, org), then created_at ASC, then id ASC. The returned
 // slice is always non-nil.
 func (s *Service) ListActiveLessons(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string) ([]Lesson, error) {
-	return s.listActiveLessons(ctx, actor, orgID, workspaceID, projectID, defaultListLimit)
+	items, _, err := s.ListActiveLessonsPage(ctx, actor, orgID, workspaceID, projectID, defaultListLimit, 0)
+	return items, err
 }
 
 // ListActiveLessonsWithLimit is ListActiveLessons with an explicit bounded
 // result limit (default 200, capped at 200).
 func (s *Service) ListActiveLessonsWithLimit(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string, limit int) ([]Lesson, error) {
-	return s.listActiveLessons(ctx, actor, orgID, workspaceID, projectID, normalizeListLimitArg([]int{limit}))
+	items, _, err := s.ListActiveLessonsPage(ctx, actor, orgID, workspaceID, projectID, normalizeListLimitArg([]int{limit}), 0)
+	return items, err
 }
 
-func (s *Service) listActiveLessons(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string, limit int) ([]Lesson, error) {
+// ListActiveLessonsPage returns one ordered page of active lessons and reports
+// whether more matching lessons exist after this page. The full applicable set
+// is ordered in Go by scope specificity, created_at, and id before slicing so
+// pagination is deterministic regardless of storage order.
+func (s *Service) ListActiveLessonsPage(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string, limit, offset int) ([]Lesson, bool, error) {
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
+	items, err := s.listActiveLessons(ctx, actor, orgID, workspaceID, projectID)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := len(items) > limit+offset
+	if offset >= len(items) {
+		return []Lesson{}, false, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[offset:end], hasMore, nil
+}
+
+func (s *Service) listActiveLessons(ctx context.Context, actor events.Actor, orgID, workspaceID, projectID string) ([]Lesson, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return nil, err
 	}
@@ -356,13 +382,11 @@ func (s *Service) listActiveLessons(ctx context.Context, actor events.Actor, org
 				scope = 'org'
 				OR (scope = 'workspace' AND $workspace_id != '' AND workspace_id = $workspace_id)
 				OR (scope = 'project' AND $project_id != '' AND project_id = $project_id)
-			)
-			LIMIT $limit;`,
+			);`,
 		map[string]any{
 			"org_id":       orgID,
 			"workspace_id": cleanWorkspaceID,
 			"project_id":   cleanProjectID,
-			"limit":        limit,
 		})
 	if err != nil {
 		return nil, fmt.Errorf("learning: list active lessons: %w", err)
@@ -390,34 +414,49 @@ func (s *Service) listActiveLessons(ctx context.Context, actor events.Actor, org
 // blank returns all proposed lessons in the organization. The returned slice is
 // always non-nil. An optional limit defaults to 200 and is capped at 200.
 func (s *Service) ListProposedLessons(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]Lesson, error) {
+	items, _, err := s.ListProposedLessonsPage(ctx, actor, orgID, projectID, normalizeListLimitArg(limit), 0)
+	return items, err
+}
+
+// ListProposedLessonsPage returns one ordered page of proposed lesson
+// candidates and reports whether more candidates exist after this page.
+func (s *Service) ListProposedLessonsPage(ctx context.Context, actor events.Actor, orgID, projectID string, limit, offset int) ([]Lesson, bool, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	cleanProjectID, err := cleanOptionalToken("project_id", projectID, maxTokenLength)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	st, err := s.requireStore()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := validateOrgExists(ctx, st, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
 	query := `SELECT ` + lessonProjection + ` FROM lesson_candidate
 		WHERE org_id = $org_id AND status = 'proposed'`
-	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
+	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
 	if cleanProjectID != "" {
 		if _, err := validateProjectBelongsToOrg(ctx, st, orgID, cleanProjectID); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = cleanProjectID
 	}
-	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
 	rows, err := queryRows(ctx, st, query, vars)
 	if err != nil {
-		return nil, fmt.Errorf("learning: list proposed lessons: %w", err)
+		return nil, false, fmt.Errorf("learning: list proposed lessons: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
 	}
 	out := make([]Lesson, 0, len(rows))
 	for _, row := range rows {
@@ -429,7 +468,7 @@ func (s *Service) ListProposedLessons(ctx context.Context, actor events.Actor, o
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out, nil
+	return out, hasMore, nil
 }
 
 // RetireLesson retires an active lesson. Only active lessons can be retired;

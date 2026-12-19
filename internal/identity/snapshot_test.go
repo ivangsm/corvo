@@ -74,12 +74,26 @@ finished:
 		t.Fatalf("no transactional list iterations executed")
 	}
 
-	// Explicit limit applies to both collections.
+	// Explicit limit applies to principals, and profiles are returned only for
+	// the principals in that page (no orphan profiles from another offset).
 	principals, profiles, err := svc.ListPrincipalsWithAgentProfiles(ctx, actor, orgID, 2)
 	if err != nil {
 		t.Fatalf("limited ListPrincipalsWithAgentProfiles: %v", err)
 	}
-	if len(principals) != 2 || len(profiles) != 2 {
-		t.Fatalf("limited principals/profiles = %d/%d, want 2/2", len(principals), len(profiles))
+	wantProfiles := 0
+	pagePrincipals := make(map[string]bool, len(principals))
+	for _, p := range principals {
+		pagePrincipals[p.ID] = true
+		if p.Kind == "agent" {
+			wantProfiles++
+		}
+	}
+	if len(principals) != 2 || len(profiles) != wantProfiles {
+		t.Fatalf("limited principals/profiles = %d/%d, want 2/%d", len(principals), len(profiles), wantProfiles)
+	}
+	for _, profile := range profiles {
+		if !pagePrincipals[profile.PrincipalID] {
+			t.Fatalf("limited profiles leaked profile for principal %s outside page", profile.PrincipalID)
+		}
 	}
 }

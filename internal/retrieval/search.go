@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"sort"
 	"strings"
@@ -67,6 +68,15 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 	if err != nil {
 		return SearchResult{}, err
 	}
+	// Fetch a wider candidate window so per-memory/content deduplication can
+	// still satisfy the requested limit, including full-page requests.
+	fetchLimit := maxLimit
+	if limit > maxLimit/2 {
+		fetchLimit = limit * 4
+		if fetchLimit > 200 {
+			fetchLimit = 200
+		}
+	}
 	terms := sanitizeQueryTokens(req.Query)
 	if len(terms) == 0 {
 		return SearchResult{}, apperr.Invalid("query must contain at least one alphanumeric term")
@@ -97,11 +107,11 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 	}
 	switch mode {
 	case ModeLexical:
-		hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, limit)
+		hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, fetchLimit)
 		if err != nil {
 			return SearchResult{}, err
 		}
-		result.Hits = hits
+		result.Hits = finalizeHits(hits, terms, limit)
 		return result, nil
 
 	case ModeVector:
@@ -111,11 +121,11 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 			result.Warnings = []string{warning}
 			return result, nil
 		}
-		hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, limit)
+		hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, fetchLimit)
 		if err != nil {
 			return SearchResult{}, err
 		}
-		result.Hits = hits
+		result.Hits = finalizeHits(hits, terms, limit)
 		if missing, warning := s.missingEmbeddingStatus(ctx, orgID, projectID, workspaceID); missing {
 			result.Degraded = true
 			result.Warnings = append(result.Warnings, warning)
@@ -137,7 +147,7 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 		lexCh := make(chan lexOutcome, 1)
 		embCh := make(chan embOutcome, 1)
 		go func() {
-			hits, err := s.lexicalSearch(hybCtx, orgID, projectID, workspaceID, terms, limit)
+			hits, err := s.lexicalSearch(hybCtx, orgID, projectID, workspaceID, terms, fetchLimit)
 			lexCh <- lexOutcome{hits: hits, err: err}
 		}()
 		go func() {
@@ -163,16 +173,16 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 			}
 		}
 		if !embRes.ok {
-			result.Hits = fuseRRF(lexRes.hits, nil, limit)
+			result.Hits = finalizeHits(fuseRRF(lexRes.hits, nil, fetchLimit), terms, limit)
 			result.Degraded = true
 			result.Warnings = []string{embRes.warning}
 			return result, nil
 		}
-		vectorHits, verr := s.vectorSearch(ctx, orgID, projectID, workspaceID, embRes.vec, terms, limit)
+		vectorHits, verr := s.vectorSearch(ctx, orgID, projectID, workspaceID, embRes.vec, terms, fetchLimit)
 		if verr != nil {
 			return SearchResult{}, verr
 		}
-		result.Hits = fuseRRF(lexRes.hits, vectorHits, limit)
+		result.Hits = finalizeHits(fuseRRF(lexRes.hits, vectorHits, fetchLimit), terms, limit)
 		if missing, warning := s.missingEmbeddingStatus(ctx, orgID, projectID, workspaceID); missing {
 			result.Degraded = true
 			result.Warnings = append(result.Warnings, warning)
@@ -202,11 +212,47 @@ func (s *Service) resolveQueryEmbedding(ctx context.Context, req SearchRequest) 
 	return vecs[0], "", true
 }
 
+// expandQueryTokens adds conservative Spanish singular/plural variants so
+// lexical search tolerates common morphology without requiring a stemmer. The
+// full-text analyzer lowercases and folds accents; variants are exact tokens.
+func expandQueryTokens(tokens []string) []string {
+	out := make([]string, 0, len(tokens)*3)
+	seen := make(map[string]struct{}, len(tokens)*3)
+	add := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if _, ok := seen[tok]; ok {
+			return
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	for _, token := range tokens {
+		add(token)
+		runes := len([]rune(token))
+		if runes < 4 {
+			continue
+		}
+		switch {
+		case strings.HasSuffix(token, "es") && runes > 4:
+			add(strings.TrimSuffix(token, "es"))
+		case strings.HasSuffix(token, "s") && runes > 3:
+			add(strings.TrimSuffix(token, "s"))
+		default:
+			add(token + "s")
+			add(token + "es")
+		}
+	}
+	return out
+}
+
 func buildFTSMatch(tokens []string) (string, string, map[string]any) {
-	conditions := make([]string, len(tokens))
-	scores := make([]string, len(tokens))
-	vars := make(map[string]any, len(tokens))
-	for i, token := range tokens {
+	expanded := expandQueryTokens(tokens)
+	conditions := make([]string, len(expanded))
+	scores := make([]string, len(expanded))
+	vars := make(map[string]any, len(expanded))
+	for i, token := range expanded {
 		ref := i + 1
 		name := fmt.Sprintf("term_%d", i)
 		vars[name] = token
@@ -516,6 +562,66 @@ type rrfEntry struct {
 	score   float64
 	lexRank *int
 	vecRank *int
+}
+
+// finalizeHits applies deterministic metadata navigation ranking and removes
+// duplicate chunks from the same memory, preserving the best ranked hit per
+// memory key. The RRF score is kept as computed; key-match boosts affect only
+// the final ordering.
+func finalizeHits(hits []SearchHit, terms []string, limit int) []SearchHit {
+	type rankedHit struct {
+		hit       SearchHit
+		rankScore float64
+	}
+	ranked := make([]rankedHit, len(hits))
+	for i, hit := range hits {
+		keyLower := strings.ToLower(hit.MemoryKey)
+		matches := 0
+		seenTerms := make(map[string]struct{}, len(terms))
+		for _, term := range terms {
+			if len(term) < 3 {
+				continue
+			}
+			if _, ok := seenTerms[term]; ok {
+				continue
+			}
+			seenTerms[term] = struct{}{}
+			if strings.Contains(keyLower, term) {
+				matches++
+			}
+		}
+		if matches > 3 {
+			matches = 3
+		}
+		ranked[i] = rankedHit{hit: hit, rankScore: hit.Score * (1 + 0.25*float64(matches))}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].rankScore != ranked[j].rankScore {
+			return ranked[i].rankScore > ranked[j].rankScore
+		}
+		return ranked[i].hit.ChunkID < ranked[j].hit.ChunkID
+	})
+	seenMemory := make(map[string]struct{}, len(ranked))
+	seenContent := make(map[[32]byte]string, len(ranked))
+	out := make([]SearchHit, 0, limit)
+	for _, item := range ranked {
+		if _, dup := seenMemory[item.hit.MemoryID]; dup {
+			continue
+		}
+		if text := strings.TrimSpace(item.hit.Text); text != "" {
+			digest := sha256.Sum256([]byte(text))
+			if existingKey, dup := seenContent[digest]; dup && existingKey != item.hit.MemoryKey {
+				continue
+			}
+			seenContent[digest] = item.hit.MemoryKey
+		}
+		seenMemory[item.hit.MemoryID] = struct{}{}
+		out = append(out, item.hit)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 func fuseRRF(lexicalHits, vectorHits []SearchHit, limit int) []SearchHit {

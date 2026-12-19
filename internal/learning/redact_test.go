@@ -99,15 +99,14 @@ func TestRedactStringPatterns(t *testing.T) {
 		},
 		{
 			name:     "corvo api token",
-			input:    "token corvo_abcdefgh12345678 used",
-			secrets:  []string{"corvo_abcdefgh12345678"},
+			input:    "token corvo_abcdefgh1234567890abcdef1234567890 used",
+			secrets:  []string{"corvo_abcdefgh1234567890abcdef1234567890"},
 			contains: "token [REDACTED] used",
 		},
 		{
-			name:     "short corvo token",
-			input:    "token corvo_abc123 used",
-			secrets:  []string{"corvo_abc123"},
-			contains: "token [REDACTED] used",
+			name:      "corvo identifier is not a token",
+			input:     "use corvo_context and corvo_search before acting",
+			unchanged: true,
 		},
 		{
 			name:      "normal prose is unchanged",

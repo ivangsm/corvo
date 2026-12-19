@@ -30,9 +30,9 @@ const (
 	// DefaultTotalTokens is the token budget applied when Budget.TotalTokens is
 	// zero.
 	DefaultTotalTokens = 1000
-	// DefaultMaxMemorySnippets is the snippet cap applied when
-	// Budget.MaxMemorySnippets is zero.
-	DefaultMaxMemorySnippets = 10
+	// DefaultTokensPerSnippet scales the automatic snippet cap with the
+	// remaining token budget when Budget.MaxMemorySnippets is zero.
+	DefaultTokensPerSnippet = 50
 
 	// tokenCharsApprox is the number of runes approximated per token.
 	tokenCharsApprox = 4
@@ -86,9 +86,13 @@ type Bundle struct {
 	OmittedInstructions int                                 `json:"omitted_instructions"`
 	OmittedLessons      int                                 `json:"omitted_lessons"`
 	OmittedCitations    int                                 `json:"omitted_citations"`
-	Truncated           bool                                `json:"truncated"`
-	Degraded            bool                                `json:"degraded"`
-	Warnings            []string                            `json:"warnings,omitempty"`
+	// OmittedCitationsByBudget and OmittedCitationsBySnippetLimit split the
+	// omitted citation count by the limiting factor.
+	OmittedCitationsByBudget       int      `json:"omitted_citations_by_budget,omitempty"`
+	OmittedCitationsBySnippetLimit int      `json:"omitted_citations_by_snippet_limit,omitempty"`
+	Truncated                      bool     `json:"truncated"`
+	Degraded                       bool     `json:"degraded"`
+	Warnings                       []string `json:"warnings,omitempty"`
 }
 
 // Service composes budgeted context bundles from its injected dependencies.
@@ -184,9 +188,6 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 		totalTokens = DefaultTotalTokens
 	}
 	maxSnippets := budget.MaxMemorySnippets
-	if maxSnippets == 0 {
-		maxSnippets = DefaultMaxMemorySnippets
-	}
 
 	bundle := Bundle{
 		Instructions: make([]instructions.EffectiveInstruction, 0),
@@ -307,6 +308,15 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 		bundle.Truncated = true
 		return bundle, nil
 	}
+	if maxSnippets == 0 {
+		maxSnippets = remaining / DefaultTokensPerSnippet
+		if maxSnippets < 1 {
+			maxSnippets = 1
+		}
+		if maxSnippets > retrievalMaxLimit {
+			maxSnippets = retrievalMaxLimit
+		}
+	}
 	limit := max(minRetrievalLimit, maxSnippets*2)
 	if limit > retrievalMaxLimit {
 		limit = retrievalMaxLimit
@@ -332,6 +342,8 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 	bundle.Citations = append(bundle.Citations, pack.Citations...)
 	bundle.UsedTokens += pack.UsedTokens
 	bundle.OmittedCitations += pack.Omitted
+	bundle.OmittedCitationsByBudget += pack.OmittedByBudget
+	bundle.OmittedCitationsBySnippetLimit += pack.OmittedBySnippetLimit
 	bundle.Warnings = append(bundle.Warnings, pack.Warnings...)
 	bundle.Degraded = bundle.Degraded || pack.Degraded
 	bundle.Truncated = bundle.OmittedInstructions > 0 ||

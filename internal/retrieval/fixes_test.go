@@ -109,9 +109,9 @@ func TestBuildContextPackChargesReturnedTextTokens(t *testing.T) {
 	}
 	total := 0
 	for _, citation := range pack.Citations {
-		total += estimateTokens(citation.Text)
-		if citation.Text != citation.Snippet || len([]rune(citation.Text)) > maxSnippetRunes {
-			t.Fatalf("citation Text is not the budgeted snippet: %+v", citation)
+		total += estimateTokens(citation.Snippet)
+		if citation.Text != "" || len([]rune(citation.Snippet)) > maxSnippetRunes {
+			t.Fatalf("citation must not duplicate full text and must be a budgeted snippet: %+v", citation)
 		}
 	}
 	if total != pack.UsedTokens || pack.UsedTokens > pack.BudgetTokens || pack.UsedTokens > budget {

@@ -51,10 +51,12 @@ type reviewConfirmationRequest struct {
 
 type listConflictsResponse struct {
 	Conflicts []governance.ConflictRecord `json:"conflicts"`
+	ListPage
 }
 
 type listConfirmationsResponse struct {
 	Confirmations []governance.ConfirmationRecord `json:"confirmations"`
+	ListPage
 }
 
 func (s *server) handleOpenConflict(w http.ResponseWriter, r *http.Request) {
@@ -136,12 +138,17 @@ func (s *server) handleListPendingConflicts(w http.ResponseWriter, r *http.Reque
 		httpapi.WriteError(w, r, apperr.Unavailable("governance service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "project_id", "limit")
+	query, err := parseListQuery(r, "project_id", "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
 	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	offset, err := parseOptionalListOffset(query)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -155,7 +162,7 @@ func (s *server) handleListPendingConflicts(w http.ResponseWriter, r *http.Reque
 		}
 		projectID = project.ID
 	}
-	conflicts, err := s.governance.ListPendingConflicts(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit)
+	conflicts, hasMore, err := s.governance.ListPendingConflictsPage(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -163,7 +170,7 @@ func (s *server) handleListPendingConflicts(w http.ResponseWriter, r *http.Reque
 	if conflicts == nil {
 		conflicts = []governance.ConflictRecord{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listConflictsResponse{Conflicts: conflicts})
+	httpapi.WriteJSON(w, http.StatusOK, listConflictsResponse{Conflicts: conflicts, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleRequestConfirmation(w http.ResponseWriter, r *http.Request) {
@@ -271,12 +278,17 @@ func (s *server) handleListReviewQueue(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("governance service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "project_id", "limit")
+	query, err := parseListQuery(r, "project_id", "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
 	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	offset, err := parseOptionalListOffset(query)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -290,7 +302,7 @@ func (s *server) handleListReviewQueue(w http.ResponseWriter, r *http.Request) {
 		}
 		projectID = project.ID
 	}
-	records, err := s.governance.ListReviewQueue(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit)
+	records, hasMore, err := s.governance.ListReviewQueuePage(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -298,5 +310,5 @@ func (s *server) handleListReviewQueue(w http.ResponseWriter, r *http.Request) {
 	if records == nil {
 		records = []governance.ConfirmationRecord{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listConfirmationsResponse{Confirmations: records})
+	httpapi.WriteJSON(w, http.StatusOK, listConfirmationsResponse{Confirmations: records, ListPage: newListPage(limit, offset, hasMore)})
 }

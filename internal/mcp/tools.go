@@ -120,10 +120,11 @@ func buildTools() []toolSpec {
 			"corvo_search",
 			"Search project memory using hybrid, lexical, or vector retrieval.",
 			map[string]any{
-				"project_id": stringProp("Project ID."),
-				"query":      stringProp("Search query."),
-				"limit":      integerPropMin("Optional maximum number of hits.", 1),
-				"mode":       enumProp("Optional retrieval mode.", "hybrid", "lexical", "vector"),
+				"project_id":      stringProp("Project ID."),
+				"query":           stringProp("Search query."),
+				"limit":           integerPropMin("Optional maximum number of hits.", 1),
+				"mode":            enumProp("Optional retrieval mode.", "hybrid", "lexical", "vector"),
+				"include_content": boolProp("Include full chunk text in each hit; default returns snippets only."),
 			},
 			[]string{"project_id", "query"},
 			toolSearch,
@@ -150,6 +151,7 @@ func buildTools() []toolSpec {
 				"expected_parent_hash": stringProp("Optional head hash expected from a prior read for optimistic concurrency."),
 				"forced":               boolProp("Explicitly force overwrite despite a stale parent hash (API body field forced)."),
 				"force":                boolProp("Deprecated alias for forced; provide only one of forced or force."),
+				"skip_redaction":       boolProp("Store content verbatim for trusted documentation ingestion; default false redacts recognized secrets."),
 				"links":                linksProp(),
 			},
 			[]string{"project_id", "key", "content", "rationale"},
@@ -205,6 +207,18 @@ func buildTools() []toolSpec {
 			},
 			[]string{"project_id", "task_id", "to_status"},
 			toolTaskTransition,
+		),
+		newTool(
+			"corvo_task_renew",
+			"Renew the active lease for a claimed task.",
+			map[string]any{
+				"project_id":  stringProp("Project ID."),
+				"task_id":     stringProp("Task ID."),
+				"lease_id":    stringProp("Active lease ID."),
+				"ttl_seconds": integerPropRange("New lease duration in seconds (1..86400).", 1, 86400),
+			},
+			[]string{"project_id", "task_id", "lease_id", "ttl_seconds"},
+			toolTaskRenew,
 		),
 		newTool(
 			"corvo_task_handoff",
@@ -268,6 +282,31 @@ func buildTools() []toolSpec {
 			},
 			[]string{"project_id", "root_cause", "correction", "recurrence_trigger", "verification"},
 			toolMistake,
+		),
+		newTool(
+			"corvo_mistake_status",
+			"Update a mistake record lifecycle status (open, resolved, verified, retired).",
+			map[string]any{
+				"mistake_id": stringProp("Mistake record ID."),
+				"status":     enumProp("Destination status.", "open", "resolved", "verified", "retired"),
+			},
+			[]string{"mistake_id", "status"},
+			toolMistakeStatus,
+		),
+		newTool(
+			"corvo_lesson_propose",
+			"Propose a reviewable lesson candidate from verified evidence. Lessons never rewrite canonical memory and require human review.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"title":      stringProp("Short lesson title."),
+				"rule":       stringProp("Actionable rule to follow."),
+				"condition":  stringProp("Condition or trigger where the rule applies."),
+				"evidence":   stringArrayProp("Evidence references supporting the lesson (at least one).", 1),
+				"scope":      enumProp("Optional lesson scope (default project).", "project", "workspace", "org"),
+				"expires_at": stringProp("Optional RFC3339 expiration timestamp."),
+			},
+			[]string{"project_id", "title", "rule", "condition", "evidence"},
+			toolLessonPropose,
 		),
 		newTool(
 			"corvo_instructions_effective",
@@ -378,6 +417,11 @@ func toolSearch(ctx context.Context, c *client.Client, a *argReader) (any, error
 		}
 		body["mode"] = value
 	}
+	if value, ok, err := a.optionalBool("include_content"); err != nil {
+		return nil, err
+	} else if ok {
+		body["include_content"] = value
+	}
 	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/search", nil, body)
 }
 
@@ -441,6 +485,11 @@ func toolMemoryStore(ctx context.Context, c *client.Client, a *argReader) (any, 
 		body["forced"] = forced
 	} else if forceSet {
 		body["forced"] = force
+	}
+	if skip, ok, err := a.optionalBool("skip_redaction"); err != nil {
+		return nil, err
+	} else if ok {
+		body["skip_redaction"] = skip
 	}
 	if links, ok, err := a.optionalLinks("links"); err != nil {
 		return nil, err
@@ -590,6 +639,89 @@ func toolTaskHandoff(ctx context.Context, c *client.Client, a *argReader) (any, 
 		body["to_status"] = value
 	}
 	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/tasks/"+url.PathEscape(taskID)+"/handoffs", nil, body)
+}
+
+func toolTaskRenew(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	taskID, err := a.requireString("task_id")
+	if err != nil {
+		return nil, err
+	}
+	leaseID, err := a.requireString("lease_id")
+	if err != nil {
+		return nil, err
+	}
+	ttl, err := a.requireInt("ttl_seconds")
+	if err != nil {
+		return nil, err
+	}
+	if ttl <= 0 || ttl > 86400 {
+		return nil, paramErrorf("argument %q must be between 1 and 86400", "ttl_seconds")
+	}
+	body := map[string]any{"lease_id": leaseID, "ttl_seconds": ttl}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/tasks/"+url.PathEscape(taskID)+"/lease/renew", nil, body)
+}
+
+func toolMistakeStatus(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	mistakeID, err := a.requireString("mistake_id")
+	if err != nil {
+		return nil, err
+	}
+	status, err := a.requireString("status")
+	if err != nil {
+		return nil, err
+	}
+	if err := requireEnum("status", status, "open", "resolved", "verified", "retired"); err != nil {
+		return nil, err
+	}
+	body := map[string]any{"status": status}
+	return doJSON(ctx, c, http.MethodPatch, "/v1/mistakes/"+url.PathEscape(mistakeID)+"/status", nil, body)
+}
+
+func toolLessonPropose(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	title, err := a.requireString("title")
+	if err != nil {
+		return nil, err
+	}
+	rule, err := a.requireString("rule")
+	if err != nil {
+		return nil, err
+	}
+	condition, err := a.requireString("condition")
+	if err != nil {
+		return nil, err
+	}
+	evidence, err := a.requireStringArray("evidence", 1)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"title":     title,
+		"rule":      rule,
+		"condition": condition,
+		"evidence":  evidence,
+	}
+	if scope, ok, err := a.optionalString("scope"); err != nil {
+		return nil, err
+	} else if ok && scope != "" {
+		if err := requireEnum("scope", scope, "project", "workspace", "org"); err != nil {
+			return nil, err
+		}
+		body["scope"] = scope
+	}
+	if expiresAt, ok, err := a.optionalString("expires_at"); err != nil {
+		return nil, err
+	} else if ok && expiresAt != "" {
+		body["expires_at"] = expiresAt
+	}
+	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/lessons", nil, body)
 }
 
 func toolCapture(ctx context.Context, c *client.Client, a *argReader) (any, error) {

@@ -19,11 +19,11 @@ Subcommands:
   index --project ID --key KEY
 `
 	memoriesPutUsage = `Usage: corvo memories put --project ID --key KEY (--content TEXT | --content-file PATH|-) --rationale TEXT
-       [--digest TEXT] [--expected-parent-hash TEXT] [--force] [--links JSON]
+       [--digest TEXT] [--expected-parent-hash TEXT] [--force] [--skip-redaction] [--links JSON]
 `
 	memoriesGetUsage = `Usage: corvo memories get --project ID --key KEY
 `
-	memoriesListUsage = `Usage: corvo memories list --project ID
+	memoriesListUsage = `Usage: corvo memories list --project ID [--limit N] [--offset N]
 `
 	memoriesHistoryUsage = `Usage: corvo memories history --project ID --key KEY
 `
@@ -48,7 +48,7 @@ Subcommands:
 `
 	graphUnlinkUsage = `Usage: corvo graph unlink --project ID --edge-id ID
 `
-	searchUsage = `Usage: corvo search --project ID --query Q [--limit N] [--mode hybrid|lexical|vector]
+	searchUsage = `Usage: corvo search --project ID --query Q [--limit N] [--mode hybrid|lexical|vector] [--include-content]
 `
 	contextUsage = `Usage: corvo context --project ID --query Q [--budget-tokens N] [--max-snippets N]
        [--limit N] [--mode hybrid|lexical|vector]
@@ -90,6 +90,7 @@ func (r *runner) cmdMemoriesPut(args []string) error {
 	digest := fs.String("digest", "", "digest")
 	expectedParent := fs.String("expected-parent-hash", "", "expected parent hash")
 	force := fs.Bool("force", false, "force overwrite")
+	skipRedaction := fs.Bool("skip-redaction", false, "store content verbatim for trusted documentation ingestion")
 	linksRaw := fs.String("links", "", "links JSON array")
 	if err := parseFlags(fs, args, memoriesPutUsage); err != nil {
 		return err
@@ -124,6 +125,9 @@ func (r *runner) cmdMemoriesPut(args []string) error {
 	}
 	if *force {
 		body["forced"] = true
+	}
+	if *skipRedaction {
+		body["skip_redaction"] = true
 	}
 	if wasSet(fs, "links") {
 		links, err := parseJSONObjectListFlag(memoriesPutUsage, "links", *linksRaw)
@@ -170,17 +174,23 @@ func (r *runner) cmdMemoriesGet(args []string) error {
 func (r *runner) cmdMemoriesList(args []string) error {
 	fs := flag.NewFlagSet("memories list", flag.ContinueOnError)
 	project := fs.String("project", "", "project ID")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, memoriesListUsage); err != nil {
 		return err
 	}
 	if err := requireFlag(memoriesListUsage, "project", *project); err != nil {
 		return err
 	}
+	params, err := parseListPage(memoriesListUsage, fs, *limit, *offset)
+	if err != nil {
+		return err
+	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListManifest(r.ctx, *project)
+	res, err := cl.GetPage(r.ctx, "/v1/projects/"+url.PathEscape(*project)+"/memories", params)
 	if err != nil {
 		return err
 	}
@@ -443,6 +453,7 @@ func (r *runner) cmdSearch(args []string) error {
 	queryText := fs.String("query", "", "search query")
 	limit := fs.Int("limit", 0, "result limit")
 	mode := fs.String("mode", "", "search mode: hybrid, lexical, or vector")
+	includeContent := fs.Bool("include-content", false, "include full chunk text in hits")
 	if err := parseFlags(fs, args, searchUsage); err != nil {
 		return err
 	}
@@ -464,6 +475,9 @@ func (r *runner) cmdSearch(args []string) error {
 			return err
 		}
 		body["mode"] = *mode
+	}
+	if *includeContent {
+		body["include_content"] = true
 	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {

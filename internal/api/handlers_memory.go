@@ -20,11 +20,13 @@ type storeMemoryRequest struct {
 	Rationale          string             `json:"rationale"`
 	ExpectedParentHash *string            `json:"expected_parent_hash,omitempty"`
 	Forced             bool               `json:"forced,omitempty"`
+	SkipRedaction      bool               `json:"skip_redaction,omitempty"`
 	Links              []memory.LinkInput `json:"links,omitempty"`
 }
 
 type listMemoriesResponse struct {
 	Memories []memory.ManifestEntry `json:"memories"`
+	ListPage
 }
 
 type listRevisionsResponse struct {
@@ -53,6 +55,7 @@ type searchRequest struct {
 	Limit          int       `json:"limit,omitempty"`
 	Mode           string    `json:"mode,omitempty"`
 	QueryEmbedding []float64 `json:"query_embedding,omitempty"`
+	IncludeContent bool      `json:"include_content,omitempty"`
 }
 
 type contextPackRequest struct {
@@ -103,6 +106,7 @@ func (s *server) handleStoreMemory(w http.ResponseWriter, r *http.Request) {
 		AuthorPrincipalID:  ac.actor.PrincipalID,
 		AuthorKind:         ac.actor.Kind,
 		Forced:             req.Forced,
+		SkipRedaction:      req.SkipRedaction,
 		ExpectedParentHash: req.ExpectedParentHash,
 		Links:              req.Links,
 	})
@@ -126,7 +130,7 @@ func (s *server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("memory service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "limit")
+	query, err := parseListQuery(r, "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -136,12 +140,17 @@ func (s *server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	memories, err := s.memory.ListManifest(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit)
+	memories, hasMore, err := s.memory.ListManifestPage(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -149,7 +158,7 @@ func (s *server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 	if memories == nil {
 		memories = []memory.ManifestEntry{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listMemoriesResponse{Memories: memories})
+	httpapi.WriteJSON(w, http.StatusOK, listMemoriesResponse{Memories: memories, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleGetMemory(w http.ResponseWriter, r *http.Request) {
@@ -449,6 +458,11 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
+	}
+	if !req.IncludeContent {
+		for i := range result.Hits {
+			result.Hits[i].Text = ""
+		}
 	}
 	httpapi.WriteJSON(w, http.StatusOK, result)
 }

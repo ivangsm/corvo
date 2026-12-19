@@ -418,43 +418,60 @@ func (s *Service) CreateProject(ctx context.Context, actor events.Actor, meta ev
 // If workspaceID is nonempty, it must exist in orgID and results are filtered
 // to that workspace. The returned slice is always non-nil.
 func (s *Service) ListProjects(ctx context.Context, actor events.Actor, orgID, workspaceID string, limit ...int) ([]Project, error) {
+	items, _, err := s.ListProjectsPage(ctx, actor, orgID, workspaceID, normalizeListLimitArg(limit), 0)
+	return items, err
+}
+
+func (s *Service) ListProjectsPage(ctx context.Context, actor events.Actor, orgID, workspaceID string, limit, offset int) ([]Project, bool, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if s == nil || s.s == nil {
-		return nil, fmt.Errorf("identity: store is not configured")
+		return nil, false, fmt.Errorf("identity: store is not configured")
 	}
-	maxResults := normalizeListLimitArg(limit)
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
 	if workspaceID != "" {
 		wsRows, err := queryRows(ctx, s.s,
 			`SELECT record::id(id) AS id, org_id FROM workspace WHERE id = type::record('workspace', $workspace_id) LIMIT 1;`,
 			map[string]any{"workspace_id": workspaceID})
 		if err != nil {
-			return nil, fmt.Errorf("identity: read workspace: %w", err)
+			return nil, false, fmt.Errorf("identity: read workspace: %w", err)
 		}
 		if len(wsRows) == 0 || stringValue(wsRows[0]["org_id"]) != orgID {
-			return nil, apperr.NotFound("workspace not found")
+			return nil, false, apperr.NotFound("workspace not found")
 		}
 		rows, err := queryRows(ctx, s.s,
 			`SELECT `+projectProjection+` FROM project
 				WHERE org_id = $org_id AND workspace_id = $workspace_id
-				ORDER BY created_at ASC, id ASC LIMIT $limit;`,
-			map[string]any{"org_id": orgID, "workspace_id": workspaceID, "limit": maxResults})
+				ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`,
+			map[string]any{"org_id": orgID, "workspace_id": workspaceID, "limit": limit + 1, "offset": offset})
 		if err != nil {
-			return nil, fmt.Errorf("identity: list projects: %w", err)
+			return nil, false, fmt.Errorf("identity: list projects: %w", err)
 		}
-		return decodeProjects(rows)
+		hasMore := len(rows) > limit
+		if hasMore {
+			rows = rows[:limit]
+		}
+		items, err := decodeProjects(rows)
+		return items, hasMore, err
 	}
-
 	rows, err := queryRows(ctx, s.s,
 		`SELECT `+projectProjection+` FROM project
 			WHERE org_id = $org_id
-			ORDER BY created_at ASC, id ASC LIMIT $limit;`,
-		map[string]any{"org_id": orgID, "limit": maxResults})
+			ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`,
+		map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset})
 	if err != nil {
-		return nil, fmt.Errorf("identity: list projects: %w", err)
+		return nil, false, fmt.Errorf("identity: list projects: %w", err)
 	}
-	return decodeProjects(rows)
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	items, err := decodeProjects(rows)
+	return items, hasMore, err
 }
 
 func decodeOrganization(row map[string]any) (Organization, error) {

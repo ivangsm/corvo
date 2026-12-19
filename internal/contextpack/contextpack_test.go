@@ -303,8 +303,12 @@ func TestBuildPrioritizesInstructionsThenLessonsThenCitations(t *testing.T) {
 	if len(bundle.Citations) != 2 {
 		t.Fatalf("citations = %d, want 2", len(bundle.Citations))
 	}
-	if retStub.budget.MaxTokens != retUsed || retStub.budget.MaxSnippets != DefaultMaxMemorySnippets {
-		t.Fatalf("retriever budget = %+v, want MaxTokens %d MaxSnippets %d", retStub.budget, retUsed, DefaultMaxMemorySnippets)
+	wantDefaultSnippets := retUsed / DefaultTokensPerSnippet
+	if wantDefaultSnippets < 1 {
+		wantDefaultSnippets = 1
+	}
+	if retStub.budget.MaxTokens != retUsed || retStub.budget.MaxSnippets != wantDefaultSnippets {
+		t.Fatalf("retriever budget = %+v, want MaxTokens %d MaxSnippets %d", retStub.budget, retUsed, wantDefaultSnippets)
 	}
 	if bundle.UsedTokens != total || bundle.BudgetTokens != total {
 		t.Fatalf("tokens used=%d budget=%d, want %d", bundle.UsedTokens, bundle.BudgetTokens, total)
@@ -462,11 +466,19 @@ func TestBuildDefaults(t *testing.T) {
 	if retStub.budget.MaxTokens != wantRemaining {
 		t.Fatalf("retriever MaxTokens = %d, want %d", retStub.budget.MaxTokens, wantRemaining)
 	}
-	if retStub.budget.MaxSnippets != DefaultMaxMemorySnippets {
-		t.Fatalf("retriever MaxSnippets = %d, want %d", retStub.budget.MaxSnippets, DefaultMaxMemorySnippets)
+	wantCap := wantRemaining / DefaultTokensPerSnippet
+	if wantCap < 1 {
+		wantCap = 1
 	}
-	if retStub.req.Limit != 20 {
-		t.Fatalf("retriever Limit = %d, want 20", retStub.req.Limit)
+	if retStub.budget.MaxSnippets != wantCap {
+		t.Fatalf("retriever MaxSnippets = %d, want %d", retStub.budget.MaxSnippets, wantCap)
+	}
+	wantLimit := max(20, wantCap*2)
+	if wantLimit > 50 {
+		wantLimit = 50
+	}
+	if retStub.req.Limit != wantLimit {
+		t.Fatalf("retriever Limit = %d, want %d", retStub.req.Limit, wantLimit)
 	}
 	if bundle.UsedTokens != instructionCost(instr[0])+lessonCost(lessons[0])+7 {
 		t.Fatalf("UsedTokens = %d", bundle.UsedTokens)
@@ -662,7 +674,7 @@ func TestBuildRetrieverReceivesRemainingBudgetAndLimit(t *testing.T) {
 	lesson := lessItem("lesson_1", "Title", "Rule", "Condition")
 	instrTokens := instructionCost(instr[0])
 	lessonTokens := lessonCost(lesson)
-	const remaining = 37
+	const remaining = 120
 	total := instrTokens + lessonTokens + remaining
 
 	cases := []struct {
@@ -670,7 +682,7 @@ func TestBuildRetrieverReceivesRemainingBudgetAndLimit(t *testing.T) {
 		wantLimit   int
 		wantCap     int
 	}{
-		{0, 20, DefaultMaxMemorySnippets},
+		{0, 20, 2},
 		{1, 20, 1},
 		{5, 20, 5},
 		{10, 20, 10},
@@ -1002,5 +1014,16 @@ func TestBundleJSONEnvelopeShape(t *testing.T) {
 		if len(arr) != 0 {
 			t.Errorf("%s = %v, want empty array", key, arr)
 		}
+	}
+}
+
+func TestDefaultSnippetCapScalesWithRemainingBudget(t *testing.T) {
+	retStub := &stubRetriever{pack: retrieval.ContextPack{UsedTokens: 0}}
+	bundle, err := New(retStub, nil, nil).Build(context.Background(), events.Actor{}, "org", "", "proj", "query", Budget{TotalTokens: 1000})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if bundle.BudgetTokens != 1000 || retStub.budget.MaxTokens != 1000 || retStub.budget.MaxSnippets != 20 || retStub.req.Limit != 40 {
+		t.Fatalf("scaled budget = %+v req=%+v bundle=%+v, want snippets 20 and limit 40", retStub.budget, retStub.req, bundle)
 	}
 }

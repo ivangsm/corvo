@@ -14,8 +14,8 @@ func TestStringCoversExtendedSecretForms(t *testing.T) {
 	}{
 		{
 			name:    "prefixed and suffixed key value pairs",
-			input:   "db_password=supersecret surreal_password: alpha bootstrap_token=beta access_token=gamma webhook_secret=delta",
-			secrets: []string{"supersecret", "alpha", "beta", "gamma", "delta"},
+			input:   "db_password=supersecret surreal_password: alpha bootstrap_token=beta access_token=gamma webhook_secret=delta db.password=dottedsecret spring.datasource.password=multidotsecret",
+			secrets: []string{"supersecret", "alpha", "beta", "gamma", "delta", "dottedsecret", "multidotsecret"},
 			want:    "db_password=[REDACTED]",
 		},
 		{
@@ -44,8 +44,8 @@ func TestStringCoversExtendedSecretForms(t *testing.T) {
 		},
 		{
 			name:    "github slack and corvo tokens glued to word chars",
-			input:   "xghp_abcd1234ref x_xoxb-1234-abcdef letcorvo_abcdef12345end ghp_plain1234 xoxb-plain-1234 corvo_plain1234",
-			secrets: []string{"ghp_abcd1234ref", "xoxb-1234-abcdef", "corvo_abcdef12345end", "ghp_plain1234", "xoxb-plain-1234", "corvo_plain1234"},
+			input:   "xghp_abcd1234ref x_xoxb-1234-abcdef letcorvo_abcdef1234567890abcdef1234567890end ghp_plain1234 xoxb-plain-1234 corvo_plain1234567890abcdef1234567890abcd",
+			secrets: []string{"ghp_abcd1234ref", "xoxb-1234-abcdef", "corvo_abcdef1234567890abcdef1234567890end", "ghp_plain1234", "xoxb-plain-1234", "corvo_plain1234567890abcdef1234567890abcd"},
 			want:    "[REDACTED]",
 		},
 	}
@@ -68,6 +68,28 @@ func TestStringCoversExtendedSecretForms(t *testing.T) {
 				t.Fatalf("redaction not idempotent: first %q second (%q, %v)", out, again, changedAgain)
 			}
 		})
+	}
+}
+
+func TestStringPreservesDocumentationAndIdentifierExamples(t *testing.T) {
+	cases := []string{
+		"API_KEY_REQUIRED: \"true\"",
+		"API_KEY=${API_KEY:?set API_KEY}",
+		"API_KEY=your-api-key",
+		`-H "X-API-Key: $KEY"`,
+		`and not http.cookie contains "session_token=")`,
+		`access_key: ""`,
+		`--dart-define=CONTRACT_TOKEN="$(cat /tmp/token)"`,
+		`IMAGE_API_KEY=(required in env)`,
+		"use corvo_context and corvo_search before acting; corvo_project_id is an id",
+		"`src/middleware/api-key.ts:110-139`",
+		`{"password":"test1234","session_token":"test"}`,
+	}
+	for _, input := range cases {
+		out, changed := String(input)
+		if changed || out != input {
+			t.Fatalf("String(%q) = (%q, %v), want unchanged", input, out, changed)
+		}
 	}
 }
 

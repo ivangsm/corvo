@@ -18,7 +18,11 @@ type listLimitsTokensResponse struct {
 }
 
 type listLimitsMemoriesResponse struct {
-	Memories []memory.ManifestEntry `json:"memories"`
+	Memories   []memory.ManifestEntry `json:"memories"`
+	Limit      int                    `json:"limit"`
+	Offset     int                    `json:"offset"`
+	Truncated  bool                   `json:"truncated"`
+	NextOffset *int                   `json:"next_offset"`
 }
 
 func TestListEndpointLimits(t *testing.T) {
@@ -68,8 +72,18 @@ func TestListEndpointLimits(t *testing.T) {
 	}
 	allMemories := decodeBodyAt[listLimitsMemoriesResponse](t,
 		env.doWithToken(http.MethodGet, base+"/memories", fx.Token, nil), http.StatusOK)
-	if len(allMemories.Memories) != 2 {
-		t.Fatalf("memories default limit = %d, want 2", len(allMemories.Memories))
+	if len(allMemories.Memories) != 2 || allMemories.Truncated || allMemories.NextOffset != nil {
+		t.Fatalf("memories default limit = %d truncated=%v next=%v, want 2 complete", len(allMemories.Memories), allMemories.Truncated, allMemories.NextOffset)
+	}
+	page1 := decodeBodyAt[listLimitsMemoriesResponse](t,
+		env.doWithToken(http.MethodGet, base+"/memories?limit=1&offset=0", fx.Token, nil), http.StatusOK)
+	if len(page1.Memories) != 1 || !page1.Truncated || page1.NextOffset == nil || *page1.NextOffset != 1 || page1.Offset != 0 || page1.Limit != 1 {
+		t.Fatalf("memory page1 = %+v, want one item truncated with next_offset=1", page1)
+	}
+	page2 := decodeBodyAt[listLimitsMemoriesResponse](t,
+		env.doWithToken(http.MethodGet, base+"/memories?limit=1&offset=1", fx.Token, nil), http.StatusOK)
+	if len(page2.Memories) != 1 || page2.Truncated || page2.NextOffset != nil || page2.Memories[0].Key == page1.Memories[0].Key {
+		t.Fatalf("memory page2 = %+v, want second distinct item without truncation", page2)
 	}
 
 	for _, target := range []string{
@@ -79,6 +93,8 @@ func TestListEndpointLimits(t *testing.T) {
 		"/v1/principals?limit=abc",
 		"/v1/tokens?limit=0",
 		base + "/memories?limit=201",
+		base + "/memories?offset=-1",
+		base + "/memories?offset=abc",
 	} {
 		rec := env.doWithToken(http.MethodGet, target, fx.Token, nil)
 		assertError(t, rec, http.StatusBadRequest, "invalid_argument", "")

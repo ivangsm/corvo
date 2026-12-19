@@ -42,9 +42,10 @@ func run(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, getenv 
 		return 1
 	}
 	server, err := mcp.New(mcp.Config{
-		Client:  apiClient,
-		Version: mcp.DefaultVersion,
-		Stderr:  stderr,
+		Client:       apiClient,
+		Version:      mcp.DefaultVersion,
+		Instructions: mcp.DefaultInstructions,
+		Stderr:       stderr,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "corvo-mcp: %v\n", err)

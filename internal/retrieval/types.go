@@ -66,6 +66,10 @@ type SearchRequest struct {
 	QueryEmbedding []float64
 	Limit          int
 	Mode           SearchMode
+	// IncludeContent preserves full chunk text in SearchHit.Text for trusted
+	// internal callers. Public search responses omit full text by default and
+	// return budgeted snippets instead.
+	IncludeContent bool
 }
 
 // SearchHit is one ranked chunk result.
@@ -76,7 +80,7 @@ type SearchHit struct {
 	RevisionSeq  int     `json:"revision_seq"`
 	RevisionHash string  `json:"revision_hash"`
 	ChunkIndex   int     `json:"chunk_index"`
-	Text         string  `json:"text"`
+	Text         string  `json:"text,omitempty"`
 	Snippet      string  `json:"snippet"`
 	Score        float64 `json:"score"`
 	LexicalRank  *int    `json:"lexical_rank,omitempty"`
@@ -99,14 +103,19 @@ type ContextBudget struct {
 
 // ContextPack is a budgeted set of cited snippets for a query.
 type ContextPack struct {
-	Query        string     `json:"query"`
-	BudgetTokens int        `json:"budget_tokens"`
-	UsedTokens   int        `json:"used_tokens"`
-	Truncated    bool       `json:"truncated"`
-	Omitted      int        `json:"omitted"`
-	Citations    []Citation `json:"citations"`
-	Degraded     bool       `json:"degraded,omitempty"`
-	Warnings     []string   `json:"warnings,omitempty"`
+	Query        string `json:"query"`
+	BudgetTokens int    `json:"budget_tokens"`
+	UsedTokens   int    `json:"used_tokens"`
+	Truncated    bool   `json:"truncated"`
+	Omitted      int    `json:"omitted"`
+	// OmittedByBudget counts hits skipped because the next snippet would exceed
+	// the token budget; OmittedBySnippetLimit counts hits skipped because the
+	// configured snippet cap was reached.
+	OmittedByBudget       int        `json:"omitted_by_budget,omitempty"`
+	OmittedBySnippetLimit int        `json:"omitted_by_snippet_limit,omitempty"`
+	Citations             []Citation `json:"citations"`
+	Degraded              bool       `json:"degraded,omitempty"`
+	Warnings              []string   `json:"warnings,omitempty"`
 }
 
 // Citation is one cited snippet in a context pack.
@@ -117,7 +126,7 @@ type Citation struct {
 	RevisionSeq  int     `json:"revision_seq"`
 	RevisionHash string  `json:"revision_hash"`
 	ChunkIndex   int     `json:"chunk_index"`
-	Text         string  `json:"text"`
+	Text         string  `json:"text,omitempty"`
 	Snippet      string  `json:"snippet"`
 	Score        float64 `json:"score"`
 }

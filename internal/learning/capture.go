@@ -42,6 +42,21 @@ var (
 	}
 )
 
+func validCaptureKind(kind string) bool {
+	if kind == "" || len(kind) > maxKindLength {
+		return false
+	}
+	for i, r := range kind {
+		isLower := r >= 'a' && r <= 'z'
+		isDigit := r >= '0' && r <= '9'
+		isSep := r == '.' || r == '_' || r == '-'
+		if !(isLower || isDigit || (i > 0 && isSep)) {
+			return false
+		}
+	}
+	return true
+}
+
 func captureDedupeLock(key string) *sync.Mutex {
 	hasher := fnv.New32a()
 	_, _ = hasher.Write([]byte(key))
@@ -84,6 +99,9 @@ func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta ev
 	kind, err := cleanRequiredToken("kind", in.Kind, maxKindLength)
 	if err != nil {
 		return RecordCaptureResult{}, err
+	}
+	if !validCaptureKind(kind) {
+		return RecordCaptureResult{}, apperr.Invalid("kind must be lowercase alphanumeric with ., _, or - (max 200 characters)")
 	}
 	summary, summaryRedacted, err := redactAndCleanText("summary", in.Summary, maxSummaryLength, true)
 	if err != nil {
@@ -259,35 +277,49 @@ func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta ev
 // capture events in the organization are returned. The slice is always
 // non-nil. An optional limit defaults to 200 and is capped at 200.
 func (s *Service) ListCaptureEvents(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]CaptureEvent, error) {
+	items, _, err := s.ListCaptureEventsPage(ctx, actor, orgID, projectID, normalizeListLimitArg(limit), 0)
+	return items, err
+}
+
+// ListCaptureEventsPage returns one ordered page of capture events and reports
+// whether more events exist after this page.
+func (s *Service) ListCaptureEventsPage(ctx context.Context, actor events.Actor, orgID, projectID string, limit, offset int) ([]CaptureEvent, bool, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	cleanProjectID, err := cleanOptionalToken("project_id", projectID, maxTokenLength)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	st, err := s.requireStore()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := validateTenantScope(ctx, st, orgID, "", cleanProjectID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
 	query := `SELECT ` + captureProjection + ` FROM capture_event WHERE org_id = $org_id`
-	vars := map[string]any{"org_id": orgID, "limit": normalizeListLimitArg(limit)}
+	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
 	if cleanProjectID != "" {
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = cleanProjectID
 	}
-	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
 	rows, err := queryRows(ctx, st, query, vars)
 	if err != nil {
-		return nil, fmt.Errorf("learning: list capture events: %w", err)
+		return nil, false, fmt.Errorf("learning: list capture events: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
 	}
 	out := make([]CaptureEvent, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, decodeCapture(row))
 	}
-	return out, nil
+	return out, hasMore, nil
 }

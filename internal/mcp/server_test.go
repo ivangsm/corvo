@@ -349,8 +349,8 @@ func TestToolsListCatalog(t *testing.T) {
 	if !ok {
 		t.Fatalf("tools = %T, want array", result["tools"])
 	}
-	if len(toolsValue) != 15 {
-		t.Fatalf("tools count = %d, want 15", len(toolsValue))
+	if len(toolsValue) != 18 {
+		t.Fatalf("tools count = %d, want 18", len(toolsValue))
 	}
 
 	wantRequired := map[string][]string{
@@ -362,10 +362,13 @@ func TestToolsListCatalog(t *testing.T) {
 		"corvo_task_create":            {"project_id", "title"},
 		"corvo_task_claim":             {"project_id"},
 		"corvo_task_transition":        {"project_id", "task_id", "to_status"},
+		"corvo_task_renew":             {"project_id", "task_id", "lease_id", "ttl_seconds"},
 		"corvo_task_handoff":           {"project_id", "task_id", "lease_id", "outcome", "summary", "evidence"},
 		"corvo_capture":                {"project_id", "source", "kind", "summary", "content"},
 		"corvo_feedback":               {"project_id", "target_type", "target_id", "outcome", "note"},
 		"corvo_mistake":                {"project_id", "root_cause", "correction", "recurrence_trigger", "verification"},
+		"corvo_mistake_status":         {"mistake_id", "status"},
+		"corvo_lesson_propose":         {"project_id", "title", "rule", "condition", "evidence"},
 		"corvo_instructions_effective": {},
 		"corvo_lessons_active":         {},
 		"corvo_confirmation_request":   {"action_type", "action_digest", "target_type", "target_id", "target_version", "execution_mode"},
@@ -624,6 +627,15 @@ func TestToolsCallAllToolsExactRequests(t *testing.T) {
 			responseBody: `{"id":"tsk_1","status":"done"}`,
 		},
 		{
+			name:         "task_renew",
+			tool:         "corvo_task_renew",
+			args:         map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "ttl_seconds": 120},
+			wantMethod:   http.MethodPost,
+			wantPath:     "/v1/projects/prj_1/tasks/tsk_1/lease/renew",
+			wantBody:     map[string]any{"lease_id": "lease_1", "ttl_seconds": 120},
+			responseBody: `{"id":"tsk_1","lease_id":"lease_1"}`,
+		},
+		{
 			name: "task_handoff",
 			tool: "corvo_task_handoff",
 			args: map[string]any{
@@ -704,6 +716,39 @@ func TestToolsCallAllToolsExactRequests(t *testing.T) {
 				"scope":              "project",
 			},
 			responseBody: `{"id":"mst_1","status":"open"}`,
+		},
+		{
+			name:         "mistake_status",
+			tool:         "corvo_mistake_status",
+			args:         map[string]any{"mistake_id": "mst_1", "status": "resolved"},
+			wantMethod:   http.MethodPatch,
+			wantPath:     "/v1/mistakes/mst_1/status",
+			wantBody:     map[string]any{"status": "resolved"},
+			responseBody: `{"id":"mst_1","status":"resolved"}`,
+		},
+		{
+			name: "lesson_propose",
+			tool: "corvo_lesson_propose",
+			args: map[string]any{
+				"project_id": "prj_1",
+				"title":      "Verify source before acting",
+				"rule":       "Read the canonical source first.",
+				"condition":  "when a snippet is insufficient",
+				"evidence":   []any{"docs/key", "test:ok"},
+				"scope":      "project",
+				"expires_at": "2026-12-20T00:00:00Z",
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/v1/projects/prj_1/lessons",
+			wantBody: map[string]any{
+				"title":      "Verify source before acting",
+				"rule":       "Read the canonical source first.",
+				"condition":  "when a snippet is insufficient",
+				"evidence":   []any{"docs/key", "test:ok"},
+				"scope":      "project",
+				"expires_at": "2026-12-20T00:00:00Z",
+			},
+			responseBody: `{"id":"les_1","status":"proposed"}`,
 		},
 		{
 			name:         "instructions_effective",
@@ -990,6 +1035,10 @@ func TestToolsCallValidationErrors(t *testing.T) {
 		{name: "handoff_empty_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s", "evidence": []any{}})},
 		{name: "handoff_non_string_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s", "evidence": []any{"ok", 7}})},
 		{name: "handoff_blank_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s", "evidence": []any{""}})},
+		{name: "renew_zero_ttl", method: "tools/call", params: callParams("corvo_task_renew", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lse_1", "ttl_seconds": 0})},
+		{name: "mistake_status_invalid", method: "tools/call", params: callParams("corvo_mistake_status", map[string]any{"mistake_id": "mst_1", "status": "unknown"})},
+		{name: "lesson_propose_empty_evidence", method: "tools/call", params: callParams("corvo_lesson_propose", map[string]any{"project_id": "prj_1", "title": "T", "rule": "R", "condition": "C", "evidence": []any{}})},
+		{name: "lesson_propose_invalid_scope", method: "tools/call", params: callParams("corvo_lesson_propose", map[string]any{"project_id": "prj_1", "title": "T", "rule": "R", "condition": "C", "evidence": []any{"e"}, "scope": "global"})},
 		{name: "claim_zero_ttl", method: "tools/call", params: callParams("corvo_task_claim", map[string]any{"project_id": "prj_1", "lease_ttl_seconds": 0})},
 		{name: "claim_too_large_ttl", method: "tools/call", params: callParams("corvo_task_claim", map[string]any{"project_id": "prj_1", "lease_ttl_seconds": 86401})},
 		{name: "confirmation_missing_digest", method: "tools/call", params: callParams("corvo_confirmation_request", map[string]any{"action_type": "delete_memory", "target_type": "memory", "target_id": "mem_1", "target_version": "1", "execution_mode": "interactive"})},
