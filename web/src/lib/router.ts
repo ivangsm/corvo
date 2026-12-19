@@ -76,7 +76,7 @@ export function initRouter() {
   if (!window.location.hash) {
     window.history.replaceState(null, '', parsed.hash)
   }
-  stack.push(parsed.hash)
+  stack.splice(0, stack.length, parsed.hash)
   index = 0
   applyHash(parsed.hash)
   window.addEventListener('hashchange', handleHashChange)
