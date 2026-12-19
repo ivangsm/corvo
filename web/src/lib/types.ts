@@ -101,6 +101,14 @@ export interface SessionResponse {
   token: TokenMetadata
 }
 
+// Pagination metadata embedded in list responses.
+export interface ListPage {
+  limit: number
+  offset: number
+  truncated: boolean
+  next_offset?: number | null
+}
+
 export interface StateDef {
   name: string
   wip_limit?: number | null
@@ -204,6 +212,10 @@ export interface MemoryManifestEntry {
   revision: number
   head_hash: string
   updated_at: string
+}
+
+export interface MemoryListResponse extends ListPage {
+  memories: MemoryManifestEntry[]
 }
 
 export interface MemoryEntry {
@@ -345,6 +357,10 @@ export interface Lesson {
   expires_at?: string | null
   created_at: string
   updated_at: string
+}
+
+export interface LessonListResponse extends ListPage {
+  lessons: Lesson[]
 }
 
 export interface AuditEvent {

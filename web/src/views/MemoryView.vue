@@ -4,11 +4,13 @@ import EmptyState from '../components/EmptyState.vue'
 import ErrorBanner from '../components/ErrorBanner.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import PaginationStatus from '../components/PaginationStatus.vue'
 import ProjectSelect from '../components/ProjectSelect.vue'
 import SideDrawer from '../components/SideDrawer.vue'
 import Spinner from '../components/Spinner.vue'
 import { apiGet, apiPost, errorDetail, errorText } from '../lib/api'
 import { formatDateTime, relativeTime, shortHash } from '../lib/format'
+import { appendPage, DEFAULT_PAGE_SIZE, nextPageOffset, normalizeListPage } from '../lib/pagination'
 import { setQuery, useRoute } from '../lib/router'
 import {
   activeProject,
@@ -19,7 +21,9 @@ import {
 import { toastError, toastSuccess } from '../lib/toast'
 import type {
   IndexResult,
+  ListPage,
   MemoryEntry,
+  MemoryListResponse,
   MemoryManifestEntry,
   MemoryRevision,
   SearchHit,
@@ -34,8 +38,14 @@ const project = computed(() => activeProject.value)
 
 const manifest = ref<MemoryManifestEntry[]>([])
 const manifestLoading = ref(false)
+const manifestLoadingMore = ref(false)
 const manifestError = ref('')
+const manifestMoreError = ref('')
+const manifestPage = ref<ListPage | null>(null)
 const manifestFilter = ref('')
+const manifestTruncated = computed(() => manifestPage.value?.truncated === true)
+const manifestHasMore = computed(() => nextPageOffset(manifestPage.value) !== undefined)
+let manifestSeq = 0
 
 const filteredManifest = computed(() => {
   const needle = manifestFilter.value.trim().toLowerCase()
@@ -45,21 +55,67 @@ const filteredManifest = computed(() => {
   )
 })
 
-async function loadManifest(pid: string) {
+function resetManifestPagination() {
+  manifestSeq += 1
+  manifestPage.value = null
+  manifestLoadingMore.value = false
+  manifestMoreError.value = ''
+}
+
+async function loadManifest(pid: string, opts: { append?: boolean } = {}) {
+  if (opts.append) {
+    if (manifestLoading.value || manifestLoadingMore.value) return
+    const offset = nextPageOffset(manifestPage.value)
+    if (offset === undefined) return
+    const seq = manifestSeq
+    manifestLoadingMore.value = true
+    manifestMoreError.value = ''
+    try {
+      const res = await apiGet<MemoryListResponse>(`/v1/projects/${enc(pid)}/memories`, {
+        limit: DEFAULT_PAGE_SIZE,
+        offset,
+      })
+      if (seq !== manifestSeq || pid !== activeProjectId.value) return
+      const items = Array.isArray(res?.memories) ? res.memories : []
+      manifest.value = appendPage(manifest.value, items, (m) => m.id)
+      manifestPage.value = normalizeListPage(res)
+      manifestError.value = ''
+    } catch (err) {
+      if (seq !== manifestSeq || pid !== activeProjectId.value) return
+      manifestMoreError.value = errorText(err, 'Could not load more memories')
+    } finally {
+      if (seq === manifestSeq && pid === activeProjectId.value) manifestLoadingMore.value = false
+    }
+    return
+  }
+  const seq = ++manifestSeq
   manifestLoading.value = true
+  manifestLoadingMore.value = false
   manifestError.value = ''
+  manifestMoreError.value = ''
+  manifestPage.value = null
   try {
-    const res = await apiGet<{ memories?: MemoryManifestEntry[] }>(`/v1/projects/${enc(pid)}/memories`)
+    const res = await apiGet<MemoryListResponse>(`/v1/projects/${enc(pid)}/memories`, {
+      limit: DEFAULT_PAGE_SIZE,
+      offset: 0,
+    })
+    if (seq !== manifestSeq || pid !== activeProjectId.value) return
     manifest.value = Array.isArray(res?.memories) ? res.memories : []
+    manifestPage.value = normalizeListPage(res)
   } catch (err) {
+    if (seq !== manifestSeq || pid !== activeProjectId.value) return
     manifestError.value = errorText(err, 'Could not load memories')
   } finally {
-    manifestLoading.value = false
+    if (seq === manifestSeq && pid === activeProjectId.value) manifestLoading.value = false
   }
 }
 
 function reloadManifest() {
   if (activeProjectId.value) void loadManifest(activeProjectId.value)
+}
+
+function loadMoreManifest() {
+  if (activeProjectId.value) void loadManifest(activeProjectId.value, { append: true })
 }
 
 /* ------------------------------- Search ------------------------------- */
@@ -243,6 +299,9 @@ watch(
     if (prev !== undefined) {
       // Reset project-scoped state when switching projects.
       manifest.value = []
+      manifestLoading.value = false
+      manifestError.value = ''
+      resetManifestPagination()
       clearSearch()
       manifestFilter.value = ''
       if (selectedKey.value) setQuery({ memory: undefined }, { replace: true })
@@ -511,7 +570,12 @@ function variantClass(key: string): string {
         <section class="mt-5">
           <div class="mb-2 flex flex-wrap items-center gap-2">
             <h2 class="text-sm font-semibold text-mist-100">Manifest</h2>
-            <span class="chip bg-ink-700/70 text-mist-300 ring-1 ring-ink-600">{{ manifest.length }} active</span>
+            <span
+              class="chip bg-ink-700/70 text-mist-300 ring-1 ring-ink-600"
+              :title="manifestTruncated ? 'Loaded page is truncated; more memories exist' : undefined"
+            >
+              {{ manifest.length }}{{ manifestTruncated ? '+' : '' }} active
+            </span>
             <div class="relative ml-auto w-[200px] max-w-full">
               <span class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-mist-400">
                 <Icon name="filter" :size="13" />
@@ -578,6 +642,16 @@ function variantClass(key: string): string {
               </div>
             </li>
           </ul>
+
+          <PaginationStatus
+            :loaded="manifest.length"
+            label="active memories"
+            :truncated="manifestTruncated"
+            :has-more="manifestHasMore"
+            :loading-more="manifestLoadingMore"
+            :error="manifestMoreError"
+            @load-more="loadMoreManifest"
+          />
         </section>
       </div>
     </div>

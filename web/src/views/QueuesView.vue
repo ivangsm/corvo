@@ -3,13 +3,15 @@ import { computed, reactive, ref, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import ErrorBanner from '../components/ErrorBanner.vue'
 import Icon from '../components/Icon.vue'
+import PaginationStatus from '../components/PaginationStatus.vue'
 import ProjectSelect from '../components/ProjectSelect.vue'
 import Spinner from '../components/Spinner.vue'
 import { ApiError, apiGet, apiPost, errorDetail, errorText } from '../lib/api'
 import { formatDateTime, parseEvidence, shortHash, shortId } from '../lib/format'
+import { appendPage, DEFAULT_PAGE_SIZE, nextPageOffset, normalizeListPage } from '../lib/pagination'
 import { activeProjectId, principalName, profileForPrincipalId } from '../lib/store'
 import { toastError, toastSuccess } from '../lib/toast'
-import type { ConfirmationRecord, ConflictRecord, Lesson } from '../lib/types'
+import type { ConfirmationRecord, ConflictRecord, Lesson, LessonListResponse, ListPage } from '../lib/types'
 
 type TabKey = 'conflicts' | 'confirmations' | 'reviews' | 'proposed' | 'active'
 
@@ -36,13 +38,25 @@ const reviewsLoaded = ref(false)
 
 const proposed = ref<Lesson[]>([])
 const proposedLoading = ref(false)
+const proposedLoadingMore = ref(false)
 const proposedError = ref('')
+const proposedMoreError = ref('')
 const proposedLoaded = ref(false)
+const proposedPage = ref<ListPage | null>(null)
+const proposedTruncated = computed(() => proposedPage.value?.truncated === true)
+const proposedHasMore = computed(() => nextPageOffset(proposedPage.value) !== undefined)
+let proposedSeq = 0
 
 const active = ref<Lesson[]>([])
 const activeLoading = ref(false)
+const activeLoadingMore = ref(false)
 const activeError = ref('')
+const activeMoreError = ref('')
 const activeLoaded = ref(false)
+const activePage = ref<ListPage | null>(null)
+const activeTruncated = computed(() => activePage.value?.truncated === true)
+const activeHasMore = computed(() => nextPageOffset(activePage.value) !== undefined)
+let activeSeq = 0
 
 /* ------------------------------ Form state ------------------------------ */
 
@@ -84,12 +98,22 @@ function resetSections() {
   pendingError.value = ''
   reviewsError.value = ''
   proposedError.value = ''
+  proposedMoreError.value = ''
   activeError.value = ''
+  activeMoreError.value = ''
   conflictsLoaded.value = false
   pendingLoaded.value = false
   reviewsLoaded.value = false
   proposedLoaded.value = false
   activeLoaded.value = false
+  proposedSeq += 1
+  activeSeq += 1
+  proposedPage.value = null
+  proposedLoading.value = false
+  proposedLoadingMore.value = false
+  activePage.value = null
+  activeLoading.value = false
+  activeLoadingMore.value = false
   pendingAction.value = null
   for (const rec of [conflictReasons, confirmReasons, reviewNotes, proposeNotes, retireNotes, cardErrors]) {
     for (const k of Object.keys(rec)) delete rec[k]
@@ -152,40 +176,118 @@ async function loadReviews(pid: string) {
   }
 }
 
-async function loadProposed(pid: string) {
+async function loadProposed(pid: string, opts: { append?: boolean } = {}) {
+  if (opts.append) {
+    if (proposedLoading.value || proposedLoadingMore.value) return
+    const offset = nextPageOffset(proposedPage.value)
+    if (offset === undefined) return
+    const seq = proposedSeq
+    proposedLoadingMore.value = true
+    proposedMoreError.value = ''
+    try {
+      const res = await apiGet<LessonListResponse>('/v1/lessons/proposed', {
+        project_id: pid,
+        limit: DEFAULT_PAGE_SIZE,
+        offset,
+      })
+      if (seq !== proposedSeq || pid !== activeProjectId.value) return
+      const items = Array.isArray(res?.lessons) ? res.lessons : []
+      proposed.value = appendPage(proposed.value, items, (l) => l.id)
+      proposedPage.value = normalizeListPage(res)
+    } catch (err) {
+      if (seq !== proposedSeq || pid !== activeProjectId.value) return
+      proposedMoreError.value = sectionError(err, 'Could not load more proposed lessons')
+    } finally {
+      if (seq === proposedSeq && pid === activeProjectId.value) proposedLoadingMore.value = false
+    }
+    return
+  }
+  const seq = ++proposedSeq
   proposedLoading.value = true
+  proposedLoadingMore.value = false
   proposedError.value = ''
+  proposedMoreError.value = ''
+  proposedPage.value = null
   try {
-    const res = await apiGet<{ lessons?: Lesson[] }>('/v1/lessons/proposed', { project_id: pid })
-    if (pid !== activeProjectId.value) return
+    const res = await apiGet<LessonListResponse>('/v1/lessons/proposed', {
+      project_id: pid,
+      limit: DEFAULT_PAGE_SIZE,
+      offset: 0,
+    })
+    if (seq !== proposedSeq || pid !== activeProjectId.value) return
     proposed.value = Array.isArray(res?.lessons) ? res.lessons : []
+    proposedPage.value = normalizeListPage(res)
   } catch (err) {
-    if (pid !== activeProjectId.value) return
+    if (seq !== proposedSeq || pid !== activeProjectId.value) return
     proposedError.value = sectionError(err, 'Could not load proposed lessons')
   } finally {
-    if (pid === activeProjectId.value) {
+    if (seq === proposedSeq && pid === activeProjectId.value) {
       proposedLoading.value = false
       proposedLoaded.value = true
     }
   }
 }
 
-async function loadActive(pid: string) {
+function loadMoreProposed() {
+  const pid = activeProjectId.value
+  if (pid) void loadProposed(pid, { append: true })
+}
+
+async function loadActive(pid: string, opts: { append?: boolean } = {}) {
+  if (opts.append) {
+    if (activeLoading.value || activeLoadingMore.value) return
+    const offset = nextPageOffset(activePage.value)
+    if (offset === undefined) return
+    const seq = activeSeq
+    activeLoadingMore.value = true
+    activeMoreError.value = ''
+    try {
+      const res = await apiGet<LessonListResponse>('/v1/lessons/active', {
+        project_id: pid,
+        limit: DEFAULT_PAGE_SIZE,
+        offset,
+      })
+      if (seq !== activeSeq || pid !== activeProjectId.value) return
+      const items = Array.isArray(res?.lessons) ? res.lessons : []
+      active.value = appendPage(active.value, items, (l) => l.id)
+      activePage.value = normalizeListPage(res)
+    } catch (err) {
+      if (seq !== activeSeq || pid !== activeProjectId.value) return
+      activeMoreError.value = errorText(err, 'Could not load more active lessons')
+    } finally {
+      if (seq === activeSeq && pid === activeProjectId.value) activeLoadingMore.value = false
+    }
+    return
+  }
+  const seq = ++activeSeq
   activeLoading.value = true
+  activeLoadingMore.value = false
   activeError.value = ''
+  activeMoreError.value = ''
+  activePage.value = null
   try {
-    const res = await apiGet<{ lessons?: Lesson[] }>('/v1/lessons/active', { project_id: pid })
-    if (pid !== activeProjectId.value) return
+    const res = await apiGet<LessonListResponse>('/v1/lessons/active', {
+      project_id: pid,
+      limit: DEFAULT_PAGE_SIZE,
+      offset: 0,
+    })
+    if (seq !== activeSeq || pid !== activeProjectId.value) return
     active.value = Array.isArray(res?.lessons) ? res.lessons : []
+    activePage.value = normalizeListPage(res)
   } catch (err) {
-    if (pid !== activeProjectId.value) return
+    if (seq !== activeSeq || pid !== activeProjectId.value) return
     activeError.value = errorText(err, 'Could not load active lessons')
   } finally {
-    if (pid === activeProjectId.value) {
+    if (seq === activeSeq && pid === activeProjectId.value) {
       activeLoading.value = false
       activeLoaded.value = true
     }
   }
+}
+
+function loadMoreActive() {
+  const pid = activeProjectId.value
+  if (pid) void loadActive(pid, { append: true })
 }
 
 function loadAll(pid: string): Promise<void> {
@@ -236,6 +338,7 @@ interface TabDef {
   label: string
   icon: string
   count: number | null
+  truncated?: boolean
   error: boolean
 }
 
@@ -243,11 +346,18 @@ const tabs = computed<TabDef[]>(() => [
   { key: 'conflicts', label: 'Conflicts', icon: 'alertTriangle', count: conflictsLoaded.value ? conflicts.value.length : null, error: !!conflictsError.value },
   { key: 'confirmations', label: 'Confirmations', icon: 'shield', count: pendingLoaded.value ? pendingConfs.value.length : null, error: !!pendingError.value },
   { key: 'reviews', label: 'Review queue', icon: 'clock', count: reviewsLoaded.value ? reviews.value.length : null, error: !!reviewsError.value },
-  { key: 'proposed', label: 'Proposed lessons', icon: 'sparkles', count: proposedLoaded.value ? proposed.value.length : null, error: !!proposedError.value },
-  { key: 'active', label: 'Active lessons', icon: 'bolt', count: activeLoaded.value ? active.value.length : null, error: !!activeError.value },
+  { key: 'proposed', label: 'Proposed lessons', icon: 'sparkles', count: proposedLoaded.value ? proposed.value.length : null, truncated: proposedTruncated.value, error: !!proposedError.value },
+  { key: 'active', label: 'Active lessons', icon: 'bolt', count: activeLoaded.value ? active.value.length : null, truncated: activeTruncated.value, error: !!activeError.value },
 ])
 
+function tabCountLabel(t: TabDef): string {
+  if (t.error) return '!'
+  if (t.count === null) return '…'
+  return t.truncated ? `${t.count}+` : String(t.count)
+}
+
 const totalPending = computed(() => conflicts.value.length + pendingConfs.value.length + reviews.value.length + proposed.value.length)
+const totalPendingTruncated = computed(() => proposedTruncated.value)
 
 /* ------------------------------- Actions --------------------------------- */
 
@@ -451,11 +561,11 @@ const activePath = computed(() => activeProjectId.value)
                     : 'bg-ink-700/70 text-mist-400'
               "
             >
-              {{ t.error ? '!' : t.count === null ? '…' : t.count }}
+              {{ tabCountLabel(t) }}
             </span>
           </button>
           <span v-if="totalPending > 0" class="ml-auto hidden text-[11px] text-mist-400 sm:inline">
-            {{ totalPending }} item{{ totalPending === 1 ? '' : 's' }} waiting
+            {{ totalPending }}{{ totalPendingTruncated ? '+' : '' }} item{{ totalPending === 1 && !totalPendingTruncated ? '' : 's' }} waiting
           </span>
         </div>
 
@@ -842,6 +952,16 @@ const activePath = computed(() => activeProjectId.value)
               </div>
             </li>
           </ul>
+
+          <PaginationStatus
+            :loaded="proposed.length"
+            label="proposed lessons"
+            :truncated="proposedTruncated"
+            :has-more="proposedHasMore"
+            :loading-more="proposedLoadingMore"
+            :error="proposedMoreError"
+            @load-more="loadMoreProposed"
+          />
         </section>
 
         <!-- ============================ Active lessons ============================ -->
@@ -914,6 +1034,16 @@ const activePath = computed(() => activeProjectId.value)
               </form>
             </li>
           </ul>
+
+          <PaginationStatus
+            :loaded="active.length"
+            label="active lessons"
+            :truncated="activeTruncated"
+            :has-more="activeHasMore"
+            :loading-more="activeLoadingMore"
+            :error="activeMoreError"
+            @load-more="loadMoreActive"
+          />
         </section>
       </div>
     </div>
