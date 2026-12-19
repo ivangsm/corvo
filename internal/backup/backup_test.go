@@ -360,12 +360,12 @@ func TestRunTakesInitialBackupAndRepeatsUntilCanceled(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- svc.Run(ctx) }()
 	deadline := time.Now().Add(2 * time.Second)
-	for count.Load() < 2 && time.Now().Before(deadline) {
+	for svc.Stats().RunsSuccess < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if count.Load() < 2 {
+	if stats := svc.Stats(); stats.RunsSuccess < 2 {
 		cancel()
-		t.Fatalf("expected initial and scheduled backups, got %d runs", count.Load())
+		t.Fatalf("expected initial and scheduled backups: count=%d stats=%+v", count.Load(), stats)
 	}
 	cancel()
 	select {
@@ -378,6 +378,9 @@ func TestRunTakesInitialBackupAndRepeatsUntilCanceled(t *testing.T) {
 	}
 	if stats := svc.Stats(); stats.RunsSuccess < 2 {
 		t.Fatalf("stats = %+v, want at least 2 successes", stats)
+	}
+	if count.Load() < 2 {
+		t.Fatalf("expected initial and scheduled requests, got %d", count.Load())
 	}
 }
 
