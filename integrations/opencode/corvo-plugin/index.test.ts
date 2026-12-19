@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
 
 process.env.CORVO_OPENCODE_ENV = "/nonexistent/corvo-opencode-test.env"
 const plugin = (await import("./index.ts")).default
@@ -150,6 +153,26 @@ test("captureHandoffs false disables task handoff captures", async () => {
   expect(calls.length).toBe(0)
 })
 
+test("plugin auto-detects project from .corvo/project.json in the repository", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "corvo-plugin-repo-"))
+  mkdirSync(join(repo, ".git"))
+  mkdirSync(join(repo, ".corvo"))
+  writeFileSync(join(repo, ".corvo", "project.json"), JSON.stringify({ project_id: "prj_repo_binding" }))
+  const nested = join(repo, "apps", "web")
+  mkdirSync(nested, { recursive: true })
+
+  delete process.env.CORVO_PROJECT_ID
+  const { ctx, sessionHooks } = makeCtx()
+  ctx.directory = nested
+  await plugin.setup(ctx)
+  const compaction = sessionHooks.get("compaction")
+
+  await compaction!({ sessionID: "ses_repo", result: { summary: "Repo-bound summary" } })
+
+  expect(calls.length).toBe(1)
+  expect(calls[0].url).toBe("http://corvo.test/v1/projects/prj_repo_binding/captures")
+})
+
 test("failed tool captures remain enabled by default", async () => {
   const { ctx, toolHooks } = makeCtx()
   await plugin.setup(ctx)
@@ -168,4 +191,85 @@ test("failed tool captures remain enabled by default", async () => {
   const body = JSON.parse(calls[0].init.body)
   expect(body.kind).toBe("tool_error")
   expect(body.content).toContain("exit status 1")
+})
+
+test("plugin auto-detect ignores parent binding outside the repository boundary", async () => {
+  const parent = mkdtempSync(join(tmpdir(), "corvo-plugin-parent-"))
+  mkdirSync(join(parent, ".corvo"))
+  writeFileSync(join(parent, ".corvo", "project.json"), JSON.stringify({ project_id: "prj_parent" }))
+  const child = join(parent, "unversioned")
+  mkdirSync(child)
+
+  delete process.env.CORVO_PROJECT_ID
+  const { ctx, sessionHooks } = makeCtx()
+  ctx.directory = child
+  await plugin.setup(ctx)
+  const compaction = sessionHooks.get("compaction")
+
+  await compaction!({ sessionID: "ses_boundary", result: { summary: "No binding here" } })
+
+  expect(calls.length).toBe(0)
+})
+
+test("plugin fails closed on malformed or symlinked project bindings", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "corvo-plugin-invalid-"))
+  mkdirSync(join(repo, ".corvo"))
+  writeFileSync(join(repo, ".corvo", "project.json"), `{"project_id":`)
+  delete process.env.CORVO_PROJECT_ID
+  const { ctx } = makeCtx()
+  ctx.directory = repo
+  await expect(plugin.setup(ctx)).rejects.toThrow(/invalid JSON/)
+
+  const symlinkRepo = mkdtempSync(join(tmpdir(), "corvo-plugin-symlink-"))
+  const target = join(mkdtempSync(join(tmpdir(), "corvo-plugin-target-")), "project.json")
+  writeFileSync(target, JSON.stringify({ project_id: "prj_target" }))
+  mkdirSync(join(symlinkRepo, ".corvo"))
+  const { symlinkSync } = await import("node:fs")
+  symlinkSync(target, join(symlinkRepo, ".corvo", "project.json"))
+  const { ctx: ctx2 } = makeCtx()
+  ctx2.directory = symlinkRepo
+  await expect(plugin.setup(ctx2)).rejects.toThrow(/symlink/)
+})
+
+test("plugin compaction resolves the event repository binding", async () => {
+  const repoA = mkdtempSync(join(tmpdir(), "corvo-plugin-repo-a-"))
+  const repoB = mkdtempSync(join(tmpdir(), "corvo-plugin-repo-b-"))
+  mkdirSync(join(repoA, ".corvo"))
+  mkdirSync(join(repoB, ".corvo"))
+  writeFileSync(join(repoA, ".corvo", "project.json"), JSON.stringify({ project_id: "prj_a" }))
+  writeFileSync(join(repoB, ".corvo", "project.json"), JSON.stringify({ project_id: "prj_b" }))
+
+  delete process.env.CORVO_PROJECT_ID
+  const { ctx, sessionHooks } = makeCtx()
+  ctx.directory = repoA
+  await plugin.setup(ctx)
+  const compaction = sessionHooks.get("compaction")
+
+  await compaction!({
+    sessionID: "ses_multi",
+    directory: repoB,
+    result: { summary: "Summary from repo B" },
+  })
+
+  expect(calls.length).toBe(1)
+  expect(calls[0].url).toBe("http://corvo.test/v1/projects/prj_b/captures")
+})
+
+test("plugin server resolves project binding from the supplied context cwd", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "corvo-plugin-server-"))
+  mkdirSync(join(repo, ".corvo"))
+  writeFileSync(join(repo, ".corvo", "project.json"), JSON.stringify({ project_id: "prj_server" }))
+  mkdirSync(join(repo, ".git"))
+
+  delete process.env.CORVO_PROJECT_ID
+  const hooks = await plugin.server({ directory: repo })
+  await hooks["tool.execute.after"](
+    { sessionID: "ses_server", id: "call_server", tool: "bash", status: "error", input: { command: "false" }, error: { message: "failed" } },
+    {},
+    "failed",
+    "error",
+  )
+
+  expect(calls.length).toBe(1)
+  expect(calls[0].url).toBe("http://corvo.test/v1/projects/prj_server/captures")
 })

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -269,34 +270,105 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, query url
 	return status, nil
 }
 
-func (c *Client) getList(ctx context.Context, path string, query url.Values, key string) ([]map[string]any, error) {
-	_, data, err := c.do(ctx, http.MethodGet, path, query, nil, c.token)
-	if err != nil {
-		return nil, err
+const maxListPages = 10000
+
+type listPageMeta struct {
+	truncated  bool
+	nextOffset *int
+}
+
+func cloneQuery(values url.Values) url.Values {
+	if values == nil {
+		return nil
 	}
-	return decodeList(data, key)
+	out := make(url.Values, len(values))
+	for key, list := range values {
+		out[key] = append([]string(nil), list...)
+	}
+	return out
+}
+
+// getList fetches every page of a paginated list endpoint using the
+// truncated/next_offset metadata so callers that return a plain slice never
+// silently miss items after the first page.
+func (c *Client) getList(ctx context.Context, path string, query url.Values, key string) ([]map[string]any, error) {
+	all := []map[string]any{}
+	current := cloneQuery(query)
+	currentOffset := 0
+	if current != nil {
+		if raw := strings.TrimSpace(current.Get("offset")); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
+				currentOffset = parsed
+			}
+		}
+	}
+	for page := 0; page < maxListPages; page++ {
+		_, data, err := c.do(ctx, http.MethodGet, path, current, nil, c.token)
+		if err != nil {
+			return nil, err
+		}
+		items, meta, err := decodeListPage(data, key)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, items...)
+		if !meta.truncated {
+			return all, nil
+		}
+		if meta.nextOffset == nil || *meta.nextOffset <= currentOffset {
+			return nil, fmt.Errorf("client: decode %s list pagination: truncated page missing a valid next_offset", key)
+		}
+		currentOffset = *meta.nextOffset
+		if current == nil {
+			current = url.Values{}
+		} else {
+			current = cloneQuery(current)
+		}
+		current.Set("offset", strconv.Itoa(currentOffset))
+	}
+	return nil, fmt.Errorf("client: list %s exceeded %d pages", key, maxListPages)
 }
 
 func decodeList(data []byte, key string) ([]map[string]any, error) {
+	items, _, err := decodeListPage(data, key)
+	return items, err
+}
+
+func decodeListPage(data []byte, key string) ([]map[string]any, listPageMeta, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
-		return []map[string]any{}, nil
+		return []map[string]any{}, listPageMeta{}, nil
 	}
 	var wrapper map[string]json.RawMessage
 	if err := json.Unmarshal(data, &wrapper); err != nil {
-		return nil, fmt.Errorf("client: decode %s list: %w", key, err)
+		return nil, listPageMeta{}, fmt.Errorf("client: decode %s list: %w", key, err)
+	}
+	var meta listPageMeta
+	if rawTruncated, ok := wrapper["truncated"]; ok && len(bytes.TrimSpace(rawTruncated)) > 0 && string(bytes.TrimSpace(rawTruncated)) != "null" {
+		if err := json.Unmarshal(rawTruncated, &meta.truncated); err != nil {
+			return nil, listPageMeta{}, fmt.Errorf("client: decode %s list pagination: %w", key, err)
+		}
+	}
+	if rawNext, ok := wrapper["next_offset"]; ok && len(bytes.TrimSpace(rawNext)) > 0 && string(bytes.TrimSpace(rawNext)) != "null" {
+		var next int
+		if err := json.Unmarshal(rawNext, &next); err != nil {
+			return nil, listPageMeta{}, fmt.Errorf("client: decode %s list pagination: %w", key, err)
+		}
+		if next >= 0 {
+			meta.nextOffset = &next
+		}
 	}
 	raw, ok := wrapper[key]
 	if !ok || len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
-		return []map[string]any{}, nil
+		return []map[string]any{}, meta, nil
 	}
 	var items []map[string]any
 	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, fmt.Errorf("client: decode %s list: %w", key, err)
+		return nil, listPageMeta{}, fmt.Errorf("client: decode %s list: %w", key, err)
 	}
 	if items == nil {
 		items = []map[string]any{}
 	}
-	return items, nil
+	return items, meta, nil
 }
 
 func seg(s string) string {

@@ -42,7 +42,7 @@ func newArgReader(spec *toolSpec, args map[string]any) (*argReader, error) {
 
 func (a *argReader) requireString(name string) (string, error) {
 	raw, ok := a.args[name]
-	if !ok {
+	if !ok || raw == nil {
 		return "", paramErrorf("missing required argument %q", name)
 	}
 	value, ok := raw.(string)
@@ -57,7 +57,7 @@ func (a *argReader) requireString(name string) (string, error) {
 
 func (a *argReader) optionalString(name string) (string, bool, error) {
 	raw, ok := a.args[name]
-	if !ok {
+	if !ok || raw == nil {
 		return "", false, nil
 	}
 	value, ok := raw.(string)

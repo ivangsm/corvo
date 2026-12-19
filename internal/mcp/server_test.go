@@ -216,6 +216,44 @@ func toolCallLine(t *testing.T, name string, args any) string {
 	return string(line) + "\n"
 }
 
+func TestDefaultProjectIDIsInjectedWhenOmitted(t *testing.T) {
+	c, fake := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"instructions":[],"lessons":[],"citations":[]}`)
+	})
+	s, err := New(Config{
+		Client:           c,
+		Version:          "test-1.0",
+		Instructions:     "",
+		DefaultProjectID: "prj_auto",
+	})
+	if err != nil {
+		t.Fatalf("mcp.New: %v", err)
+	}
+	responses, _ := runServer(t, s, toolCallLine(t, "corvo_context", map[string]any{"query": "auto"}))
+	if len(responses) != 1 {
+		t.Fatalf("got %d responses, want 1", len(responses))
+	}
+	reqs := fake.snapshot()
+	if len(reqs) != 1 || reqs[0].Path != "/v1/projects/prj_auto/context-bundle" {
+		t.Fatalf("requests = %+v, want auto project context call", reqs)
+	}
+
+	c2, fake2 := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"instructions":[],"lessons":[],"citations":[]}`)
+	})
+	s2, err := New(Config{Client: c2, Version: "test-1.0", DefaultProjectID: "prj_auto"})
+	if err != nil {
+		t.Fatalf("mcp.New: %v", err)
+	}
+	_, _ = runServer(t, s2, toolCallLine(t, "corvo_context", map[string]any{"project_id": "prj_explicit", "query": "x"}))
+	reqs2 := fake2.snapshot()
+	if len(reqs2) != 1 || reqs2[0].Path != "/v1/projects/prj_explicit/context-bundle" {
+		t.Fatalf("explicit project not honored: %+v", reqs2)
+	}
+}
+
 func TestInitializePingNotificationsAndIDs(t *testing.T) {
 	c, fake := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected HTTP call %s %s", r.Method, r.URL.Path)
@@ -1329,5 +1367,70 @@ func TestServeSequentialCallsAndIsolation(t *testing.T) {
 func TestNewRejectsNilClient(t *testing.T) {
 	if _, err := New(Config{}); err == nil {
 		t.Fatalf("New with nil client returned nil error")
+	}
+}
+
+func TestDefaultProjectIDOnlyInjectsForRequiredProjectTools(t *testing.T) {
+	c, fake := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"instructions":[],"lessons":[],"citations":[],"confirmations":[]}`)
+	})
+	s, err := New(Config{Client: c, Version: "test-1.0", DefaultProjectID: "prj_auto"})
+	if err != nil {
+		t.Fatalf("mcp.New: %v", err)
+	}
+	input := toolCallLine(t, "corvo_instructions_effective", map[string]any{"workspace_id": "wsp_1"}) +
+		toolCallLine(t, "corvo_lessons_active", map[string]any{"workspace_id": "wsp_1"}) +
+		toolCallLine(t, "corvo_confirmation_request", map[string]any{
+			"workspace_id": "wsp_1", "action_type": "delete", "action_digest": "sha256:abc",
+			"target_type": "memory", "target_id": "mem_1", "target_version": "1", "execution_mode": "interactive",
+		})
+	responses, _ := runServer(t, s, input)
+	if len(responses) != 3 {
+		t.Fatalf("got %d responses, want 3", len(responses))
+	}
+	reqs := fake.snapshot()
+	if len(reqs) != 3 {
+		t.Fatalf("got %d requests, want 3: %+v", len(reqs), reqs)
+	}
+	if reqs[0].Path != "/v1/instructions/effective" || reqs[0].Query.Get("workspace_id") != "wsp_1" || reqs[0].Query.Has("project_id") {
+		t.Fatalf("instructions effective request = %+v, want workspace-only without injected project", reqs[0])
+	}
+	if reqs[1].Path != "/v1/lessons/active" || reqs[1].Query.Get("workspace_id") != "wsp_1" || reqs[1].Query.Has("project_id") {
+		t.Fatalf("lessons active request = %+v, want workspace-only without injected project", reqs[1])
+	}
+	var confirmBody map[string]any
+	if err := json.Unmarshal(reqs[2].Body, &confirmBody); err != nil {
+		t.Fatalf("decode confirmation body: %v", err)
+	}
+	if confirmBody["workspace_id"] != "wsp_1" || confirmBody["project_id"] != nil {
+		t.Fatalf("confirmation body = %#v, want workspace-only without injected project_id", confirmBody)
+	}
+}
+
+func TestDefaultProjectIDTreatsNullAsAbsent(t *testing.T) {
+	c, fake := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"instructions":[],"lessons":[],"citations":[]}`)
+	})
+	s, err := New(Config{Client: c, Version: "test-1.0", DefaultProjectID: "prj_auto"})
+	if err != nil {
+		t.Fatalf("mcp.New: %v", err)
+	}
+	input := toolCallLine(t, "corvo_context", map[string]any{"project_id": nil, "query": "auto"}) +
+		toolCallLine(t, "corvo_lessons_active", map[string]any{"workspace_id": "wsp_1", "project_id": nil})
+	responses, _ := runServer(t, s, input)
+	if len(responses) != 2 {
+		t.Fatalf("got %d responses, want 2", len(responses))
+	}
+	reqs := fake.snapshot()
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2: %+v", len(reqs), reqs)
+	}
+	if reqs[0].Path != "/v1/projects/prj_auto/context-bundle" {
+		t.Fatalf("context request = %+v, want default project injected for null", reqs[0])
+	}
+	if reqs[1].Path != "/v1/lessons/active" || reqs[1].Query.Get("workspace_id") != "wsp_1" || reqs[1].Query.Has("project_id") {
+		t.Fatalf("lessons active null request = %+v, want workspace-only and project omitted", reqs[1])
 	}
 }

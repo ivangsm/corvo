@@ -78,6 +78,10 @@ func (s *server) handleOpenConflict(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	if err := s.checkScopedResourceScope(r.Context(), ac, req.WorkspaceID, req.ProjectID, true); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	// requester_principal_id and requester_kind in the request body are
 	// ignored for backward compatibility; the requester is always derived from
 	// the authenticated actor.
@@ -154,6 +158,10 @@ func (s *server) handleListPendingConflicts(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	projectID := strings.TrimSpace(query["project_id"])
+	if err := requireScopedProjectFilter(ac, projectID); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	if projectID != "" {
 		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
 		if err != nil {
@@ -189,6 +197,10 @@ func (s *server) handleRequestConfirmation(w http.ResponseWriter, r *http.Reques
 	}
 	expiresAt, err := parseOptionalTimestamp("expires_at", req.ExpiresAt)
 	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	if err := s.checkScopedResourceScope(r.Context(), ac, req.WorkspaceID, req.ProjectID, true); err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
@@ -294,6 +306,10 @@ func (s *server) handleListReviewQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	projectID := strings.TrimSpace(query["project_id"])
+	if err := requireScopedProjectFilter(ac, projectID); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	if projectID != "" {
 		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
 		if err != nil {

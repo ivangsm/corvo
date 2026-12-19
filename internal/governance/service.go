@@ -603,6 +603,9 @@ func (s *Service) OpenConflict(ctx context.Context, actor events.Actor, meta eve
 	if err := requireActorOrg(actor, in.OrgID); err != nil {
 		return ConflictRecord{}, err
 	}
+	if !actor.AllowsScope(in.WorkspaceID, in.ProjectID, true) {
+		return ConflictRecord{}, apperr.Forbidden("token scope does not permit opening conflicts in this scope")
+	}
 	kind, err := parseConflictKind(in.Kind)
 	if err != nil {
 		return ConflictRecord{}, err
@@ -826,6 +829,9 @@ func (s *Service) ResolveConflict(ctx context.Context, actor events.Actor, meta 
 		if err != nil {
 			return err
 		}
+		if !actor.AllowsScope(derefString(current.WorkspaceID), derefString(current.ProjectID), true) {
+			return apperr.Forbidden("token scope does not permit resolving this conflict")
+		}
 		if current.State != "open" && current.State != "awaiting_user" {
 			return apperr.Conflict(fmt.Sprintf("conflict is already resolved (state=%s)", current.State))
 		}
@@ -948,6 +954,9 @@ func (s *Service) ResolveConflict(ctx context.Context, actor events.Actor, meta 
 func (s *Service) RequestDestructiveAction(ctx context.Context, actor events.Actor, meta events.Meta, in RequestDestructiveInput) (ConfirmationRecord, error) {
 	if err := requireActorOrg(actor, in.OrgID); err != nil {
 		return ConfirmationRecord{}, err
+	}
+	if !actor.AllowsScope(in.WorkspaceID, in.ProjectID, true) {
+		return ConfirmationRecord{}, apperr.Forbidden("token scope does not permit requesting confirmations in this scope")
 	}
 	actionType, err := cleanRequired("action_type", in.ActionType, maxNameFieldLength)
 	if err != nil {
@@ -1189,6 +1198,9 @@ func (s *Service) DecideConfirmation(ctx context.Context, actor events.Actor, me
 		if err != nil {
 			return err
 		}
+		if !actor.AllowsScope(derefString(current.WorkspaceID), derefString(current.ProjectID), true) {
+			return apperr.Forbidden("token scope does not permit deciding this confirmation")
+		}
 		if current.State != "awaiting_confirmation" || !current.RequiresBlocking {
 			return apperr.Conflict(fmt.Sprintf("confirmation is not awaiting a decision (state=%s)", current.State))
 		}
@@ -1381,6 +1393,9 @@ func (s *Service) ReviewRecordedAction(ctx context.Context, actor events.Actor, 
 		current, err := loadConfirmationTx(ctx, tx, in.OrgID, confirmationID)
 		if err != nil {
 			return err
+		}
+		if !actor.AllowsScope(derefString(current.WorkspaceID), derefString(current.ProjectID), true) {
+			return apperr.Forbidden("token scope does not permit reviewing this confirmation")
 		}
 		if current.State != "recorded_for_review" || current.RequiresBlocking {
 			return apperr.Conflict(fmt.Sprintf("confirmation is not recorded for review (state=%s)", current.State))

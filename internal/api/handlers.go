@@ -49,8 +49,13 @@ type createPrincipalResponse struct {
 }
 
 type issueTokenRequest struct {
-	Label     string  `json:"label"`
-	ExpiresAt *string `json:"expires_at,omitempty"`
+	Label     string              `json:"label"`
+	ExpiresAt *string             `json:"expires_at,omitempty"`
+	Scopes    []events.TokenScope `json:"scopes,omitempty"`
+}
+
+type updateTokenScopesRequest struct {
+	Scopes *[]events.TokenScope `json:"scopes"`
 }
 
 type meResponse struct {
@@ -95,6 +100,8 @@ func (s *server) authenticated(next http.HandlerFunc) http.HandlerFunc {
 				OrgID:       auth.Principal.OrgID,
 				Kind:        auth.Principal.Kind,
 				Role:        auth.Principal.Role,
+				TokenID:     auth.Token.ID,
+				Scopes:      auth.Token.Scopes,
 			},
 			meta: requestMeta(r),
 		}
@@ -285,12 +292,46 @@ func (s *server) handleIssueToken(w http.ResponseWriter, r *http.Request) {
 		}
 		expiresAt = &parsed
 	}
-	issued, err := s.identity.IssueToken(r.Context(), ac.actor, ac.meta, ac.actor.OrgID, principalID, req.Label, expiresAt)
+	if err := requireUnscopedToken(ac, "issuing tokens"); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	issued, err := s.identity.IssueTokenWithScopes(r.Context(), ac.actor, ac.meta, ac.actor.OrgID, principalID, req.Label, expiresAt, req.Scopes)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
 	httpapi.WriteJSON(w, http.StatusCreated, issued)
+}
+
+func (s *server) handleUpdateTokenScopes(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.identity == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("identity service unavailable"))
+		return
+	}
+	var req updateTokenScopesRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	if req.Scopes == nil {
+		httpapi.WriteError(w, r, apperr.Invalid("scopes is required and must be a JSON array; use [] to clear all scopes"))
+		return
+	}
+	if err := requireUnscopedToken(ac, "updating token scopes"); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	updated, err := s.identity.UpdateTokenScopes(r.Context(), ac.actor, ac.meta, ac.actor.OrgID, r.PathValue("token_id"), *req.Scopes)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, updated)
 }
 
 func (s *server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {

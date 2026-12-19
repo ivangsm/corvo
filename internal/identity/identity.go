@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -44,7 +45,9 @@ const (
 		IF expires_at = NONE THEN NONE ELSE type::string(expires_at) END AS expires_at,
 		type::string(created_at) AS created_at,
 		IF last_used_at = NONE THEN NONE ELSE type::string(last_used_at) END AS last_used_at,
-		IF revoked_at = NONE THEN NONE ELSE type::string(revoked_at) END AS revoked_at`
+		IF revoked_at = NONE THEN NONE ELSE type::string(revoked_at) END AS revoked_at,
+		IF scopes_json = NONE THEN "[]" ELSE scopes_json END AS scopes_json,
+		(expires_at != NONE AND expires_at <= time::now()) AS expired`
 )
 
 // Bootstrap creates the first organization, its owner human principal, and an
@@ -234,6 +237,9 @@ func (s *Service) CreateWorkspace(ctx context.Context, actor events.Actor, meta 
 	if err := requireAdminActor(actor, orgID); err != nil {
 		return Workspace{}, err
 	}
+	if actor.TokenScoped() {
+		return Workspace{}, apperr.Forbidden("workspace creation requires an unscoped administrative token")
+	}
 	cleanName, err := cleanRequired("name", name, maxNameLength)
 	if err != nil {
 		return Workspace{}, err
@@ -314,6 +320,9 @@ func (s *Service) CreateWorkspace(ctx context.Context, actor events.Actor, meta 
 func (s *Service) CreateProject(ctx context.Context, actor events.Actor, meta events.Meta, orgID, workspaceID, name, description string) (Project, error) {
 	if err := requireAdminActor(actor, orgID); err != nil {
 		return Project{}, err
+	}
+	if actor.TokenScoped() && !actor.AllowsWorkspace(workspaceID, true) {
+		return Project{}, apperr.Forbidden("token scope does not permit creating projects in this workspace")
 	}
 	cleanName, err := cleanRequired("name", name, maxNameLength)
 	if err != nil {
@@ -433,6 +442,46 @@ func (s *Service) ListProjectsPage(ctx context.Context, actor events.Actor, orgI
 		return nil, false, apperr.Invalid("offset must not be negative")
 	}
 	limit = normalizeListLimitArg([]int{limit})
+	var scopeWorkspaceIDs, scopeProjectIDs []string
+	if actor.TokenScoped() {
+		for _, scope := range actor.Scopes {
+			switch scope.Type {
+			case "workspace":
+				if scope.ID != "" {
+					scopeWorkspaceIDs = append(scopeWorkspaceIDs, scope.ID)
+				}
+			case "project":
+				if scope.ID != "" {
+					scopeProjectIDs = append(scopeProjectIDs, scope.ID)
+				}
+			}
+		}
+	}
+	buildQuery := func(workspaceFilter bool) (string, map[string]any) {
+		query := `SELECT ` + projectProjection + ` FROM project WHERE org_id = $org_id`
+		vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
+		if workspaceFilter {
+			query += ` AND workspace_id = $workspace_id`
+			vars["workspace_id"] = workspaceID
+		}
+		if actor.TokenScoped() {
+			clauses := make([]string, 0, 2)
+			if len(scopeWorkspaceIDs) > 0 {
+				clauses = append(clauses, `workspace_id IN $workspace_ids`)
+				vars["workspace_ids"] = scopeWorkspaceIDs
+			}
+			if len(scopeProjectIDs) > 0 {
+				clauses = append(clauses, `record::id(id) IN $project_ids`)
+				vars["project_ids"] = scopeProjectIDs
+			}
+			if len(clauses) == 0 {
+				return "", nil
+			}
+			query += ` AND (` + strings.Join(clauses, ` OR `) + `)`
+		}
+		query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
+		return query, vars
+	}
 	if workspaceID != "" {
 		wsRows, err := queryRows(ctx, s.s,
 			`SELECT record::id(id) AS id, org_id FROM workspace WHERE id = type::record('workspace', $workspace_id) LIMIT 1;`,
@@ -443,26 +492,12 @@ func (s *Service) ListProjectsPage(ctx context.Context, actor events.Actor, orgI
 		if len(wsRows) == 0 || stringValue(wsRows[0]["org_id"]) != orgID {
 			return nil, false, apperr.NotFound("workspace not found")
 		}
-		rows, err := queryRows(ctx, s.s,
-			`SELECT `+projectProjection+` FROM project
-				WHERE org_id = $org_id AND workspace_id = $workspace_id
-				ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`,
-			map[string]any{"org_id": orgID, "workspace_id": workspaceID, "limit": limit + 1, "offset": offset})
-		if err != nil {
-			return nil, false, fmt.Errorf("identity: list projects: %w", err)
-		}
-		hasMore := len(rows) > limit
-		if hasMore {
-			rows = rows[:limit]
-		}
-		items, err := decodeProjects(rows)
-		return items, hasMore, err
 	}
-	rows, err := queryRows(ctx, s.s,
-		`SELECT `+projectProjection+` FROM project
-			WHERE org_id = $org_id
-			ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`,
-		map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset})
+	query, vars := buildQuery(workspaceID != "")
+	if query == "" {
+		return []Project{}, false, nil
+	}
+	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
 		return nil, false, fmt.Errorf("identity: list projects: %w", err)
 	}
@@ -532,6 +567,27 @@ func decodePrincipal(row map[string]any) (Principal, error) {
 }
 
 func decodeToken(row map[string]any) (TokenMetadata, error) {
+	scopes := []events.TokenScope{}
+	if rawValue, ok := row["scopes_json"]; ok && rawValue != nil {
+		raw := strings.TrimSpace(stringValue(rawValue))
+		if raw != "" && raw != "NONE" {
+			if raw == "null" {
+				return TokenMetadata{}, fmt.Errorf("identity: decode token scopes: null is not a valid scope list")
+			}
+			var decoded []events.TokenScope
+			if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+				return TokenMetadata{}, fmt.Errorf("identity: decode token scopes: %w", err)
+			}
+			if decoded == nil {
+				return TokenMetadata{}, fmt.Errorf("identity: decode token scopes: null is not a valid scope list")
+			}
+			normalized, err := validateTokenScopeShape(decoded)
+			if err != nil {
+				return TokenMetadata{}, fmt.Errorf("identity: decode token scopes: %w", err)
+			}
+			scopes = normalized
+		}
+	}
 	return TokenMetadata{
 		ID:          stringValue(row["id"]),
 		OrgID:       stringValue(row["org_id"]),
@@ -543,5 +599,6 @@ func decodeToken(row map[string]any) (TokenMetadata, error) {
 		CreatedAt:   stringValue(row["created_at"]),
 		LastUsedAt:  optionalString(row, "last_used_at"),
 		RevokedAt:   optionalString(row, "revoked_at"),
+		Scopes:      scopes,
 	}, nil
 }

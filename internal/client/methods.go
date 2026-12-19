@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/ivangsm/corvo/internal/events"
 )
 
 // BootstrapRequest is the payload for POST /v1/bootstrap.
@@ -129,14 +131,35 @@ func (c *Client) ListPrincipals(ctx context.Context, params url.Values) (ListPri
 	return out, nil
 }
 
-// IssueToken calls POST /v1/principals/{principal_id}/tokens.
+// IssueToken calls POST /v1/principals/{principal_id}/tokens without scopes.
 func (c *Client) IssueToken(ctx context.Context, principalID, label string, expiresAt *time.Time) (map[string]any, error) {
+	return c.IssueTokenWithScopes(ctx, principalID, label, expiresAt, nil)
+}
+
+// IssueTokenWithScopes calls POST /v1/principals/{principal_id}/tokens with
+// optional workspace/project access scopes.
+func (c *Client) IssueTokenWithScopes(ctx context.Context, principalID, label string, expiresAt *time.Time, scopes []events.TokenScope) (map[string]any, error) {
 	body := map[string]any{"label": label}
 	if expiresAt != nil {
 		body["expires_at"] = expiresAt.Format(time.RFC3339Nano)
 	}
+	if len(scopes) > 0 {
+		body["scopes"] = scopes
+	}
 	var out map[string]any
 	_, err := c.requestJSON(ctx, http.MethodPost, "/v1/principals/"+seg(principalID)+"/tokens", nil, body, &out)
+	return out, err
+}
+
+// UpdateTokenScopes calls PUT /v1/tokens/{token_id}/scopes and returns the
+// updated token metadata.
+func (c *Client) UpdateTokenScopes(ctx context.Context, tokenID string, scopes []events.TokenScope) (map[string]any, error) {
+	if scopes == nil {
+		scopes = []events.TokenScope{}
+	}
+	body := map[string]any{"scopes": scopes}
+	var out map[string]any
+	_, err := c.requestJSON(ctx, http.MethodPut, "/v1/tokens/"+seg(tokenID)+"/scopes", nil, body, &out)
 	return out, err
 }
 

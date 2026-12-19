@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ const tokenAuthProjection = `record::id(id) AS id, org_id, principal_id, token_h
 			type::string(created_at) AS created_at,
 			IF last_used_at = NONE THEN NONE ELSE type::string(last_used_at) END AS last_used_at,
 			IF revoked_at = NONE THEN NONE ELSE type::string(revoked_at) END AS revoked_at,
+			IF scopes_json = NONE THEN "[]" ELSE scopes_json END AS scopes_json,
 			(expires_at != NONE AND expires_at <= time::now()) AS expired`
 
 // IssueToken creates an API token for an active principal in orgID. Label is
@@ -27,8 +29,17 @@ const tokenAuthProjection = `record::id(id) AS id, org_id, principal_id, token_h
 // as a SurrealDB datetime. The plaintext token is returned exactly once and is
 // never written to audit metadata or outbox payloads; only its hash is stored.
 func (s *Service) IssueToken(ctx context.Context, actor events.Actor, meta events.Meta, orgID, principalID, label string, expiresAt *time.Time) (IssuedToken, error) {
+	return s.IssueTokenWithScopes(ctx, actor, meta, orgID, principalID, label, expiresAt, nil)
+}
+
+// IssueTokenWithScopes creates a token with optional workspace/project access
+// scopes. Empty scopes preserve the legacy organization-wide token behavior.
+func (s *Service) IssueTokenWithScopes(ctx context.Context, actor events.Actor, meta events.Meta, orgID, principalID, label string, expiresAt *time.Time, scopes []events.TokenScope) (IssuedToken, error) {
 	if err := requireAdminActor(actor, orgID); err != nil {
 		return IssuedToken{}, err
+	}
+	if actor.TokenScoped() {
+		return IssuedToken{}, apperr.Forbidden("token management requires an unscoped administrative token")
 	}
 	if strings.TrimSpace(principalID) == "" {
 		return IssuedToken{}, apperr.Invalid("principal_id is required")
@@ -47,6 +58,10 @@ func (s *Service) IssueToken(ctx context.Context, actor events.Actor, meta event
 
 	var result IssuedToken
 	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
+		normalizedScopes, scopesJSON, err := validateTokenScopesTx(ctx, tx, orgID, scopes)
+		if err != nil {
+			return err
+		}
 		principalRows, err := queryRowsTx(ctx, tx,
 			`SELECT record::id(id) AS id, kind, status FROM principal
 				WHERE id = type::record('principal', $principal_id) AND org_id = $org_id LIMIT 1;`,
@@ -73,7 +88,7 @@ func (s *Service) IssueToken(ctx context.Context, actor events.Actor, meta event
 		if err := tx.Exec(ctx,
 			`CREATE api_token SET id = $id, org_id = $org_id, principal_id = $principal_id,
 				token_hash = $token_hash, token_hint = $token_hint, label = $label, status = 'active',
-				expires_at = IF $has_expires THEN $expires_at ELSE NONE END;`,
+				expires_at = IF $has_expires THEN $expires_at ELSE NONE END, scopes_json = $scopes_json;`,
 			map[string]any{
 				"id":           tokenID,
 				"org_id":       orgID,
@@ -83,6 +98,7 @@ func (s *Service) IssueToken(ctx context.Context, actor events.Actor, meta event
 				"label":        cleanLabel,
 				"has_expires":  hasExpires,
 				"expires_at":   expiresValue,
+				"scopes_json":  scopesJSON,
 			}); err != nil {
 			return fmt.Errorf("identity: create api token: %w", err)
 		}
@@ -107,6 +123,7 @@ func (s *Service) IssueToken(ctx context.Context, actor events.Actor, meta event
 			"token_hint":      tokenHint,
 			"principal_id":    principalID,
 			"label":           cleanLabel,
+			"scopes":          normalizedScopes,
 		}
 		outboxPayload := map[string]any{
 			"organization_id": orgID,
@@ -114,6 +131,7 @@ func (s *Service) IssueToken(ctx context.Context, actor events.Actor, meta event
 			"token_hint":      tokenHint,
 			"principal_id":    principalID,
 			"label":           cleanLabel,
+			"scopes":          normalizedScopes,
 		}
 		if expiresText != "" {
 			auditMetadata["expires_at"] = expiresText
@@ -150,6 +168,172 @@ func (s *Service) IssueToken(ctx context.Context, actor events.Actor, meta event
 	return result, nil
 }
 
+// UpdateTokenScopes replaces the scope set on an active token. Existing grants
+// can be expanded, narrowed, or removed without rotating the token secret.
+func (s *Service) UpdateTokenScopes(ctx context.Context, actor events.Actor, meta events.Meta, orgID, tokenID string, scopes []events.TokenScope) (TokenMetadata, error) {
+	if err := requireAdminActor(actor, orgID); err != nil {
+		return TokenMetadata{}, err
+	}
+	if actor.TokenScoped() {
+		return TokenMetadata{}, apperr.Forbidden("token management requires an unscoped administrative token")
+	}
+	cleanTokenID, err := cleanRequired("token_id", tokenID, maxLabelLength)
+	if err != nil {
+		return TokenMetadata{}, err
+	}
+	var result TokenMetadata
+	err = s.withTx(ctx, orgID, func(tx *store.Tx) error {
+		existingRows, err := queryRowsTx(ctx, tx,
+			`SELECT `+tokenProjection+` FROM api_token
+				WHERE id = type::record('api_token', $id) AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"id": cleanTokenID, "org_id": orgID})
+		if err != nil {
+			return fmt.Errorf("identity: read api token: %w", err)
+		}
+		if len(existingRows) == 0 {
+			return apperr.NotFound("token not found")
+		}
+		existing, err := decodeToken(existingRows[0])
+		if err != nil {
+			return err
+		}
+		expired, ok := boolValue(existingRows[0]["expired"])
+		if !ok {
+			return fmt.Errorf("identity: decode token expiry: unexpected %T", existingRows[0]["expired"])
+		}
+		if existing.Status != "active" || existing.RevokedAt != nil {
+			return apperr.Conflict("token is not active")
+		}
+		if expired {
+			return apperr.Conflict("token is expired")
+		}
+		normalizedScopes, scopesJSON, err := validateTokenScopesTx(ctx, tx, orgID, scopes)
+		if err != nil {
+			return err
+		}
+		if err := tx.Exec(ctx,
+			`UPDATE api_token SET scopes_json = $scopes_json
+				WHERE id = type::record('api_token', $id) AND org_id = $org_id;`,
+			map[string]any{"id": cleanTokenID, "org_id": orgID, "scopes_json": scopesJSON}); err != nil {
+			return fmt.Errorf("identity: update token scopes: %w", err)
+		}
+		updatedRows, err := queryRowsTx(ctx, tx,
+			`SELECT `+tokenProjection+` FROM api_token
+				WHERE id = type::record('api_token', $id) AND org_id = $org_id LIMIT 1;`,
+			map[string]any{"id": cleanTokenID, "org_id": orgID})
+		if err != nil {
+			return fmt.Errorf("identity: read updated token: %w", err)
+		}
+		if len(updatedRows) != 1 {
+			return fmt.Errorf("identity: token %s not found after scope update", cleanTokenID)
+		}
+		updated, err := decodeToken(updatedRows[0])
+		if err != nil {
+			return err
+		}
+		metadata := map[string]any{
+			"organization_id": orgID,
+			"token_id":        updated.ID,
+			"principal_id":    updated.PrincipalID,
+			"label":           updated.Label,
+			"previous_scopes": existing.Scopes,
+			"scopes":          normalizedScopes,
+		}
+		if _, err := s.w.RecordTx(ctx, tx, events.RecordParams{
+			OrgID:            orgID,
+			ActorPrincipalID: actor.PrincipalID,
+			ActorKind:        actor.Kind,
+			Action:           "token.scopes.update",
+			ResourceType:     "api_token",
+			ResourceID:       updated.ID,
+			Outcome:          "success",
+			RequestID:        meta.RequestID,
+			TraceID:          meta.TraceID,
+			Metadata:         metadata,
+			Outbox: &events.OutboxInput{
+				EventType:  "token.scopes_updated",
+				EntityType: "api_token",
+				EntityID:   updated.ID,
+				Payload:    metadata,
+			},
+		}); err != nil {
+			return err
+		}
+		result = updated
+		return nil
+	})
+	if err != nil {
+		return TokenMetadata{}, err
+	}
+	return result, nil
+}
+
+func validateTokenScopeShape(scopes []events.TokenScope) ([]events.TokenScope, error) {
+	if len(scopes) == 0 {
+		return []events.TokenScope{}, nil
+	}
+	if len(scopes) > 100 {
+		return nil, apperr.Invalid("at most 100 scopes are allowed per token")
+	}
+	normalized := make([]events.TokenScope, 0, len(scopes))
+	seen := make(map[string]bool, len(scopes))
+	for _, scope := range scopes {
+		scopeType := strings.ToLower(strings.TrimSpace(scope.Type))
+		access := strings.ToLower(strings.TrimSpace(scope.Access))
+		scopeID := strings.TrimSpace(scope.ID)
+		if scopeType != "workspace" && scopeType != "project" {
+			return nil, apperr.Invalid("scope type must be workspace or project")
+		}
+		if access != "read" && access != "write" {
+			return nil, apperr.Invalid("scope access must be read or write")
+		}
+		if scopeID == "" || hasControl(scopeID) || len(scopeID) > maxLabelLength {
+			return nil, apperr.Invalid("scope id is required")
+		}
+		key := scopeType + ":" + scopeID
+		if seen[key] {
+			return nil, apperr.Invalid("duplicate scope for " + scopeType + " " + scopeID)
+		}
+		seen[key] = true
+		normalized = append(normalized, events.TokenScope{Type: scopeType, ID: scopeID, Access: access})
+	}
+	return normalized, nil
+}
+
+func validateTokenScopesTx(ctx context.Context, tx *store.Tx, orgID string, scopes []events.TokenScope) ([]events.TokenScope, string, error) {
+	normalized, err := validateTokenScopeShape(scopes)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, scope := range normalized {
+		var rows []map[string]any
+		var err error
+		if scope.Type == "workspace" {
+			rows, err = queryRowsTx(ctx, tx,
+				`SELECT record::id(id) AS id FROM workspace WHERE id = type::record('workspace', $id) AND org_id = $org_id LIMIT 1;`,
+				map[string]any{"id": scope.ID, "org_id": orgID})
+		} else {
+			rows, err = queryRowsTx(ctx, tx,
+				`SELECT record::id(id) AS id FROM project WHERE id = type::record('project', $id) AND org_id = $org_id LIMIT 1;`,
+				map[string]any{"id": scope.ID, "org_id": orgID})
+		}
+		if err != nil {
+			return nil, "", fmt.Errorf("identity: validate token scope: %w", err)
+		}
+		if len(rows) == 0 {
+			return nil, "", apperr.Invalid(scope.Type + " scope not found: " + scope.ID)
+		}
+	}
+	if len(normalized) == 0 {
+		return []events.TokenScope{}, "[]", nil
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, "", fmt.Errorf("identity: encode token scopes: %w", err)
+	}
+	return normalized, string(raw), nil
+}
+
 // RevokeToken marks a token in orgID as revoked. Administrators (owner/admin)
 // may revoke any token in their organization; a non-administrative principal
 // may revoke only a token they own (self-revoke on logout). Revocation is
@@ -162,7 +346,7 @@ func (s *Service) RevokeToken(ctx context.Context, actor events.Actor, meta even
 	if strings.TrimSpace(tokenID) == "" {
 		return apperr.Invalid("token_id is required")
 	}
-	isAdmin := events.IsAdminActor(actor)
+	isAdmin := events.IsAdminActor(actor) && !actor.TokenScoped()
 	return s.withTx(ctx, orgID, func(tx *store.Tx) error {
 		rows, err := queryRowsTx(ctx, tx,
 			`SELECT `+tokenProjection+` FROM api_token
@@ -180,6 +364,9 @@ func (s *Service) RevokeToken(ctx context.Context, actor events.Actor, meta even
 		tokenMeta, err := decodeToken(rows[0])
 		if err != nil {
 			return err
+		}
+		if actor.TokenScoped() && tokenMeta.ID != actor.TokenID {
+			return apperr.Forbidden("scoped tokens may only revoke themselves")
 		}
 		if !isAdmin && tokenMeta.PrincipalID != actor.PrincipalID {
 			return apperr.Forbidden("administrative human role (owner or admin) is required to revoke another principal's token")

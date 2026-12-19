@@ -69,7 +69,7 @@ func (r *runner) cmdContextBundle(args []string) error {
 	if err := parseFlags(fs, args, contextBundleUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(contextBundleUsage, "project", *project); err != nil {
+	if err := r.requireProject(contextBundleUsage, project); err != nil {
 		return err
 	}
 	body := map[string]any{}
@@ -114,7 +114,7 @@ func (r *runner) cmdAuditList(args []string) error {
 	if err := parseFlags(fs, args, auditListUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(auditListUsage, "project", *project); err != nil {
+	if err := r.requireProject(auditListUsage, project); err != nil {
 		return err
 	}
 	params := url.Values{}
@@ -147,7 +147,7 @@ func (r *runner) cmdAuditVerify(args []string) error {
 	if err := parseFlags(fs, args, auditVerifyUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(auditVerifyUsage, "project", *project); err != nil {
+	if err := r.requireProject(auditVerifyUsage, project); err != nil {
 		return err
 	}
 	cl, err := r.newAPIClient(true)

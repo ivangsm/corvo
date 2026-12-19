@@ -74,6 +74,10 @@ func (s *server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	projectID := strings.TrimSpace(query["project_id"])
+	if err := requireScopedProjectFilter(ac, projectID); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	if projectID != "" {
 		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
 		if err != nil {

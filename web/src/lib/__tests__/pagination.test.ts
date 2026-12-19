@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   appendPage,
+  collectPaginated,
   DEFAULT_PAGE_SIZE,
   nextPageOffset,
   normalizeListPage,
@@ -86,5 +87,42 @@ describe('appendPage', () => {
       { id: 'x' },
       { id: 'y' },
     ])
+  })
+})
+
+describe('collectPaginated', () => {
+  test('fetches every truncated page using next_offset and deduplicates items', async () => {
+    const offsets: number[] = []
+    const items = await collectPaginated<{ id: string }>(
+      async (offset) => {
+        offsets.push(offset)
+        if (offset === 0) {
+          return { items: [{ id: 'a' }, { id: 'b' }], page: { limit: 2, offset: 0, truncated: true, next_offset: 2 } }
+        }
+        return { items: [{ id: 'b' }, { id: 'c' }], page: { limit: 2, offset: 2, truncated: false } }
+      },
+      (item) => item.id,
+    )
+    expect(offsets).toEqual([0, 2])
+    expect(items).toEqual([{ id: 'a' }, { id: 'b' }, { id: 'c' }])
+  })
+
+  test('returns a single page when not truncated and rejects truncated pages without a valid next offset', async () => {
+    const single = await collectPaginated<{ id: string }>(
+      async () => ({ items: [{ id: 'only' }], page: { limit: 200, offset: 0, truncated: false } }),
+      (item) => item.id,
+    )
+    expect(single).toEqual([{ id: 'only' }])
+
+    let failure: unknown
+    try {
+      await collectPaginated<{ id: string }>(
+        async () => ({ items: [], page: { limit: 200, offset: 0, truncated: true } }),
+        (item) => item.id,
+      )
+    } catch (err) {
+      failure = err
+    }
+    expect(failure instanceof Error && failure.message.includes('next_offset')).toBe(true)
   })
 })

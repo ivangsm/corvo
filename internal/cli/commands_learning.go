@@ -86,7 +86,7 @@ func (r *runner) cmdCapturesRecord(args []string) error {
 	if err := parseFlags(fs, args, capturesRecordUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(capturesRecordUsage, "project", *project); err != nil {
+	if err := r.requireProject(capturesRecordUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(capturesRecordUsage, "source", *source); err != nil {
@@ -134,7 +134,7 @@ func (r *runner) cmdCapturesList(args []string) error {
 	if err := parseFlags(fs, args, capturesListUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(capturesListUsage, "project", *project); err != nil {
+	if err := r.requireProject(capturesListUsage, project); err != nil {
 		return err
 	}
 	params, err := parseListPage(capturesListUsage, fs, *limit, *offset)
@@ -175,7 +175,7 @@ func (r *runner) cmdFeedbackRecord(args []string) error {
 	if err := parseFlags(fs, args, feedbackRecordUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(feedbackRecordUsage, "project", *project); err != nil {
+	if err := r.requireProject(feedbackRecordUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(feedbackRecordUsage, "target-type", *targetType); err != nil {
@@ -339,7 +339,7 @@ func (r *runner) cmdLessonsPropose(args []string) error {
 	if err := parseFlags(fs, args, lessonsProposeUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(lessonsProposeUsage, "project", *project); err != nil {
+	if err := r.requireProject(lessonsProposeUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(lessonsProposeUsage, "title", *title); err != nil {

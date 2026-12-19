@@ -22,5 +22,8 @@ func (s *server) resolveProject(ctx context.Context, actor events.Actor, project
 	if project.OrgID != actor.OrgID {
 		return identity.Project{}, apperr.Forbidden("actor is not allowed to access this project")
 	}
+	if ac, ok := authFromContext(ctx); ok && !ac.actor.AllowsProject(project.ID, project.WorkspaceID, false) {
+		return identity.Project{}, apperr.Forbidden("token scope does not permit read access to this project")
+	}
 	return project, nil
 }

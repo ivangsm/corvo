@@ -44,11 +44,48 @@ func (s *Service) ListWorkspacesPage(ctx context.Context, actor events.Actor, or
 		return nil, false, apperr.Invalid("offset must not be negative")
 	}
 	limit = normalizeListLimitArg([]int{limit})
-	rows, err := queryRows(ctx, s.s,
-		`SELECT `+workspaceProjection+` FROM workspace
-			WHERE org_id = $org_id
-			ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`,
-		map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset})
+	query := `SELECT ` + workspaceProjection + ` FROM workspace WHERE org_id = $org_id`
+	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
+	if actor.TokenScoped() {
+		allowed := make(map[string]bool)
+		order := make([]string, 0, len(actor.Scopes))
+		projectScopeIDs := make([]string, 0)
+		for _, scope := range actor.Scopes {
+			switch scope.Type {
+			case "workspace":
+				if scope.ID != "" && !allowed[scope.ID] {
+					allowed[scope.ID] = true
+					order = append(order, scope.ID)
+				}
+			case "project":
+				if scope.ID != "" {
+					projectScopeIDs = append(projectScopeIDs, scope.ID)
+				}
+			}
+		}
+		if len(projectScopeIDs) > 0 {
+			rows, err := queryRows(ctx, s.s,
+				`SELECT workspace_id FROM project WHERE org_id = $org_id AND record::id(id) IN $project_ids;`,
+				map[string]any{"org_id": orgID, "project_ids": projectScopeIDs})
+			if err != nil {
+				return nil, false, fmt.Errorf("identity: resolve scoped project workspaces: %w", err)
+			}
+			for _, row := range rows {
+				workspaceID := stringValue(row["workspace_id"])
+				if workspaceID != "" && !allowed[workspaceID] {
+					allowed[workspaceID] = true
+					order = append(order, workspaceID)
+				}
+			}
+		}
+		if len(order) == 0 {
+			return []Workspace{}, false, nil
+		}
+		query += ` AND record::id(id) IN $workspace_ids`
+		vars["workspace_ids"] = order
+	}
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
+	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
 		return nil, false, fmt.Errorf("identity: list workspaces: %w", err)
 	}

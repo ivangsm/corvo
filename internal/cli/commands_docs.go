@@ -52,7 +52,7 @@ func (r *runner) cmdDocsSync(args []string) error {
 	if err := parseFlags(fs, args, docsSyncUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(docsSyncUsage, "project", *project); err != nil {
+	if err := r.requireProject(docsSyncUsage, project); err != nil {
 		return err
 	}
 	if wasSet(fs, "root") && strings.TrimSpace(*root) == "" {

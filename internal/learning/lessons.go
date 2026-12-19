@@ -71,6 +71,9 @@ func (s *Service) ProposeLesson(ctx context.Context, actor events.Actor, meta ev
 	if err != nil {
 		return Lesson{}, err
 	}
+	if !actor.AllowsScope(workspaceID, projectID, true) {
+		return Lesson{}, apperr.Forbidden("token scope does not permit proposing lessons in this scope")
+	}
 	scope, err := normalizeScope(in.Scope)
 	if err != nil {
 		return Lesson{}, err
@@ -248,6 +251,9 @@ func (s *Service) ReviewLesson(ctx context.Context, actor events.Actor, meta eve
 		existing := decodeLesson(rows[0])
 		workspaceID := ptrValue(existing.WorkspaceID)
 		projectID := ptrValue(existing.ProjectID)
+		if !actor.AllowsScope(workspaceID, projectID, true) {
+			return apperr.Forbidden("token scope does not permit reviewing this lesson")
+		}
 		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
 			return err
 		}
@@ -518,6 +524,9 @@ func (s *Service) RetireLesson(ctx context.Context, actor events.Actor, meta eve
 		existing := decodeLesson(rows[0])
 		workspaceID := ptrValue(existing.WorkspaceID)
 		projectID := ptrValue(existing.ProjectID)
+		if !actor.AllowsScope(workspaceID, projectID, true) {
+			return apperr.Forbidden("token scope does not permit retiring this lesson")
+		}
 		if err := validateTenantScope(ctx, tx, orgID, workspaceID, projectID); err != nil {
 			return err
 		}

@@ -89,6 +89,9 @@ func (s *Service) RecordCapture(ctx context.Context, actor events.Actor, meta ev
 	if err != nil {
 		return RecordCaptureResult{}, err
 	}
+	if !actor.AllowsScope(workspaceID, projectID, true) {
+		return RecordCaptureResult{}, apperr.Forbidden("token scope does not permit recording captures in this scope")
+	}
 	source, err := cleanRequiredToken("source", in.Source, maxTokenLength)
 	if err != nil {
 		return RecordCaptureResult{}, err

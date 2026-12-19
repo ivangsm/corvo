@@ -147,3 +147,18 @@ func TestConfirmationDecisionReviewAndConflictAdminRestrictions(t *testing.T) {
 		t.Fatalf("admin ResolveConflict: %v", err)
 	}
 }
+
+func TestScopedActorDeniedAtGovernanceServiceBoundary(t *testing.T) {
+	f := newFixture(t)
+	ctx := testContext(t)
+	scoped := f.human
+	scoped.Scopes = []events.TokenScope{{Type: "project", ID: "prj_other", Access: "write"}}
+	conflictIn := baseConflict(f)
+	if _, err := f.svc.OpenConflict(ctx, scoped, metaFor("scoped_conflict"), conflictIn); !apperr.IsCode(err, apperr.CodeForbidden) {
+		t.Fatalf("scoped OpenConflict error = %v, want forbidden", err)
+	}
+	actionIn := baseAction(f)
+	if _, err := f.svc.RequestDestructiveAction(ctx, scoped, metaFor("scoped_action"), actionIn); !apperr.IsCode(err, apperr.CodeForbidden) {
+		t.Fatalf("scoped RequestDestructiveAction error = %v, want forbidden", err)
+	}
+}

@@ -8,6 +8,14 @@ import (
 )
 
 func (s *server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if err := requireUnscopedToken(ac, "accessing metrics"); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	if s.metrics == nil {
 		httpapi.WriteError(w, r, apperr.Unavailable("metrics unavailable"))
 		return

@@ -76,6 +76,12 @@ export interface ListPrincipalsResponse {
   agent_profiles: AgentProfile[]
 }
 
+export interface TokenScope {
+  type: 'workspace' | 'project'
+  id: string
+  access: 'read' | 'write'
+}
+
 export interface TokenMetadata {
   id: string
   org_id: string
@@ -87,6 +93,7 @@ export interface TokenMetadata {
   created_at: string
   last_used_at?: string | null
   revoked_at?: string | null
+  scopes?: TokenScope[]
 }
 
 export interface IssuedToken {
