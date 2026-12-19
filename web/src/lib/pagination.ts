@@ -49,3 +49,26 @@ export function appendPage<T>(
   }
   return out
 }
+
+// Fetch every page of a list endpoint and concatenate items without
+// duplicates. A truncated page without a valid forward next_offset is treated
+// as an error rather than silently returning an incomplete list.
+export async function collectPaginated<T>(
+  fetchPage: (offset: number) => Promise<{ items: T[]; page?: Partial<ListPage> | null }>,
+  keyOf: (item: T) => string,
+  maxPages = 10000,
+): Promise<T[]> {
+  let items: T[] = []
+  let offset = 0
+  for (let pages = 0; pages < maxPages; pages++) {
+    const result = await fetchPage(offset)
+    items = appendPage(items, result.items ?? [], keyOf)
+    if (result.page?.truncated !== true) return items
+    const next = nextPageOffset(result.page)
+    if (next === undefined || next <= offset) {
+      throw new Error('Pagination response is truncated without a valid next_offset')
+    }
+    offset = next
+  }
+  throw new Error('Pagination exceeded maximum page count')
+}

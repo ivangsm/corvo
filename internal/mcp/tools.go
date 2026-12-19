@@ -17,11 +17,12 @@ import (
 type toolHandler func(ctx context.Context, c *client.Client, a *argReader) (any, error)
 
 type toolSpec struct {
-	Name        string
-	Description string
-	InputSchema map[string]any
-	handler     toolHandler
-	allowed     map[string]bool
+	Name            string
+	Description     string
+	InputSchema     map[string]any
+	handler         toolHandler
+	allowed         map[string]bool
+	requiresProject bool
 }
 
 func newTool(name, description string, properties map[string]any, required []string, handler toolHandler) toolSpec {
@@ -31,6 +32,13 @@ func newTool(name, description string, properties map[string]any, required []str
 	}
 	req := make([]string, len(required))
 	copy(req, required)
+	requiresProject := false
+	for _, field := range required {
+		if field == "project_id" {
+			requiresProject = true
+			break
+		}
+	}
 	return toolSpec{
 		Name:        name,
 		Description: description,
@@ -40,8 +48,9 @@ func newTool(name, description string, properties map[string]any, required []str
 			"required":             req,
 			"additionalProperties": false,
 		},
-		handler: handler,
-		allowed: allowed,
+		handler:         handler,
+		allowed:         allowed,
+		requiresProject: requiresProject,
 	}
 }
 
@@ -993,6 +1002,23 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 			return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid params: parameter \"arguments\" must be an object"}
 		}
 		args = argObj
+	}
+	if s.defaultProjectID != "" && spec.requiresProject {
+		raw, exists := args["project_id"]
+		absent := !exists || raw == nil
+		if exists && raw != nil {
+			if value, ok := raw.(string); ok {
+				absent = strings.TrimSpace(value) == ""
+			}
+		}
+		if absent {
+			copied := make(map[string]any, len(args)+1)
+			for k, v := range args {
+				copied[k] = v
+			}
+			copied["project_id"] = s.defaultProjectID
+			args = copied
+		}
 	}
 	reader, err := newArgReader(spec, args)
 	if err != nil {

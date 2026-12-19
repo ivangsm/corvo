@@ -6,7 +6,7 @@ import ErrorBanner from '../components/ErrorBanner.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import Spinner from '../components/Spinner.vue'
-import { apiDelete, apiGet, apiPost, errorDetail, errorText } from '../lib/api'
+import { apiDelete, apiGet, apiPost, apiPut, errorDetail, errorText } from '../lib/api'
 import {
   copyToClipboard,
   datetimeLocalToRFC3339,
@@ -22,8 +22,9 @@ import {
   profileForPrincipal,
   registerPrincipal,
 } from '../lib/store'
+import { collectPaginated } from '../lib/pagination'
 import { toastError, toastSuccess } from '../lib/toast'
-import type { AgentParameters, AgentProfile, IssuedToken, Principal, TokenMetadata } from '../lib/types'
+import type { AgentParameters, AgentProfile, IssuedToken, ListPage, Principal, Project, TokenMetadata, TokenScope, Workspace } from '../lib/types'
 
 const enc = encodeURIComponent
 
@@ -48,11 +49,52 @@ async function loadTokens() {
   }
 }
 
+const scopeWorkspaces = ref<Workspace[]>([])
+const scopeProjects = ref<Project[]>([])
+const scopeDirectoryLoading = ref(false)
+const scopeDirectoryError = ref('')
+
+async function loadDirectoryPages<T extends { id: string }>(path: string, key: string): Promise<T[]> {
+  return collectPaginated<T>(
+    async (offset) => {
+      const data = await apiGet<Record<string, unknown>>(path, { limit: 200, offset })
+      const items = Array.isArray(data?.[key]) ? (data[key] as T[]) : []
+      return { items, page: data as Partial<ListPage> }
+    },
+    (item) => item.id,
+  )
+}
+
+async function loadScopeDirectory() {
+  scopeDirectoryLoading.value = true
+  scopeDirectoryError.value = ''
+  try {
+    const errors: string[] = []
+    const [wsRes, prjRes] = await Promise.allSettled([
+      loadDirectoryPages<Workspace>('/v1/workspaces', 'workspaces'),
+      loadDirectoryPages<Project>('/v1/projects', 'projects'),
+    ])
+    if (wsRes.status === 'fulfilled') {
+      scopeWorkspaces.value = wsRes.value
+    } else {
+      errors.push(`Workspaces: ${errorText(wsRes.reason, 'Could not load workspaces')}`)
+    }
+    if (prjRes.status === 'fulfilled') {
+      scopeProjects.value = prjRes.value
+    } else {
+      errors.push(`Projects: ${errorText(prjRes.reason, 'Could not load projects')}`)
+    }
+    scopeDirectoryError.value = errors.join(' · ')
+  } finally {
+    scopeDirectoryLoading.value = false
+  }
+}
+
 async function refreshAll() {
   if (refreshing.value) return
   refreshing.value = true
   try {
-    await Promise.allSettled([loadPrincipals(), loadTokens()])
+    await Promise.allSettled([loadPrincipals(), loadTokens(), loadScopeDirectory()])
   } finally {
     refreshing.value = false
   }
@@ -338,6 +380,44 @@ async function submitHuman() {
   }
 }
 
+/* ----------------------------- Token scopes ----------------------------- */
+
+type ScopeDraft = { type: 'workspace' | 'project'; id: string; access: 'read' | 'write' }
+
+function newScopeDraft(): ScopeDraft {
+  return { type: 'project', id: '', access: 'read' }
+}
+
+function scopeLabel(scope: TokenScope): string {
+  const kind = scope.type === 'workspace' ? 'Workspace' : 'Project'
+  const entry =
+    scope.type === 'workspace'
+      ? scopeWorkspaces.value.find((w) => w.id === scope.id)
+      : scopeProjects.value.find((p) => p.id === scope.id)
+  const name = `: ${entry ? entry.name : scope.id}`
+  return `${kind}${name} · ${scope.access}`
+}
+
+type ScopeOption = { id: string; name: string }
+
+function scopeDraftOptions(type: 'workspace' | 'project', currentId = ''): ScopeOption[] {
+  const entries: ScopeOption[] = (type === 'workspace' ? scopeWorkspaces.value : scopeProjects.value).map((entry) => ({
+    id: entry.id,
+    name: entry.name,
+  }))
+  if (currentId && !entries.some((entry) => entry.id === currentId)) {
+    entries.push({ id: currentId, name: `Unlisted (${shortHash(currentId, 8, 4)})` })
+  }
+  return entries
+}
+
+function validateScopeDrafts(drafts: ScopeDraft[], message: string): string {
+  for (const draft of drafts) {
+    if (!draft.id) return message
+  }
+  return ''
+}
+
 /* ----------------------------- Issue token ----------------------------- */
 
 const issueOpen = ref(false)
@@ -346,6 +426,7 @@ const issueError = ref('')
 const issuePrincipalId = ref('')
 const issueLabel = ref('')
 const issueExpires = ref('')
+const issueScopes = ref<ScopeDraft[]>([])
 const issueLabelRef = ref<HTMLInputElement | null>(null)
 
 const revealOpen = ref(false)
@@ -357,6 +438,7 @@ function openIssue(principal?: Principal) {
   issuePrincipalId.value = principal?.id ?? principals.value[0]?.id ?? ''
   issueLabel.value = ''
   issueExpires.value = ''
+  issueScopes.value = []
   issueError.value = ''
   issuePending.value = false
   issueOpen.value = true
@@ -379,9 +461,17 @@ async function submitIssue() {
     issueLabelRef.value?.focus()
     return
   }
+  const scopeError = validateScopeDrafts(issueScopes.value, 'Select a workspace or project for every scope row.')
+  if (scopeError) {
+    issueError.value = scopeError
+    return
+  }
   issuePending.value = true
   issueError.value = ''
   const body: Record<string, unknown> = { label: issueLabel.value.trim() }
+  if (issueScopes.value.length > 0) {
+    body['scopes'] = issueScopes.value.map((scope) => ({ ...scope }))
+  }
   const expiresAt = datetimeLocalToRFC3339(issueExpires.value)
   if (expiresAt) body['expires_at'] = expiresAt
   try {
@@ -458,6 +548,54 @@ async function confirmRevoke() {
 }
 
 const issuedPrincipalName = computed(() => (issued.value ? principalNameById(issued.value.token.principal_id) : ''))
+
+/* ----------------------------- Edit scopes ----------------------------- */
+
+const editScopesOpen = ref(false)
+const editScopesPending = ref(false)
+const editScopesError = ref('')
+const editScopesToken = ref<TokenMetadata | null>(null)
+const editScopesDraft = ref<ScopeDraft[]>([])
+
+function openEditScopes(token: TokenMetadata) {
+  editScopesToken.value = token
+  editScopesDraft.value = (token.scopes ?? []).map((scope) => ({ ...scope }))
+  editScopesError.value = ''
+  editScopesPending.value = false
+  editScopesOpen.value = true
+}
+
+function closeEditScopes() {
+  if (editScopesPending.value) return
+  editScopesOpen.value = false
+  editScopesToken.value = null
+}
+
+async function submitEditScopes() {
+  const token = editScopesToken.value
+  if (!token || editScopesPending.value) return
+  const scopeError = validateScopeDrafts(editScopesDraft.value, 'Select a workspace or project for every scope row.')
+  if (scopeError) {
+    editScopesError.value = scopeError
+    return
+  }
+  editScopesPending.value = true
+  editScopesError.value = ''
+  try {
+    await apiPut(`/v1/tokens/${enc(token.id)}/scopes`, {
+      scopes: editScopesDraft.value.map((scope) => ({ ...scope })),
+    })
+    editScopesOpen.value = false
+    editScopesToken.value = null
+    toastSuccess('Token scopes updated', token.label || shortHash(token.token_hint, 10, 4))
+    await loadTokens()
+  } catch (err) {
+    editScopesError.value = errorText(err, 'Could not update token scopes')
+    toastError(editScopesError.value, errorDetail(err))
+  } finally {
+    editScopesPending.value = false
+  }
+}
 </script>
 
 <template>
@@ -631,6 +769,7 @@ const issuedPrincipalName = computed(() => (issued.value ? principalNameById(iss
         </div>
 
         <ErrorBanner v-if="tokensError" :message="tokensError" show-retry tone="warning" @retry="loadTokens" />
+        <ErrorBanner v-if="scopeDirectoryError" :message="`Scope directory: ${scopeDirectoryError}`" show-retry tone="warning" @retry="loadScopeDirectory" />
 
         <div v-if="tokensLoading && tokens.length === 0" class="space-y-2" aria-busy="true">
           <div v-for="n in 3" :key="n" class="skeleton h-12 rounded-xl"></div>
@@ -653,6 +792,7 @@ const issuedPrincipalName = computed(() => (issued.value ? principalNameById(iss
               <tr class="border-b border-ink-700 text-[11px] tracking-wider text-mist-400 uppercase">
                 <th class="px-4 py-2.5 font-semibold">Token</th>
                 <th class="px-4 py-2.5 font-semibold">Principal</th>
+                <th class="px-4 py-2.5 font-semibold">Access</th>
                 <th class="px-4 py-2.5 font-semibold">Status</th>
                 <th class="px-4 py-2.5 font-semibold">Expires</th>
                 <th class="px-4 py-2.5 font-semibold">Created</th>
@@ -673,6 +813,14 @@ const issuedPrincipalName = computed(() => (issued.value ? principalNameById(iss
                   </div>
                 </td>
                 <td class="px-4 py-2.5">
+                  <div v-if="t.scopes && t.scopes.length" class="flex flex-wrap gap-1">
+                    <span v-for="scope in t.scopes" :key="`${scope.type}:${scope.id}`" class="chip bg-ink-700/70 text-mist-200 ring-1 ring-ink-600">
+                      {{ scopeLabel(scope) }}
+                    </span>
+                  </div>
+                  <span v-else class="chip bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30">Organization (full)</span>
+                </td>
+                <td class="px-4 py-2.5">
                   <span class="chip" :class="tokenStatus(t).cls">{{ tokenStatus(t).label }}</span>
                 </td>
                 <td class="px-4 py-2.5 text-xs text-mist-300" :title="t.expires_at ? formatDateTime(t.expires_at) : 'No expiry'">
@@ -685,15 +833,26 @@ const issuedPrincipalName = computed(() => (issued.value ? principalNameById(iss
                   {{ t.last_used_at ? relativeTime(t.last_used_at) : 'Never' }}
                 </td>
                 <td class="px-4 py-2.5 text-right">
-                  <button
-                    type="button"
-                    class="btn btn-danger btn-sm"
-                    :disabled="t.status === 'revoked'"
-                    :title="t.status === 'revoked' ? 'Token already revoked' : 'Revoke this token'"
-                    @click="askRevoke(t)"
-                  >
-                    <Icon name="trash" :size="13" /> Revoke
-                  </button>
+                  <div class="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      :disabled="t.status === 'revoked'"
+                      :title="t.status === 'revoked' ? 'Token is revoked' : 'Edit token scopes'"
+                      @click="openEditScopes(t)"
+                    >
+                      <Icon name="key" :size="13" /> Scopes
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-danger btn-sm"
+                      :disabled="t.status === 'revoked'"
+                      :title="t.status === 'revoked' ? 'Token already revoked' : 'Revoke this token'"
+                      @click="askRevoke(t)"
+                    >
+                      <Icon name="trash" :size="13" /> Revoke
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -844,6 +1003,38 @@ const issuedPrincipalName = computed(() => (issued.value ? principalNameById(iss
           <label for="issue-expires" class="label">Expires <span class="normal-case opacity-60">(optional — never expires when blank)</span></label>
           <input id="issue-expires" v-model="issueExpires" type="datetime-local" class="input" :disabled="issuePending" />
         </div>
+        <div class="rounded-lg border border-ink-700 bg-ink-900/40 p-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <p class="label mb-0">Access scopes</p>
+              <p class="mt-1 text-[11px] text-mist-400">No scopes means organization-wide access. Add workspace or project grants to restrict the token.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm shrink-0" :disabled="issuePending" @click="issueScopes.push(newScopeDraft())">
+              <Icon name="plus" :size="12" /> Add scope
+            </button>
+          </div>
+          <p v-if="scopeDirectoryLoading" class="mt-2 text-[11px] text-mist-400">Loading workspaces and projects…</p>
+          <p v-else-if="scopeDirectoryError" class="mt-2 text-[11px] text-amber-300" role="status">{{ scopeDirectoryError }}</p>
+          <div v-if="issueScopes.length" class="mt-3 space-y-2">
+            <div v-for="(scope, idx) in issueScopes" :key="idx" class="grid grid-cols-[1fr_1fr_1fr_auto] gap-2">
+              <select v-model="scope.type" class="input text-xs" :disabled="issuePending" @change="scope.id = ''">
+                <option value="workspace">Workspace</option>
+                <option value="project">Project</option>
+              </select>
+              <select v-model="scope.id" class="input text-xs" :disabled="issuePending">
+                <option value="" disabled>Select…</option>
+                <option v-for="entry in scopeDraftOptions(scope.type, scope.id)" :key="entry.id" :value="entry.id">{{ entry.name }}</option>
+              </select>
+              <select v-model="scope.access" class="input text-xs" :disabled="issuePending">
+                <option value="read">Read</option>
+                <option value="write">Write</option>
+              </select>
+              <button type="button" class="btn btn-ghost btn-sm px-2" :disabled="issuePending" title="Remove scope" @click="issueScopes.splice(idx, 1)">
+                <Icon name="trash" :size="13" />
+              </button>
+            </div>
+          </div>
+        </div>
         <p v-if="issueError" class="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-200" role="alert">{{ issueError }}</p>
       </form>
       <template #footer>
@@ -905,6 +1096,51 @@ const issuedPrincipalName = computed(() => (issued.value ? principalNameById(iss
     </Modal>
 
     <!-- Revoke confirm modal -->
+    <!-- Edit scopes modal -->
+    <Modal :open="editScopesOpen" title="Edit token scopes" :subtitle="editScopesToken ? `${editScopesToken.label || 'API token'} · ${principalNameById(editScopesToken.principal_id)}` : ''" max-width="max-w-lg" :closeable="!editScopesPending" @close="closeEditScopes">
+      <form id="edit-scopes-form" class="space-y-3.5" @submit.prevent="submitEditScopes">
+        <p class="text-[11px] leading-relaxed text-mist-400">
+          Update the scopes without rotating the token. Removing every scope makes the token organization-wide; keep at least one scope for least privilege.
+        </p>
+        <div class="flex items-center justify-between gap-2">
+          <p class="text-xs font-medium text-mist-200">Scopes</p>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="editScopesPending" @click="editScopesDraft.push(newScopeDraft())">
+            <Icon name="plus" :size="12" /> Add scope
+          </button>
+        </div>
+        <p v-if="scopeDirectoryLoading" class="text-[11px] text-mist-400">Loading workspaces and projects…</p>
+        <p v-else-if="scopeDirectoryError" class="text-[11px] text-amber-300" role="status">{{ scopeDirectoryError }}</p>
+        <div v-if="editScopesDraft.length" class="space-y-2">
+          <div v-for="(scope, idx) in editScopesDraft" :key="idx" class="grid grid-cols-[1fr_1fr_1fr_auto] gap-2">
+            <select v-model="scope.type" class="input text-xs" :disabled="editScopesPending" @change="scope.id = ''">
+              <option value="workspace">Workspace</option>
+              <option value="project">Project</option>
+            </select>
+            <select v-model="scope.id" class="input text-xs" :disabled="editScopesPending">
+              <option value="" disabled>Select…</option>
+              <option v-for="entry in scopeDraftOptions(scope.type, scope.id)" :key="entry.id" :value="entry.id">{{ entry.name }}</option>
+            </select>
+            <select v-model="scope.access" class="input text-xs" :disabled="editScopesPending">
+              <option value="read">Read</option>
+              <option value="write">Write</option>
+            </select>
+            <button type="button" class="btn btn-ghost btn-sm px-2" :disabled="editScopesPending" title="Remove scope" @click="editScopesDraft.splice(idx, 1)">
+              <Icon name="trash" :size="13" />
+            </button>
+          </div>
+        </div>
+        <p v-else class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">This token has no scopes and currently grants organization-wide access.</p>
+        <p v-if="editScopesError" class="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-200" role="alert">{{ editScopesError }}</p>
+      </form>
+      <template #footer>
+        <button type="button" class="btn btn-ghost" :disabled="editScopesPending" @click="closeEditScopes">Cancel</button>
+        <button type="submit" form="edit-scopes-form" class="btn btn-primary" :disabled="editScopesPending">
+          <Spinner v-if="editScopesPending" :size="14" />
+          {{ editScopesPending ? 'Saving…' : 'Save scopes' }}
+        </button>
+      </template>
+    </Modal>
+
     <Modal :open="!!revokeTarget" title="Revoke token" max-width="max-w-md" :closeable="!revokePending" @close="closeRevoke">
       <div v-if="revokeTarget" class="space-y-3">
         <p class="text-[13px] leading-relaxed text-mist-200">

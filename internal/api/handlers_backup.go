@@ -22,6 +22,10 @@ func (s *server) handleTriggerBackup(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Forbidden("backup operations require an administrative human principal"))
 		return
 	}
+	if err := requireUnscopedToken(ac, "backup operations"); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	if s.backup == nil || !s.backup.Enabled() {
 		httpapi.WriteError(w, r, apperr.Unavailable("automated backups are disabled: CORVO_BACKUP_DIR is not configured"))
 		return

@@ -20,12 +20,95 @@ import (
 	surrealdb "github.com/surrealdb/surrealdb.go/v2"
 )
 
+// TokenScope restricts what a scoped API token may access. Type is
+// "workspace" or "project", Access is "read" or "write"; write implies read.
+// An empty Actor.Scopes slice means the token is unrestricted within its
+// organization (legacy/admin behavior).
+type TokenScope struct {
+	Type   string `json:"type"`
+	ID     string `json:"id"`
+	Access string `json:"access"`
+}
+
 // Actor identifies the principal that performed an action.
 type Actor struct {
 	PrincipalID string
 	OrgID       string
 	Kind        string
 	Role        string
+	TokenID     string
+	Scopes      []TokenScope
+}
+
+// TokenScoped reports whether the actor is acting through a restricted token.
+func (a Actor) TokenScoped() bool { return len(a.Scopes) > 0 }
+
+// AllowsWorkspace reports whether the actor may access workspaceID with the
+// requested write capability. Read access also matches write grants.
+func (a Actor) AllowsWorkspace(workspaceID string, write bool) bool {
+	if len(a.Scopes) == 0 {
+		return true
+	}
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return false
+	}
+	for _, scope := range a.Scopes {
+		if scope.Type == "workspace" && scope.ID == workspaceID && scopeAllowsAccess(scope.Access, write) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsProject reports whether the actor may access projectID in workspaceID
+// with the requested write capability. A workspace grant covers each project
+// in that workspace, including projects created later.
+func (a Actor) AllowsProject(projectID, workspaceID string, write bool) bool {
+	if len(a.Scopes) == 0 {
+		return true
+	}
+	projectID = strings.TrimSpace(projectID)
+	workspaceID = strings.TrimSpace(workspaceID)
+	if projectID == "" {
+		return false
+	}
+	for _, scope := range a.Scopes {
+		if !scopeAllowsAccess(scope.Access, write) {
+			continue
+		}
+		if scope.Type == "project" && scope.ID == projectID {
+			return true
+		}
+		if scope.Type == "workspace" && workspaceID != "" && scope.ID == workspaceID {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsScope reports whether the actor may access a resource located in
+// workspaceID and/or projectID. Scoped tokens cannot access org-wide resources
+// without a workspace/project grant.
+func (a Actor) AllowsScope(workspaceID, projectID string, write bool) bool {
+	if len(a.Scopes) == 0 {
+		return true
+	}
+	if strings.TrimSpace(projectID) != "" {
+		return a.AllowsProject(projectID, workspaceID, write)
+	}
+	if strings.TrimSpace(workspaceID) != "" {
+		return a.AllowsWorkspace(workspaceID, write)
+	}
+	return false
+}
+
+func scopeAllowsAccess(access string, write bool) bool {
+	access = strings.ToLower(strings.TrimSpace(access))
+	if write {
+		return access == "write"
+	}
+	return access == "read" || access == "write"
 }
 
 // IsAdminActor reports whether actor is an administrative human principal:

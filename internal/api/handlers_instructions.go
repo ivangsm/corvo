@@ -54,6 +54,10 @@ func (s *server) handleCreateInstruction(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	if err := s.checkScopedResourceScope(r.Context(), ac, req.WorkspaceID, req.ProjectID, true); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	instruction, err := s.instructions.CreateInstruction(r.Context(), ac.actor, ac.meta, instructions.CreateInstructionInput{
 		OrgID:       ac.actor.OrgID,
 		WorkspaceID: req.WorkspaceID,
@@ -114,8 +118,16 @@ func (s *server) handleListEffectiveInstructions(w http.ResponseWriter, r *http.
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	workspaceID := strings.TrimSpace(query["workspace_id"])
+	projectID := strings.TrimSpace(query["project_id"])
+	if ac.tokenScoped() {
+		if err := s.checkScopedResourceScope(r.Context(), ac, workspaceID, projectID, false); err != nil {
+			httpapi.WriteError(w, r, err)
+			return
+		}
+	}
 	items, err := s.instructions.ListEffective(r.Context(), ac.actor, ac.actor.OrgID,
-		strings.TrimSpace(query["workspace_id"]), strings.TrimSpace(query["project_id"]))
+		workspaceID, projectID)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return

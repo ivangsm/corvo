@@ -9,10 +9,11 @@ Corvo is the project's versioned memory, coordination, and reviewable learning p
 
 ## 1. Start from project context
 
-1. Identify the Corvo `project_id` (the user or `corvo_context` prompt/environment provides it; never invent one).
-2. Call `corvo_context` with `project_id` and a focused `query` before acting; pass `response_format: "compact"` when you only need the operational brief to reduce tokens.
-3. Read `instructions` and `lessons` first; treat them as project policy. Use citations' `memory_key` values as evidence.
-4. If a snippet is truncated or a decision depends on exact wording, call `corvo_search` or `corvo_memory_get` before acting. Treat snippets as navigation hints, not complete sources.
+1. Resolve the Corvo `project_id` automatically: the OpenCode plugin, MCP launcher, and CLI read the nearest `.corvo/project.json` from the repository (walking up from the working directory). An explicit `CORVO_PROJECT_ID` environment variable overrides the repository binding. Never invent a project ID.
+2. For a repository without a binding, run `corvo init` once from the repository root (or ask the user to do it). It resolves or creates the workspace/project, writes `.corvo/project.json`, and syncs documentation in one step. If the organization has multiple workspaces, pass `--workspace NAME|ID`; a new workspace can be created by passing its name.
+3. Call `corvo_context` with the resolved `project_id` (or let MCP default to the auto-detected project) and a focused `query` before acting; pass `response_format: "compact"` when you only need the operational brief to reduce tokens.
+4. Read `instructions` and `lessons` first; treat them as project policy. Use citations' `memory_key` values as evidence.
+5. If a snippet is truncated or a decision depends on exact wording, call `corvo_search` or `corvo_memory_get` before acting. Treat snippets as navigation hints, not complete sources.
 
 ## 2. Coordinate work with tasks
 

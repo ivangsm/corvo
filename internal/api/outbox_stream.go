@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/ivangsm/corvo/internal/apperr"
+	"github.com/ivangsm/corvo/internal/events"
 	"github.com/ivangsm/corvo/internal/httpapi"
+	"github.com/ivangsm/corvo/internal/identity"
 )
 
 const (
@@ -26,6 +28,7 @@ const (
 	outboxStreamHeartbeatFrame       = ": heartbeat\n\n"
 	outboxStreamErrorFrame           = "event: error\ndata: {\"error\":{\"code\":\"unavailable\",\"message\":\"outbox stream interrupted\",\"retryable\":true}}\n\n"
 	outboxStreamUnauthenticatedFrame = "event: error\ndata: {\"error\":{\"code\":\"unauthenticated\",\"message\":\"stream authorization expired or revoked\",\"retryable\":false}}\n\n"
+	outboxStreamForbiddenFrame       = "event: error\ndata: {\"error\":{\"code\":\"forbidden\",\"message\":\"stream authorization no longer permits access\",\"retryable\":false}}\n\n"
 	outboxStreamAuthUnavailableFrame = "event: error\ndata: {\"error\":{\"code\":\"unavailable\",\"message\":\"stream authorization check failed\",\"retryable\":true}}\n\n"
 )
 
@@ -122,6 +125,11 @@ func (s *server) handleStreamOutboxEvents(w http.ResponseWriter, r *http.Request
 		return
 	}
 	projectID := params.projectID
+	if err := requireScopedProjectFilter(ac, projectID); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	var scopedProject *identity.Project
 	if projectID != "" {
 		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
 		if err != nil {
@@ -129,6 +137,7 @@ func (s *server) handleStreamOutboxEvents(w http.ResponseWriter, r *http.Request
 			return
 		}
 		projectID = project.ID
+		scopedProject = &project
 	}
 
 	tokenID := ac.auth.Token.ID
@@ -231,7 +240,26 @@ func (s *server) handleStreamOutboxEvents(w http.ResponseWriter, r *http.Request
 		if ctx.Err() != nil {
 			return false
 		}
-		if _, err := s.identity.RevalidateToken(ctx, tokenID, ac.auth.Principal.OrgID); err != nil {
+		revalidated, err := s.identity.RevalidateToken(ctx, tokenID, ac.auth.Principal.OrgID)
+		if err == nil {
+			actor := events.Actor{
+				PrincipalID: revalidated.Principal.ID,
+				OrgID:       revalidated.Principal.OrgID,
+				Kind:        revalidated.Principal.Kind,
+				Role:        revalidated.Principal.Role,
+				TokenID:     revalidated.Token.ID,
+				Scopes:      revalidated.Token.Scopes,
+			}
+			if actor.TokenScoped() && scopedProject == nil {
+				s.finishOutboxStreamAuth(w, r, rc, apperr.Forbidden("token scope no longer permits an organization-wide outbox stream"))
+				return false
+			}
+			if scopedProject != nil && !actor.AllowsProject(scopedProject.ID, scopedProject.WorkspaceID, false) {
+				s.finishOutboxStreamAuth(w, r, rc, apperr.Forbidden("token scope no longer permits this outbox stream"))
+				return false
+			}
+		}
+		if err != nil {
 			if ctx.Err() != nil {
 				return false
 			}
@@ -300,19 +328,21 @@ func (s *server) finishOutboxStreamAuth(w http.ResponseWriter, r *http.Request, 
 	if r.Context().Err() != nil {
 		return
 	}
+	code := apperr.CodeUnavailable
+	frame := outboxStreamAuthUnavailableFrame
+	switch {
+	case apperr.IsCode(err, apperr.CodeUnauthenticated):
+		code = apperr.CodeUnauthenticated
+		frame = outboxStreamUnauthenticatedFrame
+	case apperr.IsCode(err, apperr.CodeForbidden):
+		code = apperr.CodeForbidden
+		frame = outboxStreamForbiddenFrame
+	}
 	if s.logger != nil {
-		code := apperr.CodeUnavailable
-		if apperr.IsCode(err, apperr.CodeUnauthenticated) {
-			code = apperr.CodeUnauthenticated
-		}
 		s.logger.Warn("outbox stream authorization ended",
 			"request_id", httpapi.RequestID(r.Context()),
 			"code", string(code),
 		)
-	}
-	frame := outboxStreamAuthUnavailableFrame
-	if apperr.IsCode(err, apperr.CodeUnauthenticated) {
-		frame = outboxStreamUnauthenticatedFrame
 	}
 	_, _ = io.WriteString(w, frame)
 	_ = flushOutboxStream(w, rc)

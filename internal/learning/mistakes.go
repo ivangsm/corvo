@@ -94,6 +94,9 @@ func (s *Service) RecordMistake(ctx context.Context, actor events.Actor, meta ev
 	if err != nil {
 		return MistakeRecord{}, err
 	}
+	if !actor.AllowsScope(workspaceID, projectID, true) {
+		return MistakeRecord{}, apperr.Forbidden("token scope does not permit recording mistakes in this scope")
+	}
 	taskID, err := cleanOptionalToken("task_id", in.TaskID, maxTokenLength)
 	if err != nil {
 		return MistakeRecord{}, err
@@ -268,6 +271,9 @@ func (s *Service) UpdateMistakeStatus(ctx context.Context, actor events.Actor, m
 		existing := decodeMistake(rows[0])
 		workspaceID := ptrValue(existing.WorkspaceID)
 		projectID := ptrValue(existing.ProjectID)
+		if !actor.AllowsScope(workspaceID, projectID, true) {
+			return apperr.Forbidden("token scope does not permit updating this mistake")
+		}
 		if err := validateTenantScope(ctx, tx, in.OrgID, workspaceID, projectID); err != nil {
 			return err
 		}

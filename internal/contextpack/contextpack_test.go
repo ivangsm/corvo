@@ -214,10 +214,10 @@ func TestBuildFullBundleOrderBudgetAndRequest(t *testing.T) {
 	if !instrStub.called || !lessonStub.called || !retStub.called {
 		t.Fatalf("dependencies not all called: instr=%v lessons=%v retriever=%v", instrStub.called, lessonStub.called, retStub.called)
 	}
-	if instrStub.actor != actor || instrStub.orgID != "org_1" || instrStub.workspace != "ws_1" || instrStub.projectID != "proj_1" {
+	if !reflect.DeepEqual(instrStub.actor, actor) || instrStub.orgID != "org_1" || instrStub.workspace != "ws_1" || instrStub.projectID != "proj_1" {
 		t.Fatalf("ListEffective args mismatch: %+v", instrStub)
 	}
-	if lessonStub.actor != actor || lessonStub.orgID != "org_1" || lessonStub.workspace != "ws_1" || lessonStub.projectID != "proj_1" {
+	if !reflect.DeepEqual(lessonStub.actor, actor) || lessonStub.orgID != "org_1" || lessonStub.workspace != "ws_1" || lessonStub.projectID != "proj_1" {
 		t.Fatalf("ListActiveLessons args mismatch: %+v", lessonStub)
 	}
 
@@ -229,7 +229,7 @@ func TestBuildFullBundleOrderBudgetAndRequest(t *testing.T) {
 		Query:       "how to test",
 		Limit:       wantLimit,
 	}
-	if retStub.actor != actor || retStub.orgID != "org_1" || retStub.projectID != "proj_1" || !reflect.DeepEqual(retStub.req, wantReq) {
+	if !reflect.DeepEqual(retStub.actor, actor) || retStub.orgID != "org_1" || retStub.projectID != "proj_1" || !reflect.DeepEqual(retStub.req, wantReq) {
 		t.Fatalf("retriever args mismatch: actor=%+v org=%q project=%q req=%+v", retStub.actor, retStub.orgID, retStub.projectID, retStub.req)
 	}
 	wantRetBudget := retrieval.ContextBudget{MaxTokens: total - instrTokens - lessonTokens, MaxSnippets: 4}

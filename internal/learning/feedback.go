@@ -31,6 +31,9 @@ func (s *Service) RecordFeedback(ctx context.Context, actor events.Actor, meta e
 	if err != nil {
 		return FeedbackRecord{}, err
 	}
+	if !actor.AllowsScope(workspaceID, projectID, true) {
+		return FeedbackRecord{}, apperr.Forbidden("token scope does not permit recording feedback in this scope")
+	}
 	targetType, err := cleanRequiredToken("target_type", in.TargetType, maxTokenLength)
 	if err != nil {
 		return FeedbackRecord{}, err

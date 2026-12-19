@@ -491,6 +491,9 @@ func (s *Service) CreateInstruction(ctx context.Context, actor events.Actor, met
 		if err != nil {
 			return err
 		}
+		if !actor.AllowsScope(derefString(ws), derefString(project), true) {
+			return apperr.Forbidden("token scope does not permit creating instructions for this scope")
+		}
 		instructionID, err := newID(id.PrefixInstruction)
 		if err != nil {
 			return err
@@ -692,6 +695,9 @@ func (s *Service) UpdateInstruction(ctx context.Context, actor events.Actor, met
 		current, err := decodeInstruction(rows[0])
 		if err != nil {
 			return err
+		}
+		if !actor.AllowsScope(derefString(current.WorkspaceID), derefString(current.ProjectID), true) {
+			return apperr.Forbidden("token scope does not permit updating this instruction")
 		}
 		if current.Version != expectedVersion {
 			return apperr.StaleRevision(fmt.Sprintf(
@@ -998,6 +1004,9 @@ func (s *Service) Acknowledge(ctx context.Context, actor events.Actor, meta even
 		instr, err := decodeInstruction(rows[0])
 		if err != nil {
 			return err
+		}
+		if !actor.AllowsScope(derefString(instr.WorkspaceID), derefString(instr.ProjectID), true) {
+			return apperr.Forbidden("token scope does not permit acknowledging this instruction")
 		}
 		if instr.Status != "active" {
 			return apperr.Conflict("instruction is archived and cannot be acknowledged")

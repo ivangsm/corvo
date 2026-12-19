@@ -23,6 +23,9 @@ func (s *Service) CreateHumanPrincipal(ctx context.Context, actor events.Actor, 
 	if err := requireAdminActor(actor, orgID); err != nil {
 		return Principal{}, err
 	}
+	if actor.TokenScoped() {
+		return Principal{}, apperr.Forbidden("principal management requires an unscoped administrative token")
+	}
 	cleanDisplayName, err := cleanRequired("display_name", displayName, maxNameLength)
 	if err != nil {
 		return Principal{}, err
@@ -122,6 +125,9 @@ func (s *Service) CreateHumanPrincipal(ctx context.Context, actor events.Actor, 
 func (s *Service) CreateAgentPrincipal(ctx context.Context, actor events.Actor, meta events.Meta, orgID, displayName, role string, params agentmeta.AgentParameters) (Principal, AgentProfile, error) {
 	if err := requireAdminActor(actor, orgID); err != nil {
 		return Principal{}, AgentProfile{}, err
+	}
+	if actor.TokenScoped() {
+		return Principal{}, AgentProfile{}, apperr.Forbidden("principal management requires an unscoped administrative token")
 	}
 	cleanDisplayName, err := cleanRequired("display_name", displayName, maxNameLength)
 	if err != nil {

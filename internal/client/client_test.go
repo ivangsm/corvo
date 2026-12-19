@@ -884,3 +884,53 @@ func TestJSONDecodeFailureOnSuccess(t *testing.T) {
 		t.Fatalf("Do raw = %q", raw)
 	}
 }
+
+func TestGetListPaginatesTruncatedResponses(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.RawQuery)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("offset") {
+		case "", "0":
+			_, _ = io.WriteString(w, `{"workspaces":[{"id":"wsp_a"}],"limit":1,"offset":0,"truncated":true,"next_offset":1}`)
+		case "1":
+			_, _ = io.WriteString(w, `{"workspaces":[{"id":"wsp_b"}],"limit":1,"offset":1,"truncated":false}`)
+		default:
+			t.Errorf("unexpected offset query %q", r.URL.RawQuery)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	cl, err := New(Config{BaseURL: srv.URL, Token: "tok"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	items, err := cl.ListWorkspaces(context.Background(), url.Values{"limit": {"1"}})
+	if err != nil {
+		t.Fatalf("ListWorkspaces: %v", err)
+	}
+	if len(items) != 2 || items[0]["id"] != "wsp_a" || items[1]["id"] != "wsp_b" {
+		t.Fatalf("items = %#v, want both pages", items)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 2 || queries[0] != "limit=1" || queries[1] != "limit=1&offset=1" {
+		t.Fatalf("queries = %#v, want limit=1 then limit=1&offset=1", queries)
+	}
+}
+
+func TestGetListRejectsTruncatedPageWithoutNextOffset(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"workspaces":[{"id":"wsp_a"}],"truncated":true}`)
+	})
+	cl, err := New(Config{BaseURL: srv.URL, Token: "tok"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := cl.ListWorkspaces(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "next_offset") {
+		t.Fatalf("ListWorkspaces truncated without next_offset err = %v, want next_offset error", err)
+	}
+}

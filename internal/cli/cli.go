@@ -41,6 +41,7 @@ Commands:
   memories put|get|list|history|archive|restore|index
   docs sync --project ID --root DIR [--apply] [--json]
   setup opencode [flags]
+  init [--root DIR] [--workspace ID|NAME] [--name NAME] [--skip-docs]
   graph link|traverse|unlink
   search --project ID --query Q [--limit N] [--mode hybrid|lexical|vector]
   context --project ID --query Q [flags]
@@ -98,11 +99,12 @@ func (e *exitError) Error() string {
 }
 
 type runner struct {
-	ctx    context.Context
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
-	getenv func(string) string
+	ctx     context.Context
+	stdin   io.Reader
+	stdout  io.Writer
+	stderr  io.Writer
+	getenv  func(string) string
+	fileEnv map[string]string
 }
 
 // Run executes the corvo CLI with the given arguments and returns the process
@@ -126,11 +128,12 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		getenv = func(string) string { return "" }
 	}
 	r := &runner{
-		ctx:    ctx,
-		stdin:  stdin,
-		stdout: stdout,
-		stderr: stderr,
-		getenv: getenv,
+		ctx:     ctx,
+		stdin:   stdin,
+		stdout:  stdout,
+		stderr:  stderr,
+		getenv:  getenv,
+		fileEnv: loadOpenCodeEnv(getenv),
 	}
 	err := r.dispatch(args)
 	if err == nil {
@@ -206,6 +209,8 @@ func (r *runner) dispatch(args []string) error {
 		return r.dispatchDocs(rest)
 	case "setup":
 		return r.dispatchSetup(rest)
+	case "init":
+		return r.cmdInit(rest)
 	case "graph":
 		return r.dispatchGraph(rest)
 	case "search":
@@ -299,7 +304,13 @@ func (s *stringList) Set(value string) error {
 }
 
 func (r *runner) env(name string) string {
-	return strings.TrimSpace(r.getenv(name))
+	if value := strings.TrimSpace(r.getenv(name)); value != "" {
+		return value
+	}
+	if r.fileEnv != nil {
+		return strings.TrimSpace(r.fileEnv[name])
+	}
+	return ""
 }
 
 func (r *runner) baseURL() string {

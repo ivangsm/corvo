@@ -2,12 +2,14 @@ package cli
 
 import (
 	"flag"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/ivangsm/corvo/internal/agentmeta"
 	"github.com/ivangsm/corvo/internal/client"
+	"github.com/ivangsm/corvo/internal/events"
 )
 
 const (
@@ -37,15 +39,21 @@ Subcommands:
 `
 	workspacesListUsage = `Usage: corvo workspaces list [--limit N] [--offset N]
 `
-	projectsUsage = `Usage: corvo projects <create|list> [flags]
+	projectsUsage = `Usage: corvo projects <create|list|current> [flags]
 
 Subcommands:
   create --workspace ID --name NAME [--description TEXT]
   list [--workspace ID]
+  current [--cwd DIR] [--id-only]
 `
 	projectsCreateUsage = `Usage: corvo projects create --workspace ID --name NAME [--description TEXT]
 `
 	projectsListUsage = `Usage: corvo projects list [--workspace ID] [--limit N] [--offset N]
+`
+	projectsCurrentUsage = `Usage: corvo projects current [--cwd DIR] [--id-only]
+
+Resolves the active project ID using: explicit CORVO_PROJECT_ID environment,
+nearest .corvo/project.json, then the global opencode.env fallback.
 `
 	principalsUsage = `Usage: corvo principals <create|list> [flags]
 
@@ -67,14 +75,23 @@ and the optional metadata flags --model-version, --reasoning-mode,
 `
 	principalsListUsage = `Usage: corvo principals list [--limit N] [--offset N]
 `
-	tokensUsage = `Usage: corvo tokens <issue|revoke|list> [flags]
+	tokensUsage = `Usage: corvo tokens <issue|update|revoke|list> [flags]
 
 Subcommands:
-  issue --principal ID --label LABEL [--expires-at RFC3339]
+  issue --principal ID --label LABEL [--expires-at RFC3339] [--scope TYPE:ID:ACCESS]...
+  update --token-id ID [--scope TYPE:ID:ACCESS]... | --clear
   revoke --token-id ID
   list [--limit N]
 `
-	tokensIssueUsage = `Usage: corvo tokens issue --principal ID --label LABEL [--expires-at RFC3339]
+	tokensIssueUsage = `Usage: corvo tokens issue --principal ID --label LABEL [--expires-at RFC3339] [--scope TYPE:ID:ACCESS]...
+
+Scopes restrict the token to workspaces or projects. TYPE is workspace or
+project, ID is wsp_... or prj_..., ACCESS is read or write (write includes
+read). Omit --scope for a legacy organization-wide token.
+`
+	tokensUpdateUsage = `Usage: corvo tokens update --token-id ID [--scope TYPE:ID:ACCESS]... | --clear
+
+Replaces the token's scopes. Use --clear to remove all scopes (organization-wide).
 `
 	tokensRevokeUsage = `Usage: corvo tokens revoke --token-id ID
 `
@@ -271,9 +288,35 @@ func (r *runner) dispatchProjects(args []string) error {
 		return r.cmdProjectsCreate(rest)
 	case "list":
 		return r.cmdProjectsList(rest)
+	case "current":
+		return r.cmdProjectsCurrent(rest)
 	default:
 		return &usageError{msg: "unknown projects subcommand " + sub, usage: projectsUsage}
 	}
+}
+
+func (r *runner) cmdProjectsCurrent(args []string) error {
+	fs := flag.NewFlagSet("projects current", flag.ContinueOnError)
+	cwd := fs.String("cwd", "", "directory used to resolve the repository binding")
+	idOnly := fs.Bool("id-only", false, "print only the resolved project ID")
+	if err := parseFlags(fs, args, projectsCurrentUsage); err != nil {
+		return err
+	}
+	projectID, source, err := r.resolveProjectIDWithSource("", strings.TrimSpace(*cwd))
+	if err != nil {
+		return err
+	}
+	if *idOnly {
+		if projectID != "" {
+			_, err := fmt.Fprintln(r.stdout, projectID)
+			return err
+		}
+		return nil
+	}
+	return r.writeJSON(map[string]any{
+		"project_id": projectID,
+		"source":     source,
+	})
 }
 
 func (r *runner) cmdProjectsCreate(args []string) error {
@@ -515,6 +558,8 @@ func (r *runner) dispatchTokens(args []string) error {
 	switch sub {
 	case "issue":
 		return r.cmdTokensIssue(rest)
+	case "update":
+		return r.cmdTokensUpdate(rest)
 	case "revoke":
 		return r.cmdTokensRevoke(rest)
 	case "list":
@@ -529,6 +574,8 @@ func (r *runner) cmdTokensIssue(args []string) error {
 	principal := fs.String("principal", "", "principal ID")
 	label := fs.String("label", "", "token label")
 	expiresRaw := fs.String("expires-at", "", "RFC3339 expiry")
+	var scopeFlags stringList
+	fs.Var(&scopeFlags, "scope", "scope TYPE:ID:ACCESS (repeatable)")
 	if err := parseFlags(fs, args, tokensIssueUsage); err != nil {
 		return err
 	}
@@ -550,15 +597,79 @@ func (r *runner) cmdTokensIssue(args []string) error {
 		}
 		expiresAt = &parsed
 	}
+	scopes, err := parseTokenScopeFlags(tokensIssueUsage, scopeFlags)
+	if err != nil {
+		return err
+	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {
 		return err
 	}
-	res, err := cl.IssueToken(r.ctx, *principal, *label, expiresAt)
+	res, err := cl.IssueTokenWithScopes(r.ctx, *principal, *label, expiresAt, scopes)
 	if err != nil {
 		return err
 	}
 	return r.writeJSON(res)
+}
+
+func (r *runner) cmdTokensUpdate(args []string) error {
+	fs := flag.NewFlagSet("tokens update", flag.ContinueOnError)
+	tokenID := fs.String("token-id", "", "token ID")
+	clearScopes := fs.Bool("clear", false, "remove all scopes (organization-wide)")
+	var scopeFlags stringList
+	fs.Var(&scopeFlags, "scope", "scope TYPE:ID:ACCESS (repeatable)")
+	if err := parseFlags(fs, args, tokensUpdateUsage); err != nil {
+		return err
+	}
+	if err := requireFlag(tokensUpdateUsage, "token-id", *tokenID); err != nil {
+		return err
+	}
+	if *clearScopes && len(scopeFlags) > 0 {
+		return usagef(tokensUpdateUsage, "--clear cannot be combined with --scope")
+	}
+	if !*clearScopes && len(scopeFlags) == 0 {
+		return usagef(tokensUpdateUsage, "provide --scope or --clear")
+	}
+	scopes, err := parseTokenScopeFlags(tokensUpdateUsage, scopeFlags)
+	if err != nil {
+		return err
+	}
+	if *clearScopes {
+		scopes = []events.TokenScope{}
+	}
+	cl, err := r.newAPIClient(true)
+	if err != nil {
+		return err
+	}
+	res, err := cl.UpdateTokenScopes(r.ctx, *tokenID, scopes)
+	if err != nil {
+		return err
+	}
+	return r.writeJSON(res)
+}
+
+func parseTokenScopeFlags(usage string, raw []string) ([]events.TokenScope, error) {
+	scopes := make([]events.TokenScope, 0, len(raw))
+	for _, item := range raw {
+		parts := strings.Split(strings.TrimSpace(item), ":")
+		if len(parts) != 3 {
+			return nil, usagef(usage, "invalid --scope %q: expected TYPE:ID:ACCESS", item)
+		}
+		scopeType := strings.ToLower(strings.TrimSpace(parts[0]))
+		scopeID := strings.TrimSpace(parts[1])
+		access := strings.ToLower(strings.TrimSpace(parts[2]))
+		if scopeType != "workspace" && scopeType != "project" {
+			return nil, usagef(usage, "invalid --scope type %q: expected workspace or project", scopeType)
+		}
+		if scopeID == "" {
+			return nil, usagef(usage, "invalid --scope %q: ID must not be blank", item)
+		}
+		if access != "read" && access != "write" {
+			return nil, usagef(usage, "invalid --scope access %q: expected read or write", access)
+		}
+		scopes = append(scopes, events.TokenScope{Type: scopeType, ID: scopeID, Access: access})
+	}
+	return scopes, nil
 }
 
 func (r *runner) cmdTokensRevoke(args []string) error {

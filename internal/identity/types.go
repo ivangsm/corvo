@@ -1,5 +1,7 @@
 package identity
 
+import "github.com/ivangsm/corvo/internal/events"
+
 // Organization is an isolation boundary (tenant).
 type Organization struct {
 	ID        string `json:"id"`
@@ -62,16 +64,17 @@ type AgentProfile struct {
 
 // TokenMetadata is the public, non-secret metadata of an API token.
 type TokenMetadata struct {
-	ID          string  `json:"id"`
-	OrgID       string  `json:"org_id"`
-	PrincipalID string  `json:"principal_id"`
-	TokenHint   string  `json:"token_hint"`
-	Label       string  `json:"label"`
-	Status      string  `json:"status"`
-	ExpiresAt   *string `json:"expires_at,omitempty"`
-	CreatedAt   string  `json:"created_at"`
-	LastUsedAt  *string `json:"last_used_at,omitempty"`
-	RevokedAt   *string `json:"revoked_at,omitempty"`
+	ID          string              `json:"id"`
+	OrgID       string              `json:"org_id"`
+	PrincipalID string              `json:"principal_id"`
+	TokenHint   string              `json:"token_hint"`
+	Label       string              `json:"label"`
+	Status      string              `json:"status"`
+	ExpiresAt   *string             `json:"expires_at,omitempty"`
+	CreatedAt   string              `json:"created_at"`
+	LastUsedAt  *string             `json:"last_used_at,omitempty"`
+	RevokedAt   *string             `json:"revoked_at,omitempty"`
+	Scopes      []events.TokenScope `json:"scopes"`
 }
 
 // IssuedToken returns a plaintext token exactly once alongside its metadata.

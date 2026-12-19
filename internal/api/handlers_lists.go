@@ -159,6 +159,10 @@ func (s *server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("identity service unavailable"))
 		return
 	}
+	if err := requireUnscopedToken(ac, "listing principals"); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	query, err := parseListQuery(r, "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
@@ -216,6 +220,14 @@ func (s *server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	if ac.tokenScoped() {
+		tokens := []identity.TokenMetadata{}
+		if offset == 0 {
+			tokens = append(tokens, ac.auth.Token)
+		}
+		httpapi.WriteJSON(w, http.StatusOK, listTokensResponse{Tokens: tokens, ListPage: newListPage(limit, offset, false)})
+		return
+	}
 	tokens, hasMore, err := s.identity.ListTokensPage(r.Context(), ac.actor, ac.actor.OrgID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
@@ -252,6 +264,10 @@ func (s *server) handleListPendingConfirmations(w http.ResponseWriter, r *http.R
 		return
 	}
 	projectID := strings.TrimSpace(query["project_id"])
+	if err := requireScopedProjectFilter(ac, projectID); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	if projectID != "" {
 		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
 		if err != nil {
@@ -298,6 +314,10 @@ func (s *server) handleListProposedLessons(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	projectID := strings.TrimSpace(query["project_id"])
+	if err := requireScopedProjectFilter(ac, projectID); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	if projectID != "" {
 		project, err := s.resolveProject(r.Context(), ac.actor, projectID)
 		if err != nil {

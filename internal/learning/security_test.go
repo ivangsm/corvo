@@ -105,3 +105,39 @@ func TestFeedbackTargetReferenceValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestScopedActorDeniedAtLearningServiceBoundary(t *testing.T) {
+	f := newFixture(t)
+	scoped := events.Actor{
+		PrincipalID: f.human.PrincipalID,
+		OrgID:       f.orgID,
+		Kind:        f.human.Kind,
+		Role:        f.human.Role,
+		Scopes:      []events.TokenScope{{Type: "project", ID: "prj_other", Access: "write"}},
+	}
+	base := RecordCaptureInput{
+		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID,
+		Source: "manual", Kind: "finding", Summary: "s", Content: "c",
+	}
+	if _, err := f.svc.RecordCapture(f.ctx, scoped, metaFor("scoped_capture"), base); !apperr.IsCode(err, apperr.CodeForbidden) {
+		t.Fatalf("scoped RecordCapture error = %v, want forbidden", err)
+	}
+	if _, err := f.svc.RecordFeedback(f.ctx, scoped, metaFor("scoped_feedback"), RecordFeedbackInput{
+		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID,
+		TargetType: "task", TargetID: "tsk_1", Outcome: "accepted", Note: "ok",
+	}); !apperr.IsCode(err, apperr.CodeForbidden) {
+		t.Fatalf("scoped RecordFeedback error = %v, want forbidden", err)
+	}
+	if _, err := f.svc.RecordMistake(f.ctx, scoped, metaFor("scoped_mistake"), RecordMistakeInput{
+		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID,
+		RootCause: "r", Correction: "c", RecurrenceTrigger: "t", Verification: "v",
+	}); !apperr.IsCode(err, apperr.CodeForbidden) {
+		t.Fatalf("scoped RecordMistake error = %v, want forbidden", err)
+	}
+	if _, err := f.svc.ProposeLesson(f.ctx, scoped, metaFor("scoped_lesson"), ProposeLessonInput{
+		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID,
+		Title: "t", Rule: "r", Condition: "c", Evidence: []string{"cap_1"},
+	}); !apperr.IsCode(err, apperr.CodeForbidden) {
+		t.Fatalf("scoped ProposeLesson error = %v, want forbidden", err)
+	}
+}

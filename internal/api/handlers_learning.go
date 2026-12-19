@@ -338,8 +338,16 @@ func (s *server) handleListActiveLessons(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	workspaceID := strings.TrimSpace(query["workspace_id"])
+	projectID := strings.TrimSpace(query["project_id"])
+	if ac.tokenScoped() {
+		if err := s.checkScopedResourceScope(r.Context(), ac, workspaceID, projectID, false); err != nil {
+			httpapi.WriteError(w, r, err)
+			return
+		}
+	}
 	lessons, hasMore, err := s.learning.ListActiveLessonsPage(r.Context(), ac.actor, ac.actor.OrgID,
-		strings.TrimSpace(query["workspace_id"]), strings.TrimSpace(query["project_id"]), limit, offset)
+		workspaceID, projectID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return

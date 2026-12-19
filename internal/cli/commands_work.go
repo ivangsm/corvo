@@ -83,7 +83,7 @@ func (r *runner) cmdWorkflowSet(args []string) error {
 	if err := parseFlags(fs, args, workflowSetUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(workflowSetUsage, "project", *project); err != nil {
+	if err := r.requireProject(workflowSetUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(workflowSetUsage, "file", *file); err != nil {
@@ -114,7 +114,7 @@ func (r *runner) cmdWorkflowGet(args []string) error {
 	if err := parseFlags(fs, args, workflowGetUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(workflowGetUsage, "project", *project); err != nil {
+	if err := r.requireProject(workflowGetUsage, project); err != nil {
 		return err
 	}
 	cl, err := r.newAPIClient(true)
@@ -165,7 +165,7 @@ func (r *runner) cmdTasksCreate(args []string) error {
 	if err := parseFlags(fs, args, tasksCreateUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(tasksCreateUsage, "project", *project); err != nil {
+	if err := r.requireProject(tasksCreateUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(tasksCreateUsage, "title", *title); err != nil {
@@ -213,7 +213,7 @@ func (r *runner) cmdTasksList(args []string) error {
 	if err := parseFlags(fs, args, tasksListUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(tasksListUsage, "project", *project); err != nil {
+	if err := r.requireProject(tasksListUsage, project); err != nil {
 		return err
 	}
 	params, err := parseListPage(tasksListUsage, fs, *limit, *offset)
@@ -245,7 +245,7 @@ func (r *runner) cmdTasksGet(args []string) error {
 	if err := parseFlags(fs, args, tasksGetUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(tasksGetUsage, "project", *project); err != nil {
+	if err := r.requireProject(tasksGetUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(tasksGetUsage, "task", *task); err != nil {
@@ -270,7 +270,7 @@ func (r *runner) cmdTasksClaim(args []string) error {
 	if err := parseFlags(fs, args, tasksClaimUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(tasksClaimUsage, "project", *project); err != nil {
+	if err := r.requireProject(tasksClaimUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlagSet(tasksClaimUsage, fs, "lease-ttl-seconds"); err != nil {
@@ -303,7 +303,7 @@ func (r *runner) cmdTasksRenew(args []string) error {
 	if err := parseFlags(fs, args, tasksRenewUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(tasksRenewUsage, "project", *project); err != nil {
+	if err := r.requireProject(tasksRenewUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(tasksRenewUsage, "task", *task); err != nil {
@@ -343,7 +343,7 @@ func (r *runner) cmdTasksTransition(args []string) error {
 	if err := parseFlags(fs, args, tasksTransitionUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(tasksTransitionUsage, "project", *project); err != nil {
+	if err := r.requireProject(tasksTransitionUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(tasksTransitionUsage, "task", *task); err != nil {
@@ -451,7 +451,7 @@ func (r *runner) cmdTimeAdd(args []string) error {
 	if err := parseFlags(fs, args, timeAddUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(timeAddUsage, "project", *project); err != nil {
+	if err := r.requireProject(timeAddUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlagSet(timeAddUsage, fs, "duration-seconds"); err != nil {
@@ -493,7 +493,7 @@ func (r *runner) cmdTimeStart(args []string) error {
 	if err := parseFlags(fs, args, timeStartUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(timeStartUsage, "project", *project); err != nil {
+	if err := r.requireProject(timeStartUsage, project); err != nil {
 		return err
 	}
 	body := map[string]any{}
@@ -521,7 +521,7 @@ func (r *runner) cmdTimeStop(args []string) error {
 	if err := parseFlags(fs, args, timeStopUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(timeStopUsage, "project", *project); err != nil {
+	if err := r.requireProject(timeStopUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(timeStopUsage, "entry", *entry); err != nil {
@@ -544,7 +544,7 @@ func (r *runner) cmdStats(args []string) error {
 	if err := parseFlags(fs, args, statsUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(statsUsage, "project", *project); err != nil {
+	if err := r.requireProject(statsUsage, project); err != nil {
 		return err
 	}
 	cl, err := r.newAPIClient(true)

@@ -89,3 +89,35 @@ func TestOutboxStreamClosesOnShutdown(t *testing.T) {
 		t.Fatalf("http server shutdown blocked on SSE stream: %v", err)
 	}
 }
+
+func TestOutboxStreamUnscopedTokenClosesWhenScopesAreRestricted(t *testing.T) {
+	env := newTestEnv(t, streamOptions(10*time.Millisecond, 50*time.Millisecond))
+	fx := env.newProjectFixture("Stream Scope Restrict")
+	srv := httptest.NewServer(env.handler)
+	t.Cleanup(srv.Close)
+
+	issueRec := env.doWithToken(http.MethodPost, "/v1/principals/"+fx.Owner.ID+"/tokens", fx.Token, map[string]any{
+		"label": "org-stream",
+	})
+	issued := decodeBodyAt[identity.IssuedToken](t, issueRec, http.StatusCreated)
+
+	stream := openSSEStream(t, srv, "/v1/outbox/stream?after_sequence=999999", issued.Plain, nil)
+	t.Cleanup(stream.close)
+	stream.expectComment(t, "connected", 2*time.Second)
+
+	updateRec := env.doWithToken(http.MethodPut, "/v1/tokens/"+issued.Token.ID+"/scopes", fx.Token, map[string]any{
+		"scopes": []map[string]any{
+			{"type": "project", "id": fx.Project.ID, "access": "read"},
+		},
+	})
+	assertStatus(t, updateRec, http.StatusOK)
+
+	frame := stream.next(t, 2*time.Second)
+	if frame.Event != "error" || !strings.Contains(frame.Data, `"code":"forbidden"`) || !strings.Contains(frame.Data, `"retryable":false`) {
+		t.Fatalf("restricted stream frame = %+v, want non-retryable forbidden error event", frame)
+	}
+	stream.expectClosed(t, 2*time.Second)
+	if logs := env.logBuf.String(); !strings.Contains(logs, `"code":"forbidden"`) || !strings.Contains(logs, "outbox stream authorization ended") {
+		t.Fatalf("stream auth logs = %q, want forbidden authorization log", logs)
+	}
+}

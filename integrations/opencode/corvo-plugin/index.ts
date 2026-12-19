@@ -13,9 +13,9 @@
  * blocks or crashes the host. Secrets are redacted server-side and never logged.
  */
 
-import { readFileSync } from "node:fs"
+import { lstatSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 
 type PluginOptions = {
   projectId?: string
@@ -29,6 +29,7 @@ type RuntimeConfig = {
   url: string
   token: string
   projectId: string
+  projectExplicit: boolean
   autoLearning: boolean
   captureToolErrors: boolean
   captureHandoffs: boolean
@@ -58,13 +59,157 @@ function readEnvFile(): Record<string, string> {
   }
 }
 
-function resolveRuntime(options: PluginOptions = {}): RuntimeConfig {
+const MAX_BINDING_BYTES = 64 * 1024
+
+function isNotFoundError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code
+  return code === "ENOENT" || code === "ENOTDIR"
+}
+
+function lstatIfExists(path: string) {
+  try {
+    return lstatSync(path)
+  } catch (err) {
+    if (isNotFoundError(err)) return null
+    throw err
+  }
+}
+
+function readBindingAt(dir: string): string | undefined {
+  const corvoDir = join(dir, ".corvo")
+  const corvoStat = lstatIfExists(corvoDir)
+  if (!corvoStat) return undefined
+  if (corvoStat.isSymbolicLink()) {
+    throw new Error(`project binding directory ${corvoDir} must not be a symlink`)
+  }
+  if (!corvoStat.isDirectory()) {
+    throw new Error(`project binding path ${corvoDir} is not a directory`)
+  }
+  const bindingPath = join(corvoDir, "project.json")
+  const stat = lstatIfExists(bindingPath)
+  if (!stat) return undefined
+  if (stat.isSymbolicLink()) {
+    throw new Error(`project binding ${bindingPath} must not be a symlink`)
+  }
+  if (!stat.isFile()) {
+    throw new Error(`project binding ${bindingPath} is not a regular file`)
+  }
+  if (typeof stat.size === "number" && stat.size > MAX_BINDING_BYTES) {
+    throw new Error(`project binding ${bindingPath} exceeds ${MAX_BINDING_BYTES} bytes`)
+  }
+  let raw: Buffer
+  try {
+    raw = readFileSync(bindingPath)
+  } catch (err) {
+    throw new Error(`cannot read project binding ${bindingPath}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  if (raw.length > MAX_BINDING_BYTES) {
+    throw new Error(`project binding ${bindingPath} exceeds ${MAX_BINDING_BYTES} bytes`)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw.toString("utf8"))
+  } catch {
+    throw new Error(`project binding ${bindingPath} contains invalid JSON`)
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`project binding ${bindingPath} must be a JSON object`)
+  }
+  const obj = parsed as Record<string, unknown>
+  for (const key of Object.keys(obj)) {
+    if (key !== "project_id" && key !== "workspace_id") {
+      throw new Error(`project binding ${bindingPath} has unknown field ${JSON.stringify(key)}`)
+    }
+  }
+  if (typeof obj.project_id !== "string") {
+    throw new Error(`project binding ${bindingPath} project_id must be a string`)
+  }
+  if ("workspace_id" in obj && typeof obj.workspace_id !== "string") {
+    throw new Error(`project binding ${bindingPath} workspace_id must be a string`)
+  }
+  const projectId = obj.project_id.trim()
+  if (!projectId) {
+    throw new Error(`project binding ${bindingPath} project_id must not be blank`)
+  }
+  if (/[\u0000-\u001F\u007F]/.test(projectId)) {
+    throw new Error(`project binding ${bindingPath} project_id must not contain control characters`)
+  }
+  return projectId
+}
+
+function repoBoundary(abs: string): string {
+  for (let dir = abs; ;) {
+    if (lstatIfExists(join(dir, ".git"))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) return abs
+    dir = parent
+  }
+}
+
+function findRepoProjectId(startDir: string): string {
+  const abs = resolve(startDir)
+  let stat
+  try {
+    stat = statSync(abs)
+  } catch (err) {
+    if (isNotFoundError(err)) return ""
+    throw err
+  }
+  if (!stat.isDirectory()) return ""
+  const boundary = repoBoundary(abs)
+  let dir = abs
+  for (;;) {
+    const projectId = readBindingAt(dir)
+    if (projectId !== undefined) return projectId
+    if (dir === boundary) return ""
+    const parent = dirname(dir)
+    if (parent === dir) return ""
+    dir = parent
+  }
+}
+
+function collectDirs(candidates: unknown[]): string[] {
+  const dirs: string[] = []
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      const dir = resolve(candidate.trim())
+      if (!dirs.includes(dir)) dirs.push(dir)
+    }
+  }
+  return dirs
+}
+
+function resolveProjectIdFromDirs(explicitProjectId: unknown, dirCandidates: unknown[], config: RuntimeConfig): string {
+  if (typeof explicitProjectId === "string" && explicitProjectId.trim()) return explicitProjectId.trim()
+  if (!config.projectExplicit) {
+    for (const dir of collectDirs(dirCandidates)) {
+      const repoProjectId = findRepoProjectId(dir)
+      if (repoProjectId) return repoProjectId
+    }
+  }
+  return config.projectId
+}
+
+function resolveRuntime(options: PluginOptions = {}, dirCandidates: unknown[] = []): RuntimeConfig {
   const file = readEnvFile()
   const env = process.env
+  const explicit = String(options.projectId || env.CORVO_PROJECT_ID || "").trim()
+  let projectId = explicit
+  if (!projectId) {
+    for (const dir of collectDirs(dirCandidates)) {
+      const repoProjectId = findRepoProjectId(dir)
+      if (repoProjectId) {
+        projectId = repoProjectId
+        break
+      }
+    }
+    if (!projectId) projectId = String(file.CORVO_PROJECT_ID || "").trim()
+  }
   return {
     url: (options.url || env.CORVO_URL || file.CORVO_URL || "http://127.0.0.1:8080").replace(/\/+$/, ""),
     token: env.CORVO_TOKEN || file.CORVO_TOKEN || "",
-    projectId: options.projectId || env.CORVO_PROJECT_ID || file.CORVO_PROJECT_ID || "",
+    projectId,
+    projectExplicit: Boolean(explicit),
     autoLearning: options.autoLearning !== false && env.CORVO_AUTO_LEARNING !== "false",
     captureToolErrors: options.captureToolErrors !== false && env.CORVO_CAPTURE_TOOL_ERRORS !== "false",
     captureHandoffs: options.captureHandoffs !== false && env.CORVO_CAPTURE_HANDOFFS !== "false",
@@ -147,8 +292,8 @@ function parseJsonFromToolResult(value: unknown): Record<string, unknown> | unde
 }
 
 function projectIdFor(input: Record<string, unknown> | undefined, config: RuntimeConfig): string {
-  if (input && typeof input.project_id === "string" && input.project_id.trim()) return input.project_id.trim()
-  return config.projectId
+  if (!input) return resolveProjectIdFromDirs(undefined, [], config)
+  return resolveProjectIdFromDirs(input.project_id, [input.directory, input.worktree, input.cwd], config)
 }
 
 async function handleCompletedTool(
@@ -224,9 +369,28 @@ async function handleFailedTool(
   })
 }
 
+function compactionProjectId(event: any, config: RuntimeConfig): string {
+  return resolveProjectIdFromDirs(event?.project_id, [
+    event?.directory,
+    event?.worktree,
+    event?.cwd,
+    typeof event?.session === "string" ? event.session : undefined,
+    event?.session?.directory,
+    event?.session?.worktree,
+    event?.session?.cwd,
+    event?.session?.path,
+    event?.project?.directory,
+    event?.project?.worktree,
+    event?.result?.directory,
+    event?.result?.worktree,
+    event?.result?.cwd,
+  ], config)
+}
+
 async function handleCompaction(config: RuntimeConfig, event: any) {
   const summary = typeof event?.result?.summary === "string" ? event.result.summary.trim() : ""
   if (!summary) return
+  const projectId = compactionProjectId(event, config)
   const sessionID = String(
     event?.sessionID ??
       event?.sessionId ??
@@ -240,7 +404,7 @@ async function handleCompaction(config: RuntimeConfig, event: any) {
     summary,
     sessionID ? `session_id: ${sessionID}` : "",
   ].filter(Boolean).join("\n\n")
-  await capture(config, config.projectId, {
+  await capture(config, projectId, {
     source: "hook",
     kind: "session_summary",
     summary: truncate(summary, 500),
@@ -318,7 +482,13 @@ function sharedHooks(config: RuntimeConfig) {
 export default {
   id: "corvo",
   async setup(ctx: any) {
-    const config = resolveRuntime((ctx?.options ?? {}) as PluginOptions)
+    const config = resolveRuntime((ctx?.options ?? {}) as PluginOptions, [
+      ctx?.directory,
+      ctx?.worktree,
+      ctx?.project?.directory,
+      ctx?.project?.worktree,
+      process.cwd(),
+    ])
     const hooks = sharedHooks(config)
     const registrations: Array<{ dispose: () => Promise<void> }> = []
 
@@ -332,9 +502,7 @@ export default {
         }
       }))
       registrations.push(await ctx.session.hook("compaction", async (event: any) => {
-        try {
-          await handleCompaction(config, event)
-        } catch {}
+        await handleCompaction(config, event)
       }))
     }
     if (ctx?.tool?.hook) {
@@ -360,8 +528,15 @@ export default {
       }
     }
   },
-  async server() {
-    const config = resolveRuntime()
+  async server(ctx?: any) {
+    const config = resolveRuntime({}, [
+      ctx?.directory,
+      ctx?.worktree,
+      ctx?.cwd,
+      ctx?.project?.directory,
+      ctx?.project?.worktree,
+      process.cwd(),
+    ])
     return sharedHooks(config)
   },
 }

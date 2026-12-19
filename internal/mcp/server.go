@@ -24,7 +24,7 @@ import (
 const (
 	// DefaultVersion is the MCP server version reported when Config.Version is
 	// blank.
-	DefaultVersion = "0.1.1"
+	DefaultVersion = "0.1.2"
 	// DefaultInstructions is returned in the MCP initialize response so clients
 	// such as OpenCode inject the Corvo context-first and learning protocol.
 	DefaultInstructions = "Corvo is the project memory, task, and learning plane. Before acting, call corvo_context with the project_id and a focused query; obey effective instructions and active lessons and cite memory keys from citations. During work, use corvo_search/corvo_memory_get when a snippet is insufficient, corvo_task_* tools for task state, and automatically record durable findings with corvo_capture (source automatic/task), corrections with corvo_feedback, false assumptions with corvo_mistake, and reusable rules with corvo_lesson_propose (evidence required). Never write canonical memory on your own initiative; lesson candidates require human review. Report confirmed effects only and never claim success without verification."
@@ -49,20 +49,22 @@ const (
 // Config configures a Server. Client is required. Version defaults to
 // DefaultVersion and Stderr defaults to io.Discard.
 type Config struct {
-	Client       *client.Client
-	Version      string
-	Instructions string
-	Stderr       io.Writer
+	Client           *client.Client
+	Version          string
+	Instructions     string
+	Stderr           io.Writer
+	DefaultProjectID string
 }
 
 // Server is an MCP JSON-RPC 2.0 server for a single Corvo API client.
 type Server struct {
-	client       *client.Client
-	version      string
-	instructions string
-	stderr       io.Writer
-	tools        []toolSpec
-	toolByName   map[string]*toolSpec
+	client           *client.Client
+	version          string
+	instructions     string
+	stderr           io.Writer
+	defaultProjectID string
+	tools            []toolSpec
+	toolByName       map[string]*toolSpec
 }
 
 // New validates cfg and returns a Server.
@@ -84,12 +86,13 @@ func New(cfg Config) (*Server, error) {
 		byName[tools[i].Name] = &tools[i]
 	}
 	return &Server{
-		client:       cfg.Client,
-		version:      version,
-		instructions: cfg.Instructions,
-		stderr:       stderr,
-		tools:        tools,
-		toolByName:   byName,
+		client:           cfg.Client,
+		version:          version,
+		instructions:     cfg.Instructions,
+		stderr:           stderr,
+		defaultProjectID: strings.TrimSpace(cfg.DefaultProjectID),
+		tools:            tools,
+		toolByName:       byName,
 	}, nil
 }
 

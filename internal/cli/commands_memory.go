@@ -95,7 +95,7 @@ func (r *runner) cmdMemoriesPut(args []string) error {
 	if err := parseFlags(fs, args, memoriesPutUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(memoriesPutUsage, "project", *project); err != nil {
+	if err := r.requireProject(memoriesPutUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(memoriesPutUsage, "key", *key); err != nil {
@@ -154,7 +154,7 @@ func (r *runner) cmdMemoriesGet(args []string) error {
 	if err := parseFlags(fs, args, memoriesGetUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(memoriesGetUsage, "project", *project); err != nil {
+	if err := r.requireProject(memoriesGetUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(memoriesGetUsage, "key", *key); err != nil {
@@ -179,7 +179,7 @@ func (r *runner) cmdMemoriesList(args []string) error {
 	if err := parseFlags(fs, args, memoriesListUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(memoriesListUsage, "project", *project); err != nil {
+	if err := r.requireProject(memoriesListUsage, project); err != nil {
 		return err
 	}
 	params, err := parseListPage(memoriesListUsage, fs, *limit, *offset)
@@ -204,7 +204,7 @@ func (r *runner) cmdMemoriesHistory(args []string) error {
 	if err := parseFlags(fs, args, memoriesHistoryUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(memoriesHistoryUsage, "project", *project); err != nil {
+	if err := r.requireProject(memoriesHistoryUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(memoriesHistoryUsage, "key", *key); err != nil {
@@ -229,7 +229,7 @@ func (r *runner) cmdMemoriesArchive(args []string) error {
 	if err := parseFlags(fs, args, memoriesArchiveUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(memoriesArchiveUsage, "project", *project); err != nil {
+	if err := r.requireProject(memoriesArchiveUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(memoriesArchiveUsage, "key", *key); err != nil {
@@ -256,7 +256,7 @@ func (r *runner) cmdMemoriesRestore(args []string) error {
 	if err := parseFlags(fs, args, memoriesRestoreUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(memoriesRestoreUsage, "project", *project); err != nil {
+	if err := r.requireProject(memoriesRestoreUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(memoriesRestoreUsage, "key", *key); err != nil {
@@ -280,7 +280,7 @@ func (r *runner) cmdMemoriesIndex(args []string) error {
 	if err := parseFlags(fs, args, memoriesIndexUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(memoriesIndexUsage, "project", *project); err != nil {
+	if err := r.requireProject(memoriesIndexUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(memoriesIndexUsage, "key", *key); err != nil {
@@ -374,7 +374,7 @@ func (r *runner) cmdGraphTraverse(args []string) error {
 	if err := parseFlags(fs, args, graphTraverseUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(graphTraverseUsage, "project", *project); err != nil {
+	if err := r.requireProject(graphTraverseUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(graphTraverseUsage, "kind", *kind); err != nil {
@@ -422,7 +422,7 @@ func (r *runner) cmdGraphUnlink(args []string) error {
 	if err := parseFlags(fs, args, graphUnlinkUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(graphUnlinkUsage, "project", *project); err != nil {
+	if err := r.requireProject(graphUnlinkUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(graphUnlinkUsage, "edge-id", *edgeID); err != nil {
@@ -457,7 +457,7 @@ func (r *runner) cmdSearch(args []string) error {
 	if err := parseFlags(fs, args, searchUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(searchUsage, "project", *project); err != nil {
+	if err := r.requireProject(searchUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(searchUsage, "query", *queryText); err != nil {
@@ -501,7 +501,7 @@ func (r *runner) cmdContext(args []string) error {
 	if err := parseFlags(fs, args, contextUsage); err != nil {
 		return err
 	}
-	if err := requireFlag(contextUsage, "project", *project); err != nil {
+	if err := r.requireProject(contextUsage, project); err != nil {
 		return err
 	}
 	if err := requireFlag(contextUsage, "query", *queryText); err != nil {
