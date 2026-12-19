@@ -24,7 +24,7 @@ import (
 const (
 	// DefaultVersion is the MCP server version reported when Config.Version is
 	// blank.
-	DefaultVersion = "0.1.2"
+	DefaultVersion = "0.1.3"
 	// DefaultInstructions is returned in the MCP initialize response so clients
 	// such as OpenCode inject the Corvo context-first and learning protocol.
 	DefaultInstructions = "Corvo is the project memory, task, and learning plane. Before acting, call corvo_context with the project_id and a focused query; obey effective instructions and active lessons and cite memory keys from citations. During work, use corvo_search/corvo_memory_get when a snippet is insufficient, corvo_task_* tools for task state, and automatically record durable findings with corvo_capture (source automatic/task), corrections with corvo_feedback, false assumptions with corvo_mistake, and reusable rules with corvo_lesson_propose (evidence required). Never write canonical memory on your own initiative; lesson candidates require human review. Report confirmed effects only and never claim success without verification."
