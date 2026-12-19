@@ -27,7 +27,7 @@ services:
       retries: 5
 
   corvod:
-    image: "${CORVO_IMAGE:-ghcr.io/ivangsm/corvo:0.1.2}"
+    image: "${CORVO_IMAGE:-ghcr.io/ivangsm/corvo:0.1.3}"
     init: true
     restart: unless-stopped
     stop_grace_period: 15s
