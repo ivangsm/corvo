@@ -1,5 +1,5 @@
 # Build the embedded web SPA with Bun, then compile the Go binaries.
-FROM oven/bun:1.4.5 AS web
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.5 AS web
 
 WORKDIR /src/web
 COPY web/package.json web/bun.lock ./
@@ -7,7 +7,10 @@ RUN bun install --frozen-lockfile
 COPY web/ ./
 RUN mkdir -p /src/internal/webui && bun run build
 
-FROM golang:1.27.5 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
+
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src
 ENV CGO_ENABLED=0
@@ -18,8 +21,11 @@ RUN go mod download
 COPY . .
 COPY --from=web /src/internal/webui/dist ./internal/webui/dist
 
-RUN go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/corvod ./cmd/corvod && \
+RUN GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+    go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/corvod ./cmd/corvod && \
+    GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/corvo ./cmd/corvo && \
+    GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/corvo-mcp ./cmd/corvo-mcp && \
     mkdir -p /out/backups && chmod 0700 /out/backups
 

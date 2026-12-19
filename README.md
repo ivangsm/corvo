@@ -292,9 +292,20 @@ cd web && bun run typecheck && bun run build
 
 `.github/workflows/ci.yml` runs the same checks on push and pull requests: Go formatting/vet/tests against an ephemeral SurrealDB `v4.1.1`, plus frontend typecheck/tests/build and the OpenCode plugin test.
 
+## Releases
+
+Pushing a semantic version tag (for example `git tag v0.1.0 && git push origin v0.1.0`) runs `.github/workflows/release.yml`:
+
+- Rebuilds the embedded web panel and compiles `corvo`, `corvod`, and `corvo-mcp` for `linux`, `darwin` (macOS), and `windows` on `amd64` and `arm64`.
+- Publishes GitHub Release archives `corvo_<version>_<os>_<arch>.tar.gz` (`zip` on Windows) containing the three binaries, `README.md`, and `LICENSE`, plus a combined `SHA256SUMS` file and generated release notes.
+- Builds and pushes multi-arch `linux/amd64` and `linux/arm64` images to `ghcr.io/ivangsm/corvo`, tagged with the release version, `<major>.<minor>`, `<major>`, and `latest`.
+
+The workflow uses `GITHUB_TOKEN` with `contents: write` and `packages: write`; a newly created GHCR package may need its visibility configured in GitHub package settings.
+
 ## Repository Structure
 
 ```text
+.github/workflows/ CI (push/PR) and Release (semver tags) workflows
 cmd/
   corvod/           HTTP server, worker, and embedded SPA
   corvo/            CLI
