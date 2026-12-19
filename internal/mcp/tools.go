@@ -112,6 +112,7 @@ func buildTools() []toolSpec {
 				"query":               stringProp("Optional query used to retrieve memory citations. A blank query skips memory retrieval."),
 				"budget_tokens":       integerPropMin("Optional total token budget.", 0),
 				"max_memory_snippets": integerPropMin("Optional maximum number of memory snippets.", 0),
+				"response_format":     enumProp("Optional response format (default full).", "full", "compact"),
 			},
 			[]string{"project_id"},
 			toolContext,
@@ -387,6 +388,14 @@ func toolContext(ctx context.Context, c *client.Client, a *argReader) (any, erro
 			return nil, paramErrorf("argument %q must be >= 0", "max_memory_snippets")
 		}
 		body["max_memory_snippets"] = value
+	}
+	if value, ok, err := a.optionalString("response_format"); err != nil {
+		return nil, err
+	} else if ok {
+		if err := requireEnum("response_format", value, "full", "compact"); err != nil {
+			return nil, err
+		}
+		body["response_format"] = value
 	}
 	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/context-bundle", nil, body)
 }

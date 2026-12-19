@@ -27,12 +27,23 @@ func TestAuditOutboxContextBundleCommands(t *testing.T) {
 		{
 			name: "context-bundle with all flags",
 			args: []string{"context-bundle", "--project", "prj_1", "--query", "hello",
-				"--budget-tokens", "1500", "--max-memory-snippets", "4"},
+				"--budget-tokens", "1500", "--max-memory-snippets", "4", "--response-format", "full"},
 			wantMethod: http.MethodPost, wantPath: "/v1/projects/prj_1/context-bundle",
-			wantBody: map[string]any{"query": "hello", "budget_tokens": 1500, "max_memory_snippets": 4},
+			wantBody: map[string]any{"query": "hello", "budget_tokens": 1500, "max_memory_snippets": 4, "response_format": "full"},
 			respBody: `{"project_id":"prj_1","bundle":{"items":[]}}`,
 			wantResult: map[string]any{
 				"project_id": "prj_1", "bundle": map[string]any{"items": []any{}},
+			},
+		},
+		{
+			name:       "context-bundle compact response format",
+			args:       []string{"context-bundle", "--project", "prj_1", "--query", "hello", "--response-format", "compact"},
+			wantMethod: http.MethodPost, wantPath: "/v1/projects/prj_1/context-bundle",
+			wantBody: map[string]any{"query": "hello", "response_format": "compact"},
+			respBody: `{"instructions":[],"lessons":[],"citations":[],"used_tokens":0,"budget_tokens":1000,"payload_tokens_estimate":50}`,
+			wantResult: map[string]any{
+				"instructions": []any{}, "lessons": []any{}, "citations": []any{},
+				"used_tokens": float64(0), "budget_tokens": float64(1000), "payload_tokens_estimate": float64(50),
 			},
 		},
 		{
@@ -194,6 +205,8 @@ func TestAuditOutboxContextBundleUsageExit2WithoutRequest(t *testing.T) {
 		{"context-bundle", "--project", "prj_1", "extra"},
 		{"context-bundle", "--project", "prj_1", "--budget-tokens", "-1"},
 		{"context-bundle", "--project", "prj_1", "--max-memory-snippets", "-1"},
+		{"context-bundle", "--project", "prj_1", "--response-format", "brief"},
+		{"context-bundle", "--project", "prj_1", "--response-format", ""},
 		{"context-bundle", "--project", "prj_1", "--budget-tokens", "abc"},
 		{"audit"},
 		{"audit", "bogus"},

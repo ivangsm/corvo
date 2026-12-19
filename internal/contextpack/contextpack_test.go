@@ -903,16 +903,17 @@ func TestBundleJSONEnvelopeShape(t *testing.T) {
 	}
 
 	expectedKeys := map[string]bool{
-		"instructions":         true,
-		"lessons":              true,
-		"citations":            true,
-		"used_tokens":          true,
-		"budget_tokens":        true,
-		"omitted_instructions": true,
-		"omitted_lessons":      true,
-		"omitted_citations":    true,
-		"truncated":            true,
-		"degraded":             true,
+		"instructions":            true,
+		"lessons":                 true,
+		"citations":               true,
+		"used_tokens":             true,
+		"budget_tokens":           true,
+		"omitted_instructions":    true,
+		"omitted_lessons":         true,
+		"omitted_citations":       true,
+		"truncated":               true,
+		"degraded":                true,
+		"payload_tokens_estimate": true,
 	}
 	for key := range expectedKeys {
 		if _, ok := doc[key]; !ok {
@@ -1025,5 +1026,239 @@ func TestDefaultSnippetCapScalesWithRemainingBudget(t *testing.T) {
 	}
 	if bundle.BudgetTokens != 1000 || retStub.budget.MaxTokens != 1000 || retStub.budget.MaxSnippets != 20 || retStub.req.Limit != 40 {
 		t.Fatalf("scaled budget = %+v req=%+v bundle=%+v, want snippets 20 and limit 40", retStub.budget, retStub.req, bundle)
+	}
+}
+
+func TestParseResponseFormat(t *testing.T) {
+	cases := []struct {
+		value string
+		want  ResponseFormat
+		ok    bool
+	}{
+		{"", ResponseFormatFull, true},
+		{"full", ResponseFormatFull, true},
+		{"compact", ResponseFormatCompact, true},
+		{" ", "", false},
+		{"brief", "", false},
+		{"FULL", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%q", tc.value), func(t *testing.T) {
+			got, err := ParseResponseFormat(tc.value)
+			if tc.ok {
+				if err != nil {
+					t.Fatalf("ParseResponseFormat(%q): %v", tc.value, err)
+				}
+				if got != tc.want {
+					t.Fatalf("ParseResponseFormat(%q) = %q, want %q", tc.value, got, tc.want)
+				}
+				return
+			}
+			if !apperr.IsCode(err, apperr.CodeInvalidArgument) {
+				t.Fatalf("ParseResponseFormat(%q) err = %v, want invalid_argument", tc.value, err)
+			}
+		})
+	}
+}
+
+func estimateSerializedWithoutPayloadField(t *testing.T, v any) int {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	delete(doc, "payload_tokens_estimate")
+	without, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal without estimate: %v", err)
+	}
+	return EstimateTokens(string(without))
+}
+
+func compactFixtureBundle(t *testing.T) Bundle {
+	t.Helper()
+	instr := instructions.EffectiveInstruction{
+		Instruction: instructions.Instruction{
+			ID:        "ins_00000000000000000000000000000001",
+			OrgID:     "org_00000000000000000000000000000001",
+			Scope:     instructions.ScopeProject,
+			Title:     "Bundle instruction",
+			Body:      "Always include a concise test plan in context bundles.",
+			Priority:  instructions.PriorityHigh,
+			Status:    "active",
+			Version:   3,
+			CreatedBy: "prn_00000000000000000000000000000001",
+			CreatedAt: "2026-12-18T10:00:00Z",
+			UpdatedAt: "2026-12-18T11:00:00Z",
+		},
+		PrecedenceRank: 1,
+		Reason:         "priority=high; scope=project",
+	}
+	lesson := learning.Lesson{
+		ID:           "les_00000000000000000000000000000001",
+		OrgID:        "org_00000000000000000000000000000001",
+		Title:        "Verify context budget",
+		Rule:         "Keep citations within the requested token budget.",
+		Condition:    "when composing context bundles",
+		Scope:        "project",
+		Status:       "active",
+		ProposedBy:   "prn_00000000000000000000000000000001",
+		EvidenceJSON: `["capture:context-bundle-test"]`,
+		CreatedAt:    "2026-12-18T10:00:00Z",
+		UpdatedAt:    "2026-12-18T11:00:00Z",
+	}
+	cit := retrieval.Citation{
+		ChunkID:      "chk_00000000000000000000000000000001",
+		MemoryID:     "mem_00000000000000000000000000000001",
+		MemoryKey:    "context/deploy",
+		RevisionSeq:  2,
+		RevisionHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		ChunkIndex:   4,
+		Text:         "This full chunk text must not be duplicated in compact responses.",
+		Snippet:      "Deploy canary releases for payments service using context bundles.",
+		Score:        0.9,
+	}
+	packUsed := EstimateTokens(cit.Snippet)
+	pack := retrieval.ContextPack{
+		UsedTokens: packUsed,
+		Omitted:    3,
+		Truncated:  true,
+		Citations:  []retrieval.Citation{cit},
+		Degraded:   true,
+		Warnings:   []string{"vector search degraded: embedder is not configured"},
+	}
+	bundle, err := New(&stubRetriever{pack: pack}, &stubInstructions{items: []instructions.EffectiveInstruction{instr}}, &stubLessons{items: []learning.Lesson{lesson}}).Build(
+		context.Background(), events.Actor{}, "org", "", "proj", "deploy", Budget{TotalTokens: 300, MaxMemorySnippets: 4},
+	)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	return bundle
+}
+
+func TestCompactPayloadContractAndReduction(t *testing.T) {
+	bundle := compactFixtureBundle(t)
+	if bundle.PayloadTokensEstimate == 0 {
+		t.Fatalf("full bundle missing payload_tokens_estimate: %+v", bundle)
+	}
+	if want := estimateSerializedWithoutPayloadField(t, bundle); bundle.PayloadTokensEstimate != want {
+		t.Fatalf("full payload_tokens_estimate = %d, want %d", bundle.PayloadTokensEstimate, want)
+	}
+	if bundle.PayloadTokensEstimate <= bundle.UsedTokens {
+		t.Fatalf("full payload estimate = %d, want > used_tokens %d", bundle.PayloadTokensEstimate, bundle.UsedTokens)
+	}
+
+	fullAny, err := Render(bundle, ResponseFormatFull)
+	if err != nil {
+		t.Fatalf("Render full: %v", err)
+	}
+	compactAny, err := Render(bundle, ResponseFormatCompact)
+	if err != nil {
+		t.Fatalf("Render compact: %v", err)
+	}
+	fullRaw, err := json.Marshal(fullAny)
+	if err != nil {
+		t.Fatalf("marshal full: %v", err)
+	}
+	compactRaw, err := json.Marshal(compactAny)
+	if err != nil {
+		t.Fatalf("marshal compact: %v", err)
+	}
+	if len(compactRaw) > len(fullRaw)*60/100 {
+		t.Fatalf("compact payload = %d bytes, want <= 60%% of full %d bytes", len(compactRaw), len(fullRaw))
+	}
+	t.Logf("context payload bytes: full=%d compact=%d reduction=%.1f%%", len(fullRaw), len(compactRaw), 100*(1-float64(len(compactRaw))/float64(len(fullRaw))))
+
+	var fullDoc map[string]any
+	if err := json.Unmarshal(fullRaw, &fullDoc); err != nil {
+		t.Fatalf("unmarshal full: %v", err)
+	}
+	var compactDoc map[string]any
+	if err := json.Unmarshal(compactRaw, &compactDoc); err != nil {
+		t.Fatalf("unmarshal compact: %v", err)
+	}
+
+	for _, key := range []string{
+		"instructions", "lessons", "citations", "used_tokens", "budget_tokens",
+		"omitted_instructions", "omitted_lessons", "omitted_citations",
+		"truncated", "degraded", "warnings", "payload_tokens_estimate",
+	} {
+		if _, ok := compactDoc[key]; !ok {
+			t.Errorf("compact response missing key %q", key)
+		}
+	}
+	for _, key := range []string{"used_tokens", "budget_tokens", "omitted_instructions", "omitted_lessons", "omitted_citations", "truncated", "degraded"} {
+		if !reflect.DeepEqual(compactDoc[key], fullDoc[key]) {
+			t.Errorf("compact %s = %v, want %v", key, compactDoc[key], fullDoc[key])
+		}
+	}
+	if !reflect.DeepEqual(compactDoc["warnings"], fullDoc["warnings"]) {
+		t.Errorf("compact warnings = %v, want %v", compactDoc["warnings"], fullDoc["warnings"])
+	}
+	if compactDoc["used_tokens"].(float64) != float64(bundle.UsedTokens) {
+		t.Errorf("compact used_tokens = %v, want %d", compactDoc["used_tokens"], bundle.UsedTokens)
+	}
+	if compactDoc["payload_tokens_estimate"].(float64) <= compactDoc["used_tokens"].(float64) {
+		t.Errorf("compact payload_tokens_estimate = %v, want > used_tokens %v", compactDoc["payload_tokens_estimate"], compactDoc["used_tokens"])
+	}
+	if want := estimateSerializedWithoutPayloadField(t, compactAny); int(compactDoc["payload_tokens_estimate"].(float64)) != want {
+		t.Errorf("compact payload_tokens_estimate = %v, want %d", compactDoc["payload_tokens_estimate"], want)
+	}
+
+	compactInstr := compactDoc["instructions"].([]any)[0].(map[string]any)
+	wantInstrKeys := map[string]bool{"id": true, "title": true, "body": true, "priority": true, "status": true, "precedence_rank": true}
+	if len(compactInstr) != len(wantInstrKeys) {
+		t.Fatalf("compact instruction keys = %v, want %v", compactInstr, wantInstrKeys)
+	}
+	for key := range wantInstrKeys {
+		if _, ok := compactInstr[key]; !ok {
+			t.Errorf("compact instruction missing key %q", key)
+		}
+	}
+	compactLesson := compactDoc["lessons"].([]any)[0].(map[string]any)
+	wantLessonKeys := map[string]bool{"id": true, "title": true, "rule": true, "condition": true, "status": true}
+	if len(compactLesson) != len(wantLessonKeys) {
+		t.Fatalf("compact lesson keys = %v, want %v", compactLesson, wantLessonKeys)
+	}
+	for key := range wantLessonKeys {
+		if _, ok := compactLesson[key]; !ok {
+			t.Errorf("compact lesson missing key %q", key)
+		}
+	}
+	compactCit := compactDoc["citations"].([]any)[0].(map[string]any)
+	wantCitKeys := map[string]bool{"memory_id": true, "memory_key": true, "chunk_index": true, "snippet": true, "score": true}
+	if len(compactCit) != len(wantCitKeys) {
+		t.Fatalf("compact citation keys = %v, want %v", compactCit, wantCitKeys)
+	}
+	for key := range wantCitKeys {
+		if _, ok := compactCit[key]; !ok {
+			t.Errorf("compact citation missing key %q", key)
+		}
+	}
+	for _, forbidden := range []string{"chunk_id", "revision_hash", "revision_seq", "text"} {
+		if _, ok := compactCit[forbidden]; ok {
+			t.Errorf("compact citation must omit %q", forbidden)
+		}
+	}
+
+	fullCit := fullDoc["citations"].([]any)[0].(map[string]any)
+	for _, key := range []string{"chunk_id", "revision_hash", "revision_seq", "chunk_index", "snippet", "score"} {
+		if _, ok := fullCit[key]; !ok {
+			t.Errorf("full citation missing key %q", key)
+		}
+	}
+}
+
+func TestRenderRejectsUnknownFormat(t *testing.T) {
+	if _, err := Render(Bundle{}, ""); err != nil {
+		t.Fatalf("Render default err = %v, want nil", err)
+	}
+	_, err := Render(Bundle{}, ResponseFormat("brief"))
+	if !apperr.IsCode(err, apperr.CodeInvalidArgument) {
+		t.Fatalf("Render invalid err = %v, want invalid_argument", err)
 	}
 }
