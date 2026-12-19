@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
@@ -18,9 +19,78 @@ const (
 	rrfWeightVec      = 0.65
 	vectorKNNEF       = 100
 	maxVectorOverK    = 1024
+	maxFetchWindow    = maxVectorOverK
 	notArchivedClause = ` AND memory_id NOT IN (SELECT VALUE record::id(id) FROM memory_entry
 		WHERE org_id = $org_id AND project_id = $project_id AND archived = true)`
 )
+
+// initialFetchWindow preserves the historical pre-dedupe candidate window:
+// maxLimit (50) for limits up to 25, then limit*4 capped at maxFetchWindow
+// (1024). Subsequent windows grow geometrically only when finalize leaves
+// fewer than limit unique hits (for example with heavy chunk/mirror
+// duplication).
+func initialFetchWindow(limit int) int {
+	if limit < 1 {
+		limit = 1
+	}
+	window := maxLimit
+	if limit > maxLimit/2 {
+		window = limit * 4
+	}
+	if window > maxFetchWindow {
+		window = maxFetchWindow
+	}
+	return window
+}
+
+func nextFetchWindow(current, limit int) int {
+	if current < 1 {
+		current = 1
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if current >= maxFetchWindow {
+		return maxFetchWindow
+	}
+	next := current * 2
+	if next < limit+1 {
+		next = limit + 1
+	}
+	if next > maxFetchWindow {
+		next = maxFetchWindow
+	}
+	if next <= current {
+		next = maxFetchWindow
+	}
+	return next
+}
+
+// adaptiveHits expands the fetch window until finalize yields limit hits or
+// the fetcher reports exhausted results. fetch must return candidates in the
+// same deterministic order for a given window; exhausted reports that the
+// underlying query returned fewer rows than requested.
+func adaptiveHits(
+	limit int,
+	fetch func(window int) (hits []SearchHit, exhausted bool, err error),
+	finalize func(hits []SearchHit) []SearchHit,
+) ([]SearchHit, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	window := initialFetchWindow(limit)
+	for {
+		hits, exhausted, err := fetch(window)
+		if err != nil {
+			return nil, err
+		}
+		out := finalize(hits)
+		if len(out) >= limit || exhausted || window >= maxFetchWindow {
+			return out, nil
+		}
+		window = nextFetchWindow(window, limit)
+	}
+}
 
 func resolveMode(mode SearchMode) (SearchMode, error) {
 	if mode == "" {
@@ -68,15 +138,6 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 	if err != nil {
 		return SearchResult{}, err
 	}
-	// Fetch a wider candidate window so per-memory/content deduplication can
-	// still satisfy the requested limit, including full-page requests.
-	fetchLimit := maxLimit
-	if limit > maxLimit/2 {
-		fetchLimit = limit * 4
-		if fetchLimit > 200 {
-			fetchLimit = 200
-		}
-	}
 	terms := sanitizeQueryTokens(req.Query)
 	if len(terms) == 0 {
 		return SearchResult{}, apperr.Invalid("query must contain at least one alphanumeric term")
@@ -107,11 +168,19 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 	}
 	switch mode {
 	case ModeLexical:
-		hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, fetchLimit)
+		hits, err := adaptiveHits(limit, func(window int) ([]SearchHit, bool, error) {
+			hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, window)
+			if err != nil {
+				return nil, false, err
+			}
+			return hits, len(hits) < window, nil
+		}, func(hits []SearchHit) []SearchHit {
+			return finalizeHits(hits, terms, limit)
+		})
 		if err != nil {
 			return SearchResult{}, err
 		}
-		result.Hits = finalizeHits(hits, terms, limit)
+		result.Hits = hits
 		return result, nil
 
 	case ModeVector:
@@ -121,11 +190,19 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 			result.Warnings = []string{warning}
 			return result, nil
 		}
-		hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, fetchLimit)
+		hits, err := adaptiveHits(limit, func(window int) ([]SearchHit, bool, error) {
+			hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, window)
+			if err != nil {
+				return nil, false, err
+			}
+			return hits, len(hits) < window, nil
+		}, func(hits []SearchHit) []SearchHit {
+			return finalizeHits(hits, terms, limit)
+		})
 		if err != nil {
 			return SearchResult{}, err
 		}
-		result.Hits = finalizeHits(hits, terms, limit)
+		result.Hits = hits
 		if missing, warning := s.missingEmbeddingStatus(ctx, orgID, projectID, workspaceID); missing {
 			result.Degraded = true
 			result.Warnings = append(result.Warnings, warning)
@@ -144,10 +221,11 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 			warning string
 			ok      bool
 		}
+		initialWindow := initialFetchWindow(limit)
 		lexCh := make(chan lexOutcome, 1)
 		embCh := make(chan embOutcome, 1)
 		go func() {
-			hits, err := s.lexicalSearch(hybCtx, orgID, projectID, workspaceID, terms, fetchLimit)
+			hits, err := s.lexicalSearch(hybCtx, orgID, projectID, workspaceID, terms, initialWindow)
 			lexCh <- lexOutcome{hits: hits, err: err}
 		}()
 		go func() {
@@ -172,17 +250,49 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 				embDone = true
 			}
 		}
+		lexFetchedWindow := initialWindow
+		lexExhausted := len(lexRes.hits) < initialWindow
+		var vectorHits []SearchHit
+		vecFetchedWindow := 0
+		vecExhausted := !embRes.ok
+		fusedHits, err := adaptiveHits(limit, func(window int) ([]SearchHit, bool, error) {
+			if !lexExhausted && window != lexFetchedWindow {
+				hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, window)
+				if err != nil {
+					return nil, false, err
+				}
+				lexRes.hits = hits
+				lexFetchedWindow = window
+				lexExhausted = len(hits) < window
+			}
+			if embRes.ok && !vecExhausted && window != vecFetchedWindow {
+				hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, embRes.vec, terms, window)
+				if err != nil {
+					return nil, false, err
+				}
+				vectorHits = hits
+				vecFetchedWindow = window
+				vecExhausted = len(hits) < window
+			}
+			var fused []SearchHit
+			if embRes.ok {
+				fused = fuseRRF(lexRes.hits, vectorHits, window)
+			} else {
+				fused = fuseRRF(lexRes.hits, nil, window)
+			}
+			return fused, lexExhausted && (!embRes.ok || vecExhausted), nil
+		}, func(hits []SearchHit) []SearchHit {
+			return finalizeHits(hits, terms, limit)
+		})
+		if err != nil {
+			return SearchResult{}, err
+		}
+		result.Hits = fusedHits
 		if !embRes.ok {
-			result.Hits = finalizeHits(fuseRRF(lexRes.hits, nil, fetchLimit), terms, limit)
 			result.Degraded = true
 			result.Warnings = []string{embRes.warning}
 			return result, nil
 		}
-		vectorHits, verr := s.vectorSearch(ctx, orgID, projectID, workspaceID, embRes.vec, terms, fetchLimit)
-		if verr != nil {
-			return SearchResult{}, verr
-		}
-		result.Hits = finalizeHits(fuseRRF(lexRes.hits, vectorHits, fetchLimit), terms, limit)
 		if missing, warning := s.missingEmbeddingStatus(ctx, orgID, projectID, workspaceID); missing {
 			result.Degraded = true
 			result.Warnings = append(result.Warnings, warning)
@@ -199,17 +309,30 @@ func (s *Service) resolveQueryEmbedding(ctx context.Context, req SearchRequest) 
 	if s.embedder == nil {
 		return nil, "vector search degraded: embedder is not configured", false
 	}
-	if s.embedder.Dimensions() != VectorDimensions {
-		return nil, fmt.Sprintf("vector search degraded: embedder dimensions %d do not match %d", s.embedder.Dimensions(), VectorDimensions), false
+	dims := s.embedder.Dimensions()
+	if dims != VectorDimensions {
+		return nil, fmt.Sprintf("vector search degraded: embedder dimensions %d do not match %d", dims, VectorDimensions), false
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Sprintf("vector search degraded: query embedding failed: %v", err), false
+	}
+	key := s.queryEmbeddingCacheKey(req.Query)
+	if vec, ok := s.embedCache.get(key, time.Now()); ok {
+		return vec, "", true
 	}
 	vecs, err := s.embedder.Embed(ctx, []string{req.Query})
 	if err != nil {
 		return nil, fmt.Sprintf("vector search degraded: query embedding failed: %v", err), false
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Sprintf("vector search degraded: query embedding failed: %v", err), false
+	}
 	if len(vecs) != 1 || !isFiniteVector(vecs[0], VectorDimensions) {
 		return nil, "vector search degraded: invalid query embedding", false
 	}
-	return vecs[0], "", true
+	vec := cloneVector(vecs[0])
+	s.embedCache.put(key, vec, time.Now())
+	return vec, "", true
 }
 
 // expandQueryTokens adds conservative Spanish singular/plural variants so

@@ -1,11 +1,13 @@
 package retrieval
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -30,6 +32,9 @@ const (
 	statusPending = "pending"
 
 	actionMemoryIndex = "memory.index"
+
+	queryEmbeddingCacheCapacity = 256
+	queryEmbeddingCacheTTL      = 5 * time.Minute
 )
 
 const chunkProjection = `record::id(id) AS id, org_id, workspace_id, project_id, memory_id,
@@ -38,9 +43,10 @@ const chunkProjection = `record::id(id) AS id, org_id, workspace_id, project_id,
 
 // Service implements retrieval indexing, search, and context packs.
 type Service struct {
-	s        *store.Store
-	w        *events.Writer
-	embedder Embedder
+	s          *store.Store
+	w          *events.Writer
+	embedder   Embedder
+	embedCache queryEmbeddingCache
 }
 
 // New returns a Service backed by s. A nil writer uses events.NewWriter().
@@ -49,6 +55,97 @@ func New(s *store.Store, w *events.Writer, embedder Embedder) *Service {
 		w = events.NewWriter()
 	}
 	return &Service{s: s, w: w, embedder: embedder}
+}
+
+type queryEmbeddingCacheKey struct {
+	embedderType string
+	model        string
+	dims         int
+	query        string
+}
+
+type queryEmbeddingCacheEntry struct {
+	key       queryEmbeddingCacheKey
+	vec       []float64
+	expiresAt time.Time
+}
+
+// queryEmbeddingCache is a bounded, TTL-expiring LRU cache for query
+// embeddings. It is safe for concurrent use.
+type queryEmbeddingCache struct {
+	mu       sync.Mutex
+	capacity int
+	ttl      time.Duration
+	entries  map[queryEmbeddingCacheKey]*list.Element
+	order    *list.List
+}
+
+func (c *queryEmbeddingCache) initLocked() {
+	if c.capacity <= 0 {
+		c.capacity = queryEmbeddingCacheCapacity
+	}
+	if c.ttl <= 0 {
+		c.ttl = queryEmbeddingCacheTTL
+	}
+	if c.entries == nil {
+		c.entries = make(map[queryEmbeddingCacheKey]*list.Element, c.capacity)
+	}
+	if c.order == nil {
+		c.order = list.New()
+	}
+}
+
+func (c *queryEmbeddingCache) get(key queryEmbeddingCacheKey, now time.Time) ([]float64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.initLocked()
+	el, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	entry := el.Value.(*queryEmbeddingCacheEntry)
+	if !now.Before(entry.expiresAt) {
+		c.order.Remove(el)
+		delete(c.entries, key)
+		return nil, false
+	}
+	c.order.MoveToFront(el)
+	return cloneVector(entry.vec), true
+}
+
+func (c *queryEmbeddingCache) put(key queryEmbeddingCacheKey, vec []float64, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.initLocked()
+	expiresAt := now.Add(c.ttl)
+	if el, ok := c.entries[key]; ok {
+		entry := el.Value.(*queryEmbeddingCacheEntry)
+		entry.vec = cloneVector(vec)
+		entry.expiresAt = expiresAt
+		c.order.MoveToFront(el)
+		return
+	}
+	entry := &queryEmbeddingCacheEntry{key: key, vec: cloneVector(vec), expiresAt: expiresAt}
+	el := c.order.PushFront(entry)
+	c.entries[key] = el
+	for c.order.Len() > c.capacity {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		c.order.Remove(back)
+		evicted := back.Value.(*queryEmbeddingCacheEntry)
+		delete(c.entries, evicted.key)
+	}
+}
+
+func (s *Service) queryEmbeddingCacheKey(query string) queryEmbeddingCacheKey {
+	return queryEmbeddingCacheKey{
+		embedderType: fmt.Sprintf("%T", s.embedder),
+		model:        s.embedder.Model(),
+		dims:         s.embedder.Dimensions(),
+		query:        query,
+	}
 }
 
 func (s *Service) withTx(ctx context.Context, orgID string, fn func(tx *store.Tx) error) error {
