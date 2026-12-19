@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The SurrealDB image only defines ENTRYPOINT ["/surreal"] with no default
+      # command, and GitHub Actions service containers cannot pass a command, so
+      # the ephemeral in-memory server is started explicitly.
+      - name: Start SurrealDB
+        run: |
+          docker run -d --name surrealdb \
+            -p 8000:8000 \
+            surrealdb/surrealdb:v4.1.1 \
+            start --log warn --user root --pass root --bind 0.0.0.0:8000 memory
+
+      - name: Wait for SurrealDB
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs surrealdb
+          exit 1
+
+      - name: Check Go formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        env:
+          CORVO_TEST_SURREAL_URL: ws://127.0.0.1:8000
+          CORVO_TEST_REQUIRE_SURREAL: "1"
+        run: go test -count=1 ./...
+
+  web:
+    name: Web and plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+
+      - name: Install dependencies
+        working-directory: web
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        working-directory: web
+        run: bun run typecheck
+
+      - name: Test web
+        working-directory: web
+        run: bun test
+
+      - name: Build web
+        working-directory: web
+        run: bun run build
+
+      - name: Test OpenCode plugin
+        run: bun test integrations/opencode/corvo-plugin/index.test.ts
