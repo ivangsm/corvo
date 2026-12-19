@@ -22,6 +22,7 @@ type PluginOptions = {
   url?: string
   autoLearning?: boolean
   captureToolErrors?: boolean
+  captureHandoffs?: boolean
 }
 
 type RuntimeConfig = {
@@ -30,6 +31,7 @@ type RuntimeConfig = {
   projectId: string
   autoLearning: boolean
   captureToolErrors: boolean
+  captureHandoffs: boolean
 }
 
 const ENV_FILE = process.env.CORVO_OPENCODE_ENV || resolve(homedir(), ".config/corvo/opencode.env")
@@ -65,6 +67,7 @@ function resolveRuntime(options: PluginOptions = {}): RuntimeConfig {
     projectId: options.projectId || env.CORVO_PROJECT_ID || file.CORVO_PROJECT_ID || "",
     autoLearning: options.autoLearning !== false && env.CORVO_AUTO_LEARNING !== "false",
     captureToolErrors: options.captureToolErrors !== false && env.CORVO_CAPTURE_TOOL_ERRORS !== "false",
+    captureHandoffs: options.captureHandoffs !== false && env.CORVO_CAPTURE_HANDOFFS !== "false",
   }
 }
 
@@ -157,6 +160,7 @@ async function handleCompletedTool(
 ) {
   const tool = normalizeToolName(toolRaw)
   if (!tool.includes("task_handoff")) return
+  if (!config.captureHandoffs) return
   const parsed = parseJsonFromToolResult(result)
   const projectId = projectIdFor(input, config)
   const taskID = typeof input.task_id === "string" ? input.task_id : typeof parsed?.task_id === "string" ? parsed.task_id : ""
@@ -215,6 +219,35 @@ async function handleFailedTool(
       automatic: true,
       trigger: "tool.execute.after",
       tool: toolRaw,
+      session_id: sessionID,
+    },
+  })
+}
+
+async function handleCompaction(config: RuntimeConfig, event: any) {
+  const summary = typeof event?.result?.summary === "string" ? event.result.summary.trim() : ""
+  if (!summary) return
+  const sessionID = String(
+    event?.sessionID ??
+      event?.sessionId ??
+      event?.session_id ??
+      event?.session?.id ??
+      event?.result?.sessionID ??
+      event?.result?.session_id ??
+      "",
+  )
+  const content = [
+    summary,
+    sessionID ? `session_id: ${sessionID}` : "",
+  ].filter(Boolean).join("\n\n")
+  await capture(config, config.projectId, {
+    source: "hook",
+    kind: "session_summary",
+    summary: truncate(summary, 500),
+    content: truncate(content, 18000),
+    metadata: {
+      automatic: true,
+      trigger: "compaction",
       session_id: sessionID,
     },
   })
@@ -297,6 +330,11 @@ export default {
         if (Array.isArray(event?.system)) {
           event.system.push({ type: "text", text: hint })
         }
+      }))
+      registrations.push(await ctx.session.hook("compaction", async (event: any) => {
+        try {
+          await handleCompaction(config, event)
+        } catch {}
       }))
     }
     if (ctx?.tool?.hook) {
