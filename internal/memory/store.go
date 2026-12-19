@@ -42,8 +42,17 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 	if err != nil {
 		return StoreResult{}, err
 	}
-	in.Content, _ = redact.String(in.Content)
-	in.Rationale, _ = redact.String(in.Rationale)
+	if in.SkipRedaction && !events.IsAdminActor(actor) {
+		return StoreResult{}, apperr.Forbidden("administrative human role (owner or admin) is required for skip_redaction")
+	}
+	redacted := false
+	if !in.SkipRedaction {
+		var changed bool
+		in.Content, changed = redact.String(in.Content)
+		redacted = redacted || changed
+		in.Rationale, changed = redact.String(in.Rationale)
+		redacted = redacted || changed
+	}
 	if err := requiredText("content", in.Content); err != nil {
 		return StoreResult{}, err
 	}
@@ -66,8 +75,12 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 		if err != nil {
 			return StoreResult{}, err
 		}
-		for i := range normalizedLinks {
-			normalizedLinks[i].Evidence, _ = redact.String(normalizedLinks[i].Evidence)
+		if !in.SkipRedaction {
+			for i := range normalizedLinks {
+				var changed bool
+				normalizedLinks[i].Evidence, changed = redact.String(normalizedLinks[i].Evidence)
+				redacted = redacted || changed
+			}
 		}
 	}
 
@@ -333,6 +346,7 @@ func (s *Service) Store(ctx context.Context, actor events.Actor, meta events.Met
 			Revision: revision,
 			Created:  created,
 			Links:    effectiveEdges,
+			Redacted: redacted,
 		}
 		return nil
 	})
@@ -695,32 +709,47 @@ func normalizeListLimitArg(limit []int) int {
 // key ASC. The returned slice is always non-nil. An optional limit defaults to
 // 200 and is capped at 200.
 func (s *Service) ListManifest(ctx context.Context, actor events.Actor, orgID, projectID string, limit ...int) ([]ManifestEntry, error) {
+	items, _, err := s.ListManifestPage(ctx, actor, orgID, projectID, normalizeListLimitArg(limit), 0)
+	return items, err
+}
+
+// ListManifestPage returns one ordered page of compact non-archived memory
+// summaries and reports whether more entries exist after this page.
+func (s *Service) ListManifestPage(ctx context.Context, actor events.Actor, orgID, projectID string, limit, offset int) ([]ManifestEntry, bool, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := requireNonBlankID("project_id", projectID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if _, err := s.projectRead(ctx, orgID, projectID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	st, err := s.requireStore()
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	limit = normalizeListLimitArg([]int{limit})
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
 	}
 	rows, err := queryRows(ctx, st,
 		`SELECT `+manifestProjection+` FROM memory_entry
 			WHERE org_id = $org_id AND project_id = $project_id AND archived = false
-			ORDER BY key ASC LIMIT $limit;`,
-		map[string]any{"org_id": orgID, "project_id": projectID, "limit": normalizeListLimitArg(limit)})
+			ORDER BY key ASC LIMIT $limit START $offset;`,
+		map[string]any{"org_id": orgID, "project_id": projectID, "limit": limit + 1, "offset": offset})
 	if err != nil {
-		return nil, fmt.Errorf("memory: list manifest: %w", err)
+		return nil, false, fmt.Errorf("memory: list manifest: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
 	}
 	out := make([]ManifestEntry, 0, len(rows))
 	for _, row := range rows {
 		rev, ok := intValue(row["revision"])
 		if !ok {
-			return nil, fmt.Errorf("memory: decode manifest revision: unexpected %T", row["revision"])
+			return nil, false, fmt.Errorf("memory: decode manifest revision: unexpected %T", row["revision"])
 		}
 		out = append(out, ManifestEntry{
 			ID:        stringValue(row["id"]),
@@ -731,7 +760,7 @@ func (s *Service) ListManifest(ctx context.Context, actor events.Actor, orgID, p
 			UpdatedAt: stringValue(row["updated_at"]),
 		})
 	}
-	return out, nil
+	return out, hasMore, nil
 }
 
 func getMemoryTx(ctx context.Context, tx *store.Tx, orgID, projectID, key string) (Memory, bool, error) {

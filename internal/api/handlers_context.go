@@ -12,6 +12,7 @@ type contextBundleRequest struct {
 	Query             string `json:"query,omitempty"`
 	BudgetTokens      int    `json:"budget_tokens,omitempty"`
 	MaxMemorySnippets int    `json:"max_memory_snippets,omitempty"`
+	ResponseFormat    string `json:"response_format,omitempty"`
 }
 
 func (s *server) handleContextBundle(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +37,11 @@ func (s *server) handleContextBundle(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Invalid("max_memory_snippets must not be negative"))
 		return
 	}
+	format, err := contextpack.ParseResponseFormat(req.ResponseFormat)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
 	if err != nil {
 		httpapi.WriteError(w, r, err)
@@ -49,5 +55,10 @@ func (s *server) handleContextBundle(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	httpapi.WriteJSON(w, http.StatusOK, bundle)
+	response, err := contextpack.Render(bundle, format)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, response)
 }

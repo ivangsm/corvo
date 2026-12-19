@@ -39,6 +39,8 @@ Commands:
   principals create|list
   tokens issue|revoke|list
   memories put|get|list|history|archive|restore|index
+  docs sync --project ID --root DIR [--apply] [--json]
+  setup opencode [flags]
   graph link|traverse|unlink
   search --project ID --query Q [--limit N] [--mode hybrid|lexical|vector]
   context --project ID --query Q [flags]
@@ -200,6 +202,10 @@ func (r *runner) dispatch(args []string) error {
 		return r.dispatchTokens(rest)
 	case "memories":
 		return r.dispatchMemories(rest)
+	case "docs":
+		return r.dispatchDocs(rest)
+	case "setup":
+		return r.dispatchSetup(rest)
 	case "graph":
 		return r.dispatchGraph(rest)
 	case "search":

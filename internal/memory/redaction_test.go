@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
 )
 
@@ -63,5 +64,38 @@ func TestStoreRedactsSecretsBeforePersistence(t *testing.T) {
 	}
 	if _, err := svc.History(ctx, f.Actor, f.OrgID, f.ProjectID, "secret-key"); err != nil {
 		t.Fatalf("History after redaction: %v", err)
+	}
+}
+
+func TestStoreSkipRedactionAndReportsRedaction(t *testing.T) {
+	s := newTestStore(t, 2)
+	f := seedTenant(t, s)
+	svc := New(s, events.NewWriter())
+	ctx := testContext(t)
+
+	in := baseStoreInput(f, "doc-secret-example", "API_KEY_REQUIRED: \"true\"\npassword: hashedPassword\ncorvo_context", "sha256:doc")
+	res, err := svc.Store(ctx, f.Actor, metaFor("redact_report"), in)
+	if err != nil {
+		t.Fatalf("Store: %v", err)
+	}
+	if !res.Redacted || !strings.Contains(res.Memory.Content, "[REDACTED]") || !strings.Contains(res.Memory.Content, "corvo_context") {
+		t.Fatalf("default redaction = %+v content=%q", res.Redacted, res.Memory.Content)
+	}
+
+	agentActor := events.Actor{PrincipalID: f.PrincipalID, OrgID: f.OrgID, Kind: "agent", Role: "agent"}
+	denied := baseStoreInput(f, "doc-denied", "plain", "sha256:denied")
+	denied.SkipRedaction = true
+	if _, err := svc.Store(ctx, agentActor, metaFor("redact_skip_agent"), denied); !apperr.IsCode(err, apperr.CodeForbidden) {
+		t.Fatalf("agent skip_redaction error = %v, want forbidden", err)
+	}
+
+	raw := baseStoreInput(f, "doc-preserve", "API_KEY_REQUIRED: \"true\"\npassword: hashedPassword\ncorvo_context", "sha256:raw")
+	raw.SkipRedaction = true
+	resRaw, err := svc.Store(ctx, f.Actor, metaFor("redact_skip"), raw)
+	if err != nil {
+		t.Fatalf("Store skip redaction: %v", err)
+	}
+	if resRaw.Redacted || resRaw.Memory.Content != raw.Content {
+		t.Fatalf("skip_redaction mutated content: redacted=%v content=%q", resRaw.Redacted, resRaw.Memory.Content)
 	}
 }

@@ -35,7 +35,7 @@ Subcommands:
 `
 	workspacesCreateUsage = `Usage: corvo workspaces create --name NAME
 `
-	workspacesListUsage = `Usage: corvo workspaces list [--limit N]
+	workspacesListUsage = `Usage: corvo workspaces list [--limit N] [--offset N]
 `
 	projectsUsage = `Usage: corvo projects <create|list> [flags]
 
@@ -45,7 +45,7 @@ Subcommands:
 `
 	projectsCreateUsage = `Usage: corvo projects create --workspace ID --name NAME [--description TEXT]
 `
-	projectsListUsage = `Usage: corvo projects list [--workspace ID]
+	projectsListUsage = `Usage: corvo projects list [--workspace ID] [--limit N] [--offset N]
 `
 	principalsUsage = `Usage: corvo principals <create|list> [flags]
 
@@ -65,7 +65,7 @@ and the optional metadata flags --model-version, --reasoning-mode,
 --harness-version, --client-version, --prompt-template-id, --session-id,
 --run-id, --execution-mode, and --metadata (JSON object of string values).
 `
-	principalsListUsage = `Usage: corvo principals list [--limit N]
+	principalsListUsage = `Usage: corvo principals list [--limit N] [--offset N]
 `
 	tokensUsage = `Usage: corvo tokens <issue|revoke|list> [flags]
 
@@ -78,7 +78,7 @@ Subcommands:
 `
 	tokensRevokeUsage = `Usage: corvo tokens revoke --token-id ID
 `
-	tokensListUsage = `Usage: corvo tokens list [--limit N]
+	tokensListUsage = `Usage: corvo tokens list [--limit N] [--offset N]
 `
 )
 
@@ -91,6 +91,20 @@ func parseListLimit(usage string, fs *flag.FlagSet, limit int) (url.Values, erro
 		return nil, err
 	}
 	params.Set("limit", itoa(limit))
+	return params, nil
+}
+
+func parseListPage(usage string, fs *flag.FlagSet, limit, offset int) (url.Values, error) {
+	params, err := parseListLimit(usage, fs, limit)
+	if err != nil {
+		return nil, err
+	}
+	if wasSet(fs, "offset") {
+		if offset < 0 {
+			return nil, usagef(usage, "--offset must not be negative")
+		}
+		params.Set("offset", itoa(offset))
+	}
 	return params, nil
 }
 
@@ -208,10 +222,11 @@ func (r *runner) dispatchWorkspaces(args []string) error {
 func (r *runner) cmdWorkspacesList(args []string) error {
 	fs := flag.NewFlagSet("workspaces list", flag.ContinueOnError)
 	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, workspacesListUsage); err != nil {
 		return err
 	}
-	params, err := parseListLimit(workspacesListUsage, fs, *limit)
+	params, err := parseListPage(workspacesListUsage, fs, *limit, *offset)
 	if err != nil {
 		return err
 	}
@@ -219,7 +234,7 @@ func (r *runner) cmdWorkspacesList(args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListWorkspaces(r.ctx, params)
+	res, err := cl.GetPage(r.ctx, "/v1/workspaces", params)
 	if err != nil {
 		return err
 	}
@@ -289,14 +304,23 @@ func (r *runner) cmdProjectsCreate(args []string) error {
 func (r *runner) cmdProjectsList(args []string) error {
 	fs := flag.NewFlagSet("projects list", flag.ContinueOnError)
 	workspace := fs.String("workspace", "", "workspace ID filter")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, projectsListUsage); err != nil {
 		return err
+	}
+	params, err := parseListPage(projectsListUsage, fs, *limit, *offset)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*workspace) != "" {
+		params.Set("workspace_id", *workspace)
 	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListProjects(r.ctx, *workspace)
+	res, err := cl.GetPage(r.ctx, "/v1/projects", params)
 	if err != nil {
 		return err
 	}
@@ -321,10 +345,11 @@ func (r *runner) dispatchPrincipals(args []string) error {
 func (r *runner) cmdPrincipalsList(args []string) error {
 	fs := flag.NewFlagSet("principals list", flag.ContinueOnError)
 	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, principalsListUsage); err != nil {
 		return err
 	}
-	params, err := parseListLimit(principalsListUsage, fs, *limit)
+	params, err := parseListPage(principalsListUsage, fs, *limit, *offset)
 	if err != nil {
 		return err
 	}
@@ -332,7 +357,7 @@ func (r *runner) cmdPrincipalsList(args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListPrincipals(r.ctx, params)
+	res, err := cl.GetPage(r.ctx, "/v1/principals", params)
 	if err != nil {
 		return err
 	}
@@ -558,10 +583,11 @@ func (r *runner) cmdTokensRevoke(args []string) error {
 func (r *runner) cmdTokensList(args []string) error {
 	fs := flag.NewFlagSet("tokens list", flag.ContinueOnError)
 	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, tokensListUsage); err != nil {
 		return err
 	}
-	params, err := parseListLimit(tokensListUsage, fs, *limit)
+	params, err := parseListPage(tokensListUsage, fs, *limit, *offset)
 	if err != nil {
 		return err
 	}
@@ -569,7 +595,7 @@ func (r *runner) cmdTokensList(args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListTokens(r.ctx, params)
+	res, err := cl.GetPage(r.ctx, "/v1/tokens", params)
 	if err != nil {
 		return err
 	}

@@ -37,17 +37,56 @@ func parseOptionalListLimit(query map[string]string) (int, error) {
 	return limit, nil
 }
 
+// ListPage is embedded in list responses so callers can detect and traverse
+// truncated pages without guessing from array length.
+type ListPage struct {
+	Limit      int  `json:"limit"`
+	Offset     int  `json:"offset"`
+	Truncated  bool `json:"truncated"`
+	NextOffset *int `json:"next_offset,omitempty"`
+}
+
+func newListPage(limit, offset int, hasMore bool) ListPage {
+	page := ListPage{Limit: limit, Offset: offset, Truncated: hasMore}
+	if hasMore {
+		next := offset + limit
+		page.NextOffset = &next
+	}
+	return page
+}
+
+// parseOptionalListOffset parses the optional offset query parameter for list
+// endpoints. Omitted values default to zero; negative or non-integer values are
+// rejected.
+func parseOptionalListOffset(query map[string]string) (int, error) {
+	raw := strings.TrimSpace(query["offset"])
+	if raw == "" {
+		return 0, nil
+	}
+	offset, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, apperr.Invalid("offset must be an integer")
+	}
+	if offset < 0 {
+		return 0, apperr.Invalid("offset must not be negative")
+	}
+	return offset, nil
+}
+
 type listWorkspacesResponse struct {
 	Workspaces []identity.Workspace `json:"workspaces"`
+	ListPage
 }
 
 type listPrincipalsResponse struct {
 	Principals    []identity.Principal    `json:"principals"`
 	AgentProfiles []identity.AgentProfile `json:"agent_profiles"`
+	ListPage
 }
 
 type listTokensResponse struct {
 	Tokens []identity.TokenMetadata `json:"tokens"`
+	ListPage
 }
 
 // parseListQuery strictly validates a list endpoint's raw query string. It
@@ -85,7 +124,7 @@ func (s *server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("identity service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "limit")
+	query, err := parseListQuery(r, "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -95,7 +134,12 @@ func (s *server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	workspaces, err := s.identity.ListWorkspaces(r.Context(), ac.actor, ac.actor.OrgID, limit)
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	workspaces, hasMore, err := s.identity.ListWorkspacesPage(r.Context(), ac.actor, ac.actor.OrgID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -103,7 +147,7 @@ func (s *server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	if workspaces == nil {
 		workspaces = []identity.Workspace{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listWorkspacesResponse{Workspaces: workspaces})
+	httpapi.WriteJSON(w, http.StatusOK, listWorkspacesResponse{Workspaces: workspaces, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +159,7 @@ func (s *server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("identity service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "limit")
+	query, err := parseListQuery(r, "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -125,7 +169,12 @@ func (s *server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	principals, agentProfiles, err := s.identity.ListPrincipalsWithAgentProfiles(r.Context(), ac.actor, ac.actor.OrgID, limit)
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	principals, agentProfiles, hasMore, err := s.identity.ListPrincipalsWithAgentProfilesPage(r.Context(), ac.actor, ac.actor.OrgID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -139,6 +188,7 @@ func (s *server) handleListPrincipals(w http.ResponseWriter, r *http.Request) {
 	httpapi.WriteJSON(w, http.StatusOK, listPrincipalsResponse{
 		Principals:    principals,
 		AgentProfiles: agentProfiles,
+		ListPage:      newListPage(limit, offset, hasMore),
 	})
 }
 
@@ -151,7 +201,7 @@ func (s *server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unavailable("identity service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "limit")
+	query, err := parseListQuery(r, "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -161,7 +211,12 @@ func (s *server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	tokens, err := s.identity.ListTokens(r.Context(), ac.actor, ac.actor.OrgID, limit)
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	tokens, hasMore, err := s.identity.ListTokensPage(r.Context(), ac.actor, ac.actor.OrgID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -169,7 +224,7 @@ func (s *server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	if tokens == nil {
 		tokens = []identity.TokenMetadata{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listTokensResponse{Tokens: tokens})
+	httpapi.WriteJSON(w, http.StatusOK, listTokensResponse{Tokens: tokens, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleListPendingConfirmations(w http.ResponseWriter, r *http.Request) {
@@ -181,12 +236,17 @@ func (s *server) handleListPendingConfirmations(w http.ResponseWriter, r *http.R
 		httpapi.WriteError(w, r, apperr.Unavailable("governance service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "project_id", "limit")
+	query, err := parseListQuery(r, "project_id", "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
 	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	offset, err := parseOptionalListOffset(query)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -200,7 +260,7 @@ func (s *server) handleListPendingConfirmations(w http.ResponseWriter, r *http.R
 		}
 		projectID = project.ID
 	}
-	records, err := s.governance.ListAwaitingConfirmations(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit)
+	records, hasMore, err := s.governance.ListAwaitingConfirmationsPage(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -208,7 +268,7 @@ func (s *server) handleListPendingConfirmations(w http.ResponseWriter, r *http.R
 	if records == nil {
 		records = []governance.ConfirmationRecord{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listConfirmationsResponse{Confirmations: records})
+	httpapi.WriteJSON(w, http.StatusOK, listConfirmationsResponse{Confirmations: records, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleListProposedLessons(w http.ResponseWriter, r *http.Request) {
@@ -222,12 +282,17 @@ func (s *server) handleListProposedLessons(w http.ResponseWriter, r *http.Reques
 	}
 	// The learning service supports an optional project filter only; reject
 	// other query parameters rather than silently ignoring them.
-	query, err := parseListQuery(r, "project_id", "limit")
+	query, err := parseListQuery(r, "project_id", "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
 	}
 	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	offset, err := parseOptionalListOffset(query)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -241,7 +306,7 @@ func (s *server) handleListProposedLessons(w http.ResponseWriter, r *http.Reques
 		}
 		projectID = project.ID
 	}
-	lessons, err := s.learning.ListProposedLessons(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit)
+	lessons, hasMore, err := s.learning.ListProposedLessonsPage(r.Context(), ac.actor, ac.actor.OrgID, projectID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -249,5 +314,5 @@ func (s *server) handleListProposedLessons(w http.ResponseWriter, r *http.Reques
 	if lessons == nil {
 		lessons = []learning.Lesson{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listLessonsResponse{Lessons: lessons})
+	httpapi.WriteJSON(w, http.StatusOK, listLessonsResponse{Lessons: lessons, ListPage: newListPage(limit, offset, hasMore)})
 }

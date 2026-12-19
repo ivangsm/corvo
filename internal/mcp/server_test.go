@@ -349,8 +349,8 @@ func TestToolsListCatalog(t *testing.T) {
 	if !ok {
 		t.Fatalf("tools = %T, want array", result["tools"])
 	}
-	if len(toolsValue) != 15 {
-		t.Fatalf("tools count = %d, want 15", len(toolsValue))
+	if len(toolsValue) != 18 {
+		t.Fatalf("tools count = %d, want 18", len(toolsValue))
 	}
 
 	wantRequired := map[string][]string{
@@ -362,10 +362,13 @@ func TestToolsListCatalog(t *testing.T) {
 		"corvo_task_create":            {"project_id", "title"},
 		"corvo_task_claim":             {"project_id"},
 		"corvo_task_transition":        {"project_id", "task_id", "to_status"},
+		"corvo_task_renew":             {"project_id", "task_id", "lease_id", "ttl_seconds"},
 		"corvo_task_handoff":           {"project_id", "task_id", "lease_id", "outcome", "summary", "evidence"},
 		"corvo_capture":                {"project_id", "source", "kind", "summary", "content"},
 		"corvo_feedback":               {"project_id", "target_type", "target_id", "outcome", "note"},
 		"corvo_mistake":                {"project_id", "root_cause", "correction", "recurrence_trigger", "verification"},
+		"corvo_mistake_status":         {"mistake_id", "status"},
+		"corvo_lesson_propose":         {"project_id", "title", "rule", "condition", "evidence"},
 		"corvo_instructions_effective": {},
 		"corvo_lessons_active":         {},
 		"corvo_confirmation_request":   {"action_type", "action_digest", "target_type", "target_id", "target_version", "execution_mode"},
@@ -446,6 +449,11 @@ func TestToolsListCatalog(t *testing.T) {
 	if !reflect.DeepEqual(modeEnum, []any{"hybrid", "lexical", "vector"}) {
 		t.Fatalf("search mode enum = %v", modeEnum)
 	}
+	contextProps := byName["corvo_context"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	responseFormatEnum := contextProps["response_format"].(map[string]any)["enum"].([]any)
+	if !reflect.DeepEqual(responseFormatEnum, []any{"full", "compact"}) {
+		t.Fatalf("context response_format enum = %v", responseFormatEnum)
+	}
 	feedbackOutcome := byName["corvo_feedback"]["inputSchema"].(map[string]any)["properties"].(map[string]any)["outcome"].(map[string]any)["enum"]
 	if !reflect.DeepEqual(feedbackOutcome, []any{"accepted", "rejected", "corrected"}) {
 		t.Fatalf("feedback outcome enum = %v", feedbackOutcome)
@@ -505,6 +513,24 @@ func TestToolsCallAllToolsExactRequests(t *testing.T) {
 			responseBody: `{"instructions":[],"lessons":[],"citations":[],"used_tokens":12,"budget_tokens":500,"truncated":false,"degraded":false}`,
 		},
 		{
+			name:         "context_compact",
+			tool:         "corvo_context",
+			args:         map[string]any{"project_id": "prj_1", "query": "hello world", "response_format": "compact"},
+			wantMethod:   http.MethodPost,
+			wantPath:     "/v1/projects/prj_1/context-bundle",
+			wantBody:     map[string]any{"query": "hello world", "response_format": "compact"},
+			responseBody: `{"instructions":[],"lessons":[],"citations":[],"used_tokens":12,"budget_tokens":1000,"truncated":false,"degraded":false,"payload_tokens_estimate":50}`,
+		},
+		{
+			name:         "context_full_response_format",
+			tool:         "corvo_context",
+			args:         map[string]any{"project_id": "prj_1", "query": "hello world", "response_format": "full"},
+			wantMethod:   http.MethodPost,
+			wantPath:     "/v1/projects/prj_1/context-bundle",
+			wantBody:     map[string]any{"query": "hello world", "response_format": "full"},
+			responseBody: `{"instructions":[],"lessons":[],"citations":[],"used_tokens":12,"budget_tokens":1000,"truncated":false,"degraded":false}`,
+		},
+		{
 			name:         "search",
 			tool:         "corvo_search",
 			args:         map[string]any{"project_id": "prj_1", "query": "find things", "limit": 5, "mode": "lexical"},
@@ -512,6 +538,24 @@ func TestToolsCallAllToolsExactRequests(t *testing.T) {
 			wantPath:     "/v1/projects/prj_1/search",
 			wantBody:     map[string]any{"query": "find things", "limit": 5, "mode": "lexical"},
 			responseBody: `{"hits":[],"mode":"lexical","degraded":false}`,
+		},
+		{
+			name:         "search_include_content_true",
+			tool:         "corvo_search",
+			args:         map[string]any{"project_id": "prj_1", "query": "find things", "include_content": true},
+			wantMethod:   http.MethodPost,
+			wantPath:     "/v1/projects/prj_1/search",
+			wantBody:     map[string]any{"query": "find things", "include_content": true},
+			responseBody: `{"hits":[],"mode":"hybrid","degraded":false}`,
+		},
+		{
+			name:         "search_include_content_false",
+			tool:         "corvo_search",
+			args:         map[string]any{"project_id": "prj_1", "query": "find things", "include_content": false},
+			wantMethod:   http.MethodPost,
+			wantPath:     "/v1/projects/prj_1/search",
+			wantBody:     map[string]any{"query": "find things", "include_content": false},
+			responseBody: `{"hits":[],"mode":"hybrid","degraded":false}`,
 		},
 		{
 			name:         "memory_get",
@@ -561,6 +605,46 @@ func TestToolsCallAllToolsExactRequests(t *testing.T) {
 			wantMethod:   http.MethodPost,
 			wantPath:     "/v1/projects/prj_1/memories",
 			wantBody:     map[string]any{"key": "canonical/key", "content": "v", "rationale": "r", "forced": true},
+			responseBody: `{"memory":{},"revision":{},"created":true,"links":[]}`,
+		},
+		{
+			name: "memory_store_skip_redaction_true",
+			tool: "corvo_memory_store",
+			args: map[string]any{
+				"project_id":     "prj_1",
+				"key":            "docs/ingested",
+				"content":        "token=documented-example-value",
+				"rationale":      "trusted documentation ingestion",
+				"skip_redaction": true,
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/v1/projects/prj_1/memories",
+			wantBody: map[string]any{
+				"key":            "docs/ingested",
+				"content":        "token=documented-example-value",
+				"rationale":      "trusted documentation ingestion",
+				"skip_redaction": true,
+			},
+			responseBody: `{"memory":{},"revision":{},"created":true,"links":[]}`,
+		},
+		{
+			name: "memory_store_skip_redaction_false",
+			tool: "corvo_memory_store",
+			args: map[string]any{
+				"project_id":     "prj_1",
+				"key":            "docs/redacted",
+				"content":        "token=documented-example-value",
+				"rationale":      "default redaction",
+				"skip_redaction": false,
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/v1/projects/prj_1/memories",
+			wantBody: map[string]any{
+				"key":            "docs/redacted",
+				"content":        "token=documented-example-value",
+				"rationale":      "default redaction",
+				"skip_redaction": false,
+			},
 			responseBody: `{"memory":{},"revision":{},"created":true,"links":[]}`,
 		},
 		{
@@ -622,6 +706,15 @@ func TestToolsCallAllToolsExactRequests(t *testing.T) {
 			wantPath:     "/v1/projects/prj_1/tasks/tsk_1/transition",
 			wantBody:     map[string]any{"to_status": "done", "lease_id": "lease_1", "rationale": "finished"},
 			responseBody: `{"id":"tsk_1","status":"done"}`,
+		},
+		{
+			name:         "task_renew",
+			tool:         "corvo_task_renew",
+			args:         map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "ttl_seconds": 120},
+			wantMethod:   http.MethodPost,
+			wantPath:     "/v1/projects/prj_1/tasks/tsk_1/lease/renew",
+			wantBody:     map[string]any{"lease_id": "lease_1", "ttl_seconds": 120},
+			responseBody: `{"id":"tsk_1","lease_id":"lease_1"}`,
 		},
 		{
 			name: "task_handoff",
@@ -704,6 +797,39 @@ func TestToolsCallAllToolsExactRequests(t *testing.T) {
 				"scope":              "project",
 			},
 			responseBody: `{"id":"mst_1","status":"open"}`,
+		},
+		{
+			name:         "mistake_status",
+			tool:         "corvo_mistake_status",
+			args:         map[string]any{"mistake_id": "mst_1", "status": "resolved"},
+			wantMethod:   http.MethodPatch,
+			wantPath:     "/v1/mistakes/mst_1/status",
+			wantBody:     map[string]any{"status": "resolved"},
+			responseBody: `{"id":"mst_1","status":"resolved"}`,
+		},
+		{
+			name: "lesson_propose",
+			tool: "corvo_lesson_propose",
+			args: map[string]any{
+				"project_id": "prj_1",
+				"title":      "Verify source before acting",
+				"rule":       "Read the canonical source first.",
+				"condition":  "when a snippet is insufficient",
+				"evidence":   []any{"docs/key", "test:ok"},
+				"scope":      "project",
+				"expires_at": "2026-12-20T00:00:00Z",
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/v1/projects/prj_1/lessons",
+			wantBody: map[string]any{
+				"title":      "Verify source before acting",
+				"rule":       "Read the canonical source first.",
+				"condition":  "when a snippet is insufficient",
+				"evidence":   []any{"docs/key", "test:ok"},
+				"scope":      "project",
+				"expires_at": "2026-12-20T00:00:00Z",
+			},
+			responseBody: `{"id":"les_1","status":"proposed"}`,
 		},
 		{
 			name:         "instructions_effective",
@@ -847,7 +973,7 @@ func TestMemoryStoreDoesNotInjectForce(t *testing.T) {
 	if !ok {
 		t.Fatalf("body is not an object: %s", reqs[0].Body)
 	}
-	for _, forbidden := range []string{"forced", "force", "links", "digest", "expected_parent_hash"} {
+	for _, forbidden := range []string{"forced", "force", "links", "digest", "expected_parent_hash", "skip_redaction"} {
 		if _, exists := body[forbidden]; exists {
 			t.Fatalf("body unexpectedly contains %q: %s", forbidden, reqs[0].Body)
 		}
@@ -986,10 +1112,15 @@ func TestToolsCallValidationErrors(t *testing.T) {
 		{name: "invalid_feedback_outcome", method: "tools/call", params: callParams("corvo_feedback", map[string]any{"project_id": "prj_1", "target_type": "memory", "target_id": "mem_1", "outcome": "maybe", "note": "n"})},
 		{name: "invalid_capture_source", method: "tools/call", params: callParams("corvo_capture", map[string]any{"project_id": "prj_1", "source": "agent", "kind": "observation", "summary": "s", "content": "c"})},
 		{name: "invalid_search_mode", method: "tools/call", params: callParams("corvo_search", map[string]any{"project_id": "prj_1", "query": "q", "mode": "fuzzy"})},
+		{name: "invalid_context_response_format", method: "tools/call", params: callParams("corvo_context", map[string]any{"project_id": "prj_1", "response_format": "brief"})},
 		{name: "handoff_missing_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s"})},
 		{name: "handoff_empty_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s", "evidence": []any{}})},
 		{name: "handoff_non_string_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s", "evidence": []any{"ok", 7}})},
 		{name: "handoff_blank_evidence", method: "tools/call", params: callParams("corvo_task_handoff", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lease_1", "outcome": "done", "summary": "s", "evidence": []any{""}})},
+		{name: "renew_zero_ttl", method: "tools/call", params: callParams("corvo_task_renew", map[string]any{"project_id": "prj_1", "task_id": "tsk_1", "lease_id": "lse_1", "ttl_seconds": 0})},
+		{name: "mistake_status_invalid", method: "tools/call", params: callParams("corvo_mistake_status", map[string]any{"mistake_id": "mst_1", "status": "unknown"})},
+		{name: "lesson_propose_empty_evidence", method: "tools/call", params: callParams("corvo_lesson_propose", map[string]any{"project_id": "prj_1", "title": "T", "rule": "R", "condition": "C", "evidence": []any{}})},
+		{name: "lesson_propose_invalid_scope", method: "tools/call", params: callParams("corvo_lesson_propose", map[string]any{"project_id": "prj_1", "title": "T", "rule": "R", "condition": "C", "evidence": []any{"e"}, "scope": "global"})},
 		{name: "claim_zero_ttl", method: "tools/call", params: callParams("corvo_task_claim", map[string]any{"project_id": "prj_1", "lease_ttl_seconds": 0})},
 		{name: "claim_too_large_ttl", method: "tools/call", params: callParams("corvo_task_claim", map[string]any{"project_id": "prj_1", "lease_ttl_seconds": 86401})},
 		{name: "confirmation_missing_digest", method: "tools/call", params: callParams("corvo_confirmation_request", map[string]any{"action_type": "delete_memory", "target_type": "memory", "target_id": "mem_1", "target_version": "1", "execution_mode": "interactive"})},

@@ -480,6 +480,17 @@ func (c *Client) ContextBundle(ctx context.Context, projectID string, body map[s
 	return out, err
 }
 
+// GetPage returns the full JSON object for a paginated list endpoint so CLI
+// callers can inspect limit/offset/truncated/next_offset metadata.
+func (c *Client) GetPage(ctx context.Context, path string, params url.Values) (map[string]any, error) {
+	var out map[string]any
+	_, err := c.requestJSON(ctx, http.MethodGet, path, nonEmpty(params), nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ListAudit calls GET /v1/projects/{project_id}/audit with params (limit,
 // after_seq) and returns the decoded events/next_after_seq object.
 func (c *Client) ListAudit(ctx context.Context, projectID string, params url.Values) (map[string]any, error) {

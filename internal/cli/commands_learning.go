@@ -2,6 +2,7 @@ package cli
 
 import (
 	"flag"
+	"net/url"
 	"strings"
 )
 
@@ -10,12 +11,12 @@ const (
 
 Subcommands:
   record --project ID --source S --kind K --summary SUM (--content TEXT | --content-file PATH|-) [--metadata JSON]
-  list --project ID
+  list --project ID [--limit N] [--offset N]
 `
 	capturesRecordUsage = `Usage: corvo captures record --project ID --source S --kind K --summary SUM
        (--content TEXT | --content-file PATH|-) [--metadata JSON]
 `
-	capturesListUsage = `Usage: corvo captures list --project ID
+	capturesListUsage = `Usage: corvo captures list --project ID [--limit N] [--offset N]
 `
 	feedbackUsage = `Usage: corvo feedback <record> [flags]
 
@@ -41,20 +42,20 @@ Subcommands:
 Subcommands:
   propose --project ID --title T --rule R --condition C --evidence E [--evidence E]... [--scope S] [--expires-at RFC3339]
   review --id ID --decision approve|reject --note N
-  active [--workspace ID] [--project ID]
+  active [--workspace ID] [--project ID] [--limit N] [--offset N]
   retire --id ID --note N
-  proposed [--project ID] [--limit N]
+  proposed [--project ID] [--limit N] [--offset N]
 `
 	lessonsProposeUsage = `Usage: corvo lessons propose --project ID --title T --rule R --condition C --evidence E [--evidence E]...
        [--scope S] [--expires-at RFC3339]
 `
 	lessonsReviewUsage = `Usage: corvo lessons review --id ID --decision approve|reject --note N
 `
-	lessonsActiveUsage = `Usage: corvo lessons active [--workspace ID] [--project ID]
+	lessonsActiveUsage = `Usage: corvo lessons active [--workspace ID] [--project ID] [--limit N] [--offset N]
 `
 	lessonsRetireUsage = `Usage: corvo lessons retire --id ID --note N
 `
-	lessonsProposedUsage = `Usage: corvo lessons proposed [--project ID] [--limit N]
+	lessonsProposedUsage = `Usage: corvo lessons proposed [--project ID] [--limit N] [--offset N]
 `
 )
 
@@ -128,17 +129,23 @@ func (r *runner) cmdCapturesRecord(args []string) error {
 func (r *runner) cmdCapturesList(args []string) error {
 	fs := flag.NewFlagSet("captures list", flag.ContinueOnError)
 	project := fs.String("project", "", "project ID")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, capturesListUsage); err != nil {
 		return err
 	}
 	if err := requireFlag(capturesListUsage, "project", *project); err != nil {
 		return err
 	}
+	params, err := parseListPage(capturesListUsage, fs, *limit, *offset)
+	if err != nil {
+		return err
+	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListCaptures(r.ctx, *project)
+	res, err := cl.GetPage(r.ctx, "/v1/projects/"+url.PathEscape(*project)+"/captures", params)
 	if err != nil {
 		return err
 	}
@@ -417,18 +424,26 @@ func (r *runner) cmdLessonsActive(args []string) error {
 	fs := flag.NewFlagSet("lessons active", flag.ContinueOnError)
 	workspace := fs.String("workspace", "", "workspace ID")
 	project := fs.String("project", "", "project ID")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, lessonsActiveUsage); err != nil {
 		return err
 	}
-	params := queryValues(
+	params, err := parseListPage(lessonsActiveUsage, fs, *limit, *offset)
+	if err != nil {
+		return err
+	}
+	for key, value := range queryValues(
 		"workspace_id", *workspace,
 		"project_id", *project,
-	)
+	) {
+		params[key] = value
+	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListActiveLessons(r.ctx, params)
+	res, err := cl.GetPage(r.ctx, "/v1/lessons/active", params)
 	if err != nil {
 		return err
 	}
@@ -463,10 +478,11 @@ func (r *runner) cmdLessonsProposed(args []string) error {
 	fs := flag.NewFlagSet("lessons proposed", flag.ContinueOnError)
 	project := fs.String("project", "", "project ID filter")
 	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, lessonsProposedUsage); err != nil {
 		return err
 	}
-	params, err := parseListLimit(lessonsProposedUsage, fs, *limit)
+	params, err := parseListPage(lessonsProposedUsage, fs, *limit, *offset)
 	if err != nil {
 		return err
 	}
@@ -477,7 +493,7 @@ func (r *runner) cmdLessonsProposed(args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListProposedLessons(r.ctx, params)
+	res, err := cl.GetPage(r.ctx, "/v1/lessons/proposed", params)
 	if err != nil {
 		return err
 	}

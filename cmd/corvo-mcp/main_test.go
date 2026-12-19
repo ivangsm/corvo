@@ -84,6 +84,7 @@ func TestRunServesProtocolUntilEOF(t *testing.T) {
 	var initResp struct {
 		Result struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			Instructions    string `json:"instructions"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil {
@@ -100,7 +101,7 @@ func TestRunServesProtocolUntilEOF(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("decode tools/list response: %v", err)
 	}
-	if len(listResp.Result.Tools) != 15 {
-		t.Fatalf("tools count = %d, want 15", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 18 {
+		t.Fatalf("tools count = %d, want 18", len(listResp.Result.Tools))
 	}
 }

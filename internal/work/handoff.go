@@ -7,6 +7,7 @@ import (
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
+	"github.com/ivangsm/corvo/internal/evidence"
 	"github.com/ivangsm/corvo/internal/id"
 	"github.com/ivangsm/corvo/internal/redact"
 	"github.com/ivangsm/corvo/internal/store"
@@ -45,8 +46,11 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 	if err != nil {
 		return Handoff{}, err
 	}
-	evidence, evidenceJSON, err := validateEvidence(in.Evidence)
+	evidenceItems, evidenceJSON, err := validateEvidence(in.Evidence)
 	if err != nil {
+		return Handoff{}, err
+	}
+	if err := evidence.ValidateDurability(evidenceItems); err != nil {
 		return Handoff{}, err
 	}
 	toStatus := ""
@@ -87,6 +91,12 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 		if !leaseActive || task.LeaseID == nil || *task.LeaseID != leaseID ||
 			task.LeaseOwner == nil || *task.LeaseOwner != actor.PrincipalID {
 			return apperr.Conflict("lease lost")
+		}
+		if err := evidence.VerifyMemoryReferences(ctx, tx, evidenceItems, evidence.Scope{
+			OrgID:     in.OrgID,
+			ProjectID: in.ProjectID,
+		}); err != nil {
+			return err
 		}
 		if !in.Complete {
 			// Incomplete handoffs do not change task status, but they still
@@ -233,7 +243,7 @@ func (s *Service) RecordHandoff(ctx context.Context, actor events.Actor, meta ev
 			"author_principal_id": actor.PrincipalID,
 			"outcome":             outcome,
 			"complete":            in.Complete,
-			"evidence_count":      len(evidence),
+			"evidence_count":      len(evidenceItems),
 		}
 		handoffPayload := map[string]any{
 			"organization_id":     in.OrgID,

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"flag"
+	"net/url"
 	"strings"
 )
 
@@ -20,7 +21,7 @@ Subcommands:
 
 Subcommands:
   create --project ID --title T [--description D] [--priority N] [--parent ID] [--assignee ID] [--due-at RFC3339]
-  list --project ID [--status S] [--assignee ID] [--parent ID]
+  list --project ID [--status S] [--assignee ID] [--parent ID] [--limit N] [--offset N]
   get --project ID --task ID
   claim --project ID [--task ID] --lease-ttl-seconds N
   renew --project ID --task ID --lease ID --ttl-seconds N
@@ -30,7 +31,7 @@ Subcommands:
 	tasksCreateUsage = `Usage: corvo tasks create --project ID --title T [--description D] [--priority N]
        [--parent ID] [--assignee ID] [--due-at RFC3339]
 `
-	tasksListUsage = `Usage: corvo tasks list --project ID [--status S] [--assignee ID] [--parent ID]
+	tasksListUsage = `Usage: corvo tasks list --project ID [--status S] [--assignee ID] [--parent ID] [--limit N] [--offset N]
 `
 	tasksGetUsage = `Usage: corvo tasks get --project ID --task ID
 `
@@ -207,22 +208,30 @@ func (r *runner) cmdTasksList(args []string) error {
 	status := fs.String("status", "", "status filter")
 	assignee := fs.String("assignee", "", "assignee principal ID filter")
 	parent := fs.String("parent", "", "parent task ID filter")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, tasksListUsage); err != nil {
 		return err
 	}
 	if err := requireFlag(tasksListUsage, "project", *project); err != nil {
 		return err
 	}
-	params := queryValues(
+	params, err := parseListPage(tasksListUsage, fs, *limit, *offset)
+	if err != nil {
+		return err
+	}
+	for key, value := range queryValues(
 		"status", *status,
 		"assignee_principal_id", *assignee,
 		"parent_task_id", *parent,
-	)
+	) {
+		params[key] = value
+	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListTasks(r.ctx, *project, params)
+	res, err := cl.GetPage(r.ctx, "/v1/projects/"+url.PathEscape(*project)+"/tasks", params)
 	if err != nil {
 		return err
 	}

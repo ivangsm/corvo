@@ -242,14 +242,24 @@ func (s *Service) GetTask(ctx context.Context, actor events.Actor, orgID, projec
 // ASC. Nonblank filter fields are applied in the database query. The returned
 // slice is always non-nil.
 func (s *Service) ListTasks(ctx context.Context, actor events.Actor, orgID, projectID string, filter TaskFilter) ([]Task, error) {
+	items, _, err := s.ListTasksPage(ctx, actor, orgID, projectID, filter, 0)
+	return items, err
+}
+
+// ListTasksPage returns one ordered page of tasks and reports whether more
+// tasks exist after this page.
+func (s *Service) ListTasksPage(ctx context.Context, actor events.Actor, orgID, projectID string, filter TaskFilter, offset int) ([]Task, bool, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := s.requireStore(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if _, err := loadProject(ctx, s.s, orgID, projectID); err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
 	}
 	query := `SELECT ` + taskProjection + ` FROM task WHERE org_id = $org_id AND project_id = $project_id`
 	vars := map[string]any{"org_id": orgID, "project_id": projectID}
@@ -266,21 +276,26 @@ func (s *Service) ListTasks(ctx context.Context, actor events.Actor, orgID, proj
 		vars["parent_task_id"] = parent
 	}
 	limit := normalizeListLimit(filter.Limit)
-	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit;`
-	vars["limit"] = limit
+	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
+	vars["limit"] = limit + 1
+	vars["offset"] = offset
 	rows, err := queryRows(ctx, s.s, query, vars)
 	if err != nil {
-		return nil, fmt.Errorf("work: list tasks: %w", err)
+		return nil, false, fmt.Errorf("work: list tasks: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
 	}
 	out := make([]Task, 0, len(rows))
 	for _, row := range rows {
 		task, err := decodeTask(row)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, task)
 	}
-	return out, nil
+	return out, hasMore, nil
 }
 
 func selectTaskTx(ctx context.Context, tx *store.Tx, orgID, projectID, taskID string) (Task, bool, error) {

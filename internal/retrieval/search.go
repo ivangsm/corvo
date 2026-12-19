@@ -2,9 +2,11 @@ package retrieval
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ivangsm/corvo/internal/apperr"
 	"github.com/ivangsm/corvo/internal/events"
@@ -17,9 +19,78 @@ const (
 	rrfWeightVec      = 0.65
 	vectorKNNEF       = 100
 	maxVectorOverK    = 1024
+	maxFetchWindow    = maxVectorOverK
 	notArchivedClause = ` AND memory_id NOT IN (SELECT VALUE record::id(id) FROM memory_entry
 		WHERE org_id = $org_id AND project_id = $project_id AND archived = true)`
 )
+
+// initialFetchWindow preserves the historical pre-dedupe candidate window:
+// maxLimit (50) for limits up to 25, then limit*4 capped at maxFetchWindow
+// (1024). Subsequent windows grow geometrically only when finalize leaves
+// fewer than limit unique hits (for example with heavy chunk/mirror
+// duplication).
+func initialFetchWindow(limit int) int {
+	if limit < 1 {
+		limit = 1
+	}
+	window := maxLimit
+	if limit > maxLimit/2 {
+		window = limit * 4
+	}
+	if window > maxFetchWindow {
+		window = maxFetchWindow
+	}
+	return window
+}
+
+func nextFetchWindow(current, limit int) int {
+	if current < 1 {
+		current = 1
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if current >= maxFetchWindow {
+		return maxFetchWindow
+	}
+	next := current * 2
+	if next < limit+1 {
+		next = limit + 1
+	}
+	if next > maxFetchWindow {
+		next = maxFetchWindow
+	}
+	if next <= current {
+		next = maxFetchWindow
+	}
+	return next
+}
+
+// adaptiveHits expands the fetch window until finalize yields limit hits or
+// the fetcher reports exhausted results. fetch must return candidates in the
+// same deterministic order for a given window; exhausted reports that the
+// underlying query returned fewer rows than requested.
+func adaptiveHits(
+	limit int,
+	fetch func(window int) (hits []SearchHit, exhausted bool, err error),
+	finalize func(hits []SearchHit) []SearchHit,
+) ([]SearchHit, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	window := initialFetchWindow(limit)
+	for {
+		hits, exhausted, err := fetch(window)
+		if err != nil {
+			return nil, err
+		}
+		out := finalize(hits)
+		if len(out) >= limit || exhausted || window >= maxFetchWindow {
+			return out, nil
+		}
+		window = nextFetchWindow(window, limit)
+	}
+}
 
 func resolveMode(mode SearchMode) (SearchMode, error) {
 	if mode == "" {
@@ -97,7 +168,15 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 	}
 	switch mode {
 	case ModeLexical:
-		hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, limit)
+		hits, err := adaptiveHits(limit, func(window int) ([]SearchHit, bool, error) {
+			hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, window)
+			if err != nil {
+				return nil, false, err
+			}
+			return hits, len(hits) < window, nil
+		}, func(hits []SearchHit) []SearchHit {
+			return finalizeHits(hits, terms, limit)
+		})
 		if err != nil {
 			return SearchResult{}, err
 		}
@@ -111,7 +190,15 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 			result.Warnings = []string{warning}
 			return result, nil
 		}
-		hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, limit)
+		hits, err := adaptiveHits(limit, func(window int) ([]SearchHit, bool, error) {
+			hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, vec, terms, window)
+			if err != nil {
+				return nil, false, err
+			}
+			return hits, len(hits) < window, nil
+		}, func(hits []SearchHit) []SearchHit {
+			return finalizeHits(hits, terms, limit)
+		})
 		if err != nil {
 			return SearchResult{}, err
 		}
@@ -134,10 +221,11 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 			warning string
 			ok      bool
 		}
+		initialWindow := initialFetchWindow(limit)
 		lexCh := make(chan lexOutcome, 1)
 		embCh := make(chan embOutcome, 1)
 		go func() {
-			hits, err := s.lexicalSearch(hybCtx, orgID, projectID, workspaceID, terms, limit)
+			hits, err := s.lexicalSearch(hybCtx, orgID, projectID, workspaceID, terms, initialWindow)
 			lexCh <- lexOutcome{hits: hits, err: err}
 		}()
 		go func() {
@@ -162,17 +250,49 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 				embDone = true
 			}
 		}
+		lexFetchedWindow := initialWindow
+		lexExhausted := len(lexRes.hits) < initialWindow
+		var vectorHits []SearchHit
+		vecFetchedWindow := 0
+		vecExhausted := !embRes.ok
+		fusedHits, err := adaptiveHits(limit, func(window int) ([]SearchHit, bool, error) {
+			if !lexExhausted && window != lexFetchedWindow {
+				hits, err := s.lexicalSearch(ctx, orgID, projectID, workspaceID, terms, window)
+				if err != nil {
+					return nil, false, err
+				}
+				lexRes.hits = hits
+				lexFetchedWindow = window
+				lexExhausted = len(hits) < window
+			}
+			if embRes.ok && !vecExhausted && window != vecFetchedWindow {
+				hits, err := s.vectorSearch(ctx, orgID, projectID, workspaceID, embRes.vec, terms, window)
+				if err != nil {
+					return nil, false, err
+				}
+				vectorHits = hits
+				vecFetchedWindow = window
+				vecExhausted = len(hits) < window
+			}
+			var fused []SearchHit
+			if embRes.ok {
+				fused = fuseRRF(lexRes.hits, vectorHits, window)
+			} else {
+				fused = fuseRRF(lexRes.hits, nil, window)
+			}
+			return fused, lexExhausted && (!embRes.ok || vecExhausted), nil
+		}, func(hits []SearchHit) []SearchHit {
+			return finalizeHits(hits, terms, limit)
+		})
+		if err != nil {
+			return SearchResult{}, err
+		}
+		result.Hits = fusedHits
 		if !embRes.ok {
-			result.Hits = fuseRRF(lexRes.hits, nil, limit)
 			result.Degraded = true
 			result.Warnings = []string{embRes.warning}
 			return result, nil
 		}
-		vectorHits, verr := s.vectorSearch(ctx, orgID, projectID, workspaceID, embRes.vec, terms, limit)
-		if verr != nil {
-			return SearchResult{}, verr
-		}
-		result.Hits = fuseRRF(lexRes.hits, vectorHits, limit)
 		if missing, warning := s.missingEmbeddingStatus(ctx, orgID, projectID, workspaceID); missing {
 			result.Degraded = true
 			result.Warnings = append(result.Warnings, warning)
@@ -189,24 +309,73 @@ func (s *Service) resolveQueryEmbedding(ctx context.Context, req SearchRequest) 
 	if s.embedder == nil {
 		return nil, "vector search degraded: embedder is not configured", false
 	}
-	if s.embedder.Dimensions() != VectorDimensions {
-		return nil, fmt.Sprintf("vector search degraded: embedder dimensions %d do not match %d", s.embedder.Dimensions(), VectorDimensions), false
+	dims := s.embedder.Dimensions()
+	if dims != VectorDimensions {
+		return nil, fmt.Sprintf("vector search degraded: embedder dimensions %d do not match %d", dims, VectorDimensions), false
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Sprintf("vector search degraded: query embedding failed: %v", err), false
+	}
+	key := s.queryEmbeddingCacheKey(req.Query)
+	if vec, ok := s.embedCache.get(key, time.Now()); ok {
+		return vec, "", true
 	}
 	vecs, err := s.embedder.Embed(ctx, []string{req.Query})
 	if err != nil {
 		return nil, fmt.Sprintf("vector search degraded: query embedding failed: %v", err), false
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Sprintf("vector search degraded: query embedding failed: %v", err), false
+	}
 	if len(vecs) != 1 || !isFiniteVector(vecs[0], VectorDimensions) {
 		return nil, "vector search degraded: invalid query embedding", false
 	}
-	return vecs[0], "", true
+	vec := cloneVector(vecs[0])
+	s.embedCache.put(key, vec, time.Now())
+	return vec, "", true
+}
+
+// expandQueryTokens adds conservative Spanish singular/plural variants so
+// lexical search tolerates common morphology without requiring a stemmer. The
+// full-text analyzer lowercases and folds accents; variants are exact tokens.
+func expandQueryTokens(tokens []string) []string {
+	out := make([]string, 0, len(tokens)*3)
+	seen := make(map[string]struct{}, len(tokens)*3)
+	add := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if _, ok := seen[tok]; ok {
+			return
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	for _, token := range tokens {
+		add(token)
+		runes := len([]rune(token))
+		if runes < 4 {
+			continue
+		}
+		switch {
+		case strings.HasSuffix(token, "es") && runes > 4:
+			add(strings.TrimSuffix(token, "es"))
+		case strings.HasSuffix(token, "s") && runes > 3:
+			add(strings.TrimSuffix(token, "s"))
+		default:
+			add(token + "s")
+			add(token + "es")
+		}
+	}
+	return out
 }
 
 func buildFTSMatch(tokens []string) (string, string, map[string]any) {
-	conditions := make([]string, len(tokens))
-	scores := make([]string, len(tokens))
-	vars := make(map[string]any, len(tokens))
-	for i, token := range tokens {
+	expanded := expandQueryTokens(tokens)
+	conditions := make([]string, len(expanded))
+	scores := make([]string, len(expanded))
+	vars := make(map[string]any, len(expanded))
+	for i, token := range expanded {
 		ref := i + 1
 		name := fmt.Sprintf("term_%d", i)
 		vars[name] = token
@@ -516,6 +685,66 @@ type rrfEntry struct {
 	score   float64
 	lexRank *int
 	vecRank *int
+}
+
+// finalizeHits applies deterministic metadata navigation ranking and removes
+// duplicate chunks from the same memory, preserving the best ranked hit per
+// memory key. The RRF score is kept as computed; key-match boosts affect only
+// the final ordering.
+func finalizeHits(hits []SearchHit, terms []string, limit int) []SearchHit {
+	type rankedHit struct {
+		hit       SearchHit
+		rankScore float64
+	}
+	ranked := make([]rankedHit, len(hits))
+	for i, hit := range hits {
+		keyLower := strings.ToLower(hit.MemoryKey)
+		matches := 0
+		seenTerms := make(map[string]struct{}, len(terms))
+		for _, term := range terms {
+			if len(term) < 3 {
+				continue
+			}
+			if _, ok := seenTerms[term]; ok {
+				continue
+			}
+			seenTerms[term] = struct{}{}
+			if strings.Contains(keyLower, term) {
+				matches++
+			}
+		}
+		if matches > 3 {
+			matches = 3
+		}
+		ranked[i] = rankedHit{hit: hit, rankScore: hit.Score * (1 + 0.25*float64(matches))}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].rankScore != ranked[j].rankScore {
+			return ranked[i].rankScore > ranked[j].rankScore
+		}
+		return ranked[i].hit.ChunkID < ranked[j].hit.ChunkID
+	})
+	seenMemory := make(map[string]struct{}, len(ranked))
+	seenContent := make(map[[32]byte]string, len(ranked))
+	out := make([]SearchHit, 0, limit)
+	for _, item := range ranked {
+		if _, dup := seenMemory[item.hit.MemoryID]; dup {
+			continue
+		}
+		if text := strings.TrimSpace(item.hit.Text); text != "" {
+			digest := sha256.Sum256([]byte(text))
+			if existingKey, dup := seenContent[digest]; dup && existingKey != item.hit.MemoryKey {
+				continue
+			}
+			seenContent[digest] = item.hit.MemoryKey
+		}
+		seenMemory[item.hit.MemoryID] = struct{}{}
+		out = append(out, item.hit)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 func fuseRRF(lexicalHits, vectorHits []SearchHit, limit int) []SearchHit {

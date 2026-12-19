@@ -1,7 +1,9 @@
 package api_test
 
 import (
+	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -27,6 +29,7 @@ func TestContextBundleAPI(t *testing.T) {
 		}{
 			{"negative budget", map[string]any{"budget_tokens": -1}},
 			{"negative snippets", map[string]any{"max_memory_snippets": -1}},
+			{"invalid response format", map[string]any{"response_format": "brief"}},
 			{"unknown field", []byte(`{"query":"x","org_id":"org_injected"}`)},
 			{"malformed", []byte(`{"query":`)},
 			{"trailing", []byte(`{"query":"a"}{"query":"b"}`)},
@@ -105,8 +108,117 @@ func TestContextBundleAPI(t *testing.T) {
 		}
 		if !strings.Contains(rec.Body.String(), `"instructions":`) ||
 			!strings.Contains(rec.Body.String(), `"lessons":`) ||
-			!strings.Contains(rec.Body.String(), `"citations":`) {
+			!strings.Contains(rec.Body.String(), `"citations":`) ||
+			!strings.Contains(rec.Body.String(), `"payload_tokens_estimate":`) {
 			t.Fatalf("bundle response missing expected fields: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("compact response reduces payload and preserves budget semantics", func(t *testing.T) {
+		request := map[string]any{
+			"query":               "canary",
+			"budget_tokens":       500,
+			"max_memory_snippets": 2,
+		}
+		fullRec := env.doWithToken(http.MethodPost, base+"/context-bundle", fx.Token, request)
+		if fullRec.Code != http.StatusOK {
+			t.Fatalf("full status = %d, body=%s", fullRec.Code, fullRec.Body.String())
+		}
+		compactRec := env.doWithToken(http.MethodPost, base+"/context-bundle", fx.Token, map[string]any{
+			"query":               "canary",
+			"budget_tokens":       500,
+			"max_memory_snippets": 2,
+			"response_format":     "compact",
+		})
+		if compactRec.Code != http.StatusOK {
+			t.Fatalf("compact status = %d, body=%s", compactRec.Code, compactRec.Body.String())
+		}
+		fullRaw := fullRec.Body.Bytes()
+		compactRaw := compactRec.Body.Bytes()
+		if len(compactRaw) > len(fullRaw)*60/100 {
+			t.Fatalf("compact response = %d bytes, want <= 60%% of full %d bytes", len(compactRaw), len(fullRaw))
+		}
+		t.Logf("API context payload bytes: full=%d compact=%d reduction=%.1f%%", len(fullRaw), len(compactRaw), 100*(1-float64(len(compactRaw))/float64(len(fullRaw))))
+
+		decode := func(raw []byte) map[string]any {
+			t.Helper()
+			var doc map[string]any
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatalf("unmarshal response: %v; body=%s", err, raw)
+			}
+			return doc
+		}
+		estimateWithoutField := func(doc map[string]any) int {
+			t.Helper()
+			copied := make(map[string]any, len(doc))
+			for key, value := range doc {
+				if key != "payload_tokens_estimate" {
+					copied[key] = value
+				}
+			}
+			raw, err := json.Marshal(copied)
+			if err != nil {
+				t.Fatalf("marshal without estimate: %v", err)
+			}
+			return contextpack.EstimateTokens(string(raw))
+		}
+		fullDoc := decode(fullRaw)
+		compactDoc := decode(compactRaw)
+
+		for name, doc := range map[string]map[string]any{"full": fullDoc, "compact": compactDoc} {
+			estimate, ok := doc["payload_tokens_estimate"].(float64)
+			if !ok {
+				t.Fatalf("%s payload_tokens_estimate missing: %v", name, doc)
+			}
+			if int(estimate) != estimateWithoutField(doc) {
+				t.Fatalf("%s payload_tokens_estimate = %v, want %d", name, estimate, estimateWithoutField(doc))
+			}
+			used, ok := doc["used_tokens"].(float64)
+			if !ok || estimate <= used {
+				t.Fatalf("%s payload_tokens_estimate = %v, want > used_tokens %v", name, estimate, doc["used_tokens"])
+			}
+		}
+		for _, key := range []string{
+			"used_tokens", "budget_tokens", "omitted_instructions", "omitted_lessons",
+			"omitted_citations", "truncated", "degraded", "warnings",
+		} {
+			if got, want := compactDoc[key], fullDoc[key]; !reflect.DeepEqual(got, want) {
+				t.Errorf("compact %s = %v, want %v", key, got, want)
+			}
+		}
+		for _, key := range []string{"instructions", "lessons", "citations"} {
+			if _, ok := compactDoc[key].([]any); !ok {
+				t.Errorf("compact %s = %T, want JSON array", key, compactDoc[key])
+			}
+		}
+		compactCitation := compactDoc["citations"].([]any)[0].(map[string]any)
+		for _, key := range []string{"memory_id", "memory_key", "chunk_index", "snippet", "score"} {
+			if _, ok := compactCitation[key]; !ok {
+				t.Errorf("compact citation missing key %q: %v", key, compactCitation)
+			}
+		}
+		for _, forbidden := range []string{"chunk_id", "revision_hash", "revision_seq", "text"} {
+			if _, ok := compactCitation[forbidden]; ok {
+				t.Errorf("compact citation must omit %q: %v", forbidden, compactCitation)
+			}
+		}
+		compactInstruction := compactDoc["instructions"].([]any)[0].(map[string]any)
+		for _, key := range []string{"id", "title", "body", "priority", "status", "precedence_rank"} {
+			if _, ok := compactInstruction[key]; !ok {
+				t.Errorf("compact instruction missing key %q: %v", key, compactInstruction)
+			}
+		}
+		if _, ok := compactInstruction["org_id"]; ok {
+			t.Errorf("compact instruction must omit org_id: %v", compactInstruction)
+		}
+		compactLesson := compactDoc["lessons"].([]any)[0].(map[string]any)
+		for _, key := range []string{"id", "title", "rule", "condition", "status"} {
+			if _, ok := compactLesson[key]; !ok {
+				t.Errorf("compact lesson missing key %q: %v", key, compactLesson)
+			}
+		}
+		if _, ok := compactLesson["evidence_json"]; ok {
+			t.Errorf("compact lesson must omit evidence_json: %v", compactLesson)
 		}
 	})
 

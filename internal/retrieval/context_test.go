@@ -74,7 +74,7 @@ func TestBuildContextPackBudgetTruncationAndCitations(t *testing.T) {
 		if citation.ChunkID != hit.ChunkID || citation.MemoryID != hit.MemoryID ||
 			citation.MemoryKey != hit.MemoryKey || citation.RevisionSeq != hit.RevisionSeq ||
 			citation.RevisionHash != hit.RevisionHash || citation.ChunkIndex != hit.ChunkIndex ||
-			citation.Text != hit.Text || citation.Snippet != hit.Snippet ||
+			citation.Text != "" || citation.Snippet != hit.Snippet ||
 			math.Abs(citation.Score-hit.Score) > 1e-12 {
 			t.Fatalf("citation[%d] = %+v, want hit %+v", i, citation, hit)
 		}

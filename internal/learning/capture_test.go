@@ -22,7 +22,7 @@ func TestCaptureRedactionDedupeAndList(t *testing.T) {
 		"password=hunter2\n" +
 		"api_key=apikeysecret99\n" +
 		"aws AKIAIOSFODNN7EXAMPLE\n" +
-		"token corvo_corvotoken12345678"
+		"token corvo_corvotoken1234567890abcdef1234567890"
 	metadata := map[string]any{
 		"api_key": "metaapikey123",
 		"nested":  map[string]any{"token": "metatoken123", "safe": "plain value"},
@@ -32,7 +32,7 @@ func TestCaptureRedactionDedupeAndList(t *testing.T) {
 	}
 	secrets := []string{
 		"top secret plan", "second line", "sk-proj-abc123XYZ", "eyJtokenvalue123",
-		"hunter2", "apikeysecret99", "AKIAIOSFODNN7EXAMPLE", "corvo_corvotoken12345678",
+		"hunter2", "apikeysecret99", "AKIAIOSFODNN7EXAMPLE", "corvo_corvotoken1234567890abcdef1234567890",
 		"sk-summary12345", "hidden summary", "metaapikey123", "metatoken123",
 		"listbearer123", "listpass123",
 	}
@@ -461,5 +461,19 @@ func TestCaptureConcurrentDedupeRace(t *testing.T) {
 	}
 	if err := events.VerifyChain(f.ctx, f.s, "project:"+f.projectID); err != nil {
 		t.Fatalf("VerifyChain: %v", err)
+	}
+}
+
+func TestRecordCaptureRejectsMalformedKind(t *testing.T) {
+	f := newFixture(t)
+	ctx := testContext(t)
+	for _, kind := range []string{"Finding", "two words", "bad/slash", "-leading"} {
+		_, err := f.svc.RecordCapture(ctx, f.human, metaFor("capkind"), RecordCaptureInput{
+			OrgID: f.orgID, ProjectID: f.projectID, Source: "manual", Kind: kind,
+			Summary: "s", Content: "c",
+		})
+		if !apperr.IsCode(err, apperr.CodeInvalidArgument) {
+			t.Fatalf("kind %q error = %v, want invalid_argument", kind, err)
+		}
 	}
 }

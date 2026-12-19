@@ -14,6 +14,7 @@ package contextpack
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -30,9 +31,9 @@ const (
 	// DefaultTotalTokens is the token budget applied when Budget.TotalTokens is
 	// zero.
 	DefaultTotalTokens = 1000
-	// DefaultMaxMemorySnippets is the snippet cap applied when
-	// Budget.MaxMemorySnippets is zero.
-	DefaultMaxMemorySnippets = 10
+	// DefaultTokensPerSnippet scales the automatic snippet cap with the
+	// remaining token budget when Budget.MaxMemorySnippets is zero.
+	DefaultTokensPerSnippet = 50
 
 	// tokenCharsApprox is the number of runes approximated per token.
 	tokenCharsApprox = 4
@@ -72,11 +73,44 @@ type Budget struct {
 	MaxMemorySnippets int
 }
 
+// ResponseFormat selects the wire representation of a context bundle response.
+// The empty value defaults to ResponseFormatFull for backward compatibility.
+type ResponseFormat string
+
+const (
+	// ResponseFormatFull returns the full instruction, lesson, and citation
+	// records with all metadata.
+	ResponseFormatFull ResponseFormat = "full"
+	// ResponseFormatCompact returns a reduced representation that keeps the
+	// budget and accounting fields plus the useful LLM content without
+	// redundant metadata.
+	ResponseFormatCompact ResponseFormat = "compact"
+)
+
+// ParseResponseFormat validates a response_format value. An empty string
+// selects ResponseFormatFull. Any other value than "full" or "compact" returns
+// apperr.Invalid.
+func ParseResponseFormat(value string) (ResponseFormat, error) {
+	switch ResponseFormat(value) {
+	case "", ResponseFormatFull:
+		return ResponseFormatFull, nil
+	case ResponseFormatCompact:
+		return ResponseFormatCompact, nil
+	default:
+		return "", apperr.Invalid("response_format must be one of full or compact")
+	}
+}
+
 // Bundle is the composed context envelope. Instructions, Lessons, and
 // Citations are always non-nil. Omitted counts report items excluded by the
 // token budget, Truncated is true when anything was omitted or the retrieval
 // pack reported truncation, and Degraded is true when the retrieval pack was
 // degraded or a needed dependency was not configured.
+//
+// PayloadTokensEstimate approximates the tokens of the serialized full JSON
+// response using EstimateTokens (~4 runes per token). It is computed from the
+// JSON encoding of the response without the payload_tokens_estimate field, so
+// it reflects the real payload overhead beyond UsedTokens.
 type Bundle struct {
 	Instructions        []instructions.EffectiveInstruction `json:"instructions"`
 	Lessons             []learning.Lesson                   `json:"lessons"`
@@ -86,9 +120,108 @@ type Bundle struct {
 	OmittedInstructions int                                 `json:"omitted_instructions"`
 	OmittedLessons      int                                 `json:"omitted_lessons"`
 	OmittedCitations    int                                 `json:"omitted_citations"`
-	Truncated           bool                                `json:"truncated"`
-	Degraded            bool                                `json:"degraded"`
-	Warnings            []string                            `json:"warnings,omitempty"`
+	// OmittedCitationsByBudget and OmittedCitationsBySnippetLimit split the
+	// omitted citation count by the limiting factor.
+	OmittedCitationsByBudget       int      `json:"omitted_citations_by_budget,omitempty"`
+	OmittedCitationsBySnippetLimit int      `json:"omitted_citations_by_snippet_limit,omitempty"`
+	Truncated                      bool     `json:"truncated"`
+	Degraded                       bool     `json:"degraded"`
+	Warnings                       []string `json:"warnings,omitempty"`
+	PayloadTokensEstimate          int      `json:"payload_tokens_estimate"`
+}
+
+// CompactInstruction is the compact wire form of an effective instruction. It
+// keeps the actionable content and precedence metadata (id, title, body,
+// priority, status, precedence_rank) and drops audit and scope metadata.
+type CompactInstruction struct {
+	ID             string                `json:"id"`
+	Title          string                `json:"title"`
+	Body           string                `json:"body"`
+	Priority       instructions.Priority `json:"priority"`
+	Status         string                `json:"status"`
+	PrecedenceRank int                   `json:"precedence_rank"`
+}
+
+// CompactLesson is the compact wire form of an active lesson. It keeps the
+// actionable content (id, title, rule, condition, status) and drops audit and
+// scope metadata.
+type CompactLesson struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Rule      string `json:"rule"`
+	Condition string `json:"condition"`
+	Status    string `json:"status"`
+}
+
+// CompactCitation is the compact wire form of a memory citation. It keeps only
+// the fields needed to identify and consume the cited snippet: memory_id,
+// memory_key, chunk_index, snippet, and score. chunk_id, revision_seq,
+// revision_hash, and text are omitted.
+type CompactCitation struct {
+	MemoryID   string  `json:"memory_id"`
+	MemoryKey  string  `json:"memory_key"`
+	ChunkIndex int     `json:"chunk_index"`
+	Snippet    string  `json:"snippet"`
+	Score      float64 `json:"score"`
+}
+
+// CompactBundle is the compact wire representation of a context bundle. It
+// preserves the exact budget and accounting semantics of Bundle (used_tokens,
+// budget_tokens, omitted_* counters, truncated, degraded, warnings) while
+// reducing instructions, lessons, and citations to their useful content.
+// PayloadTokensEstimate approximates the tokens of the serialized compact JSON
+// using EstimateTokens, excluding the payload_tokens_estimate field itself.
+type CompactBundle struct {
+	Instructions                   []CompactInstruction `json:"instructions"`
+	Lessons                        []CompactLesson      `json:"lessons"`
+	Citations                      []CompactCitation    `json:"citations"`
+	UsedTokens                     int                  `json:"used_tokens"`
+	BudgetTokens                   int                  `json:"budget_tokens"`
+	OmittedInstructions            int                  `json:"omitted_instructions"`
+	OmittedLessons                 int                  `json:"omitted_lessons"`
+	OmittedCitations               int                  `json:"omitted_citations"`
+	OmittedCitationsByBudget       int                  `json:"omitted_citations_by_budget,omitempty"`
+	OmittedCitationsBySnippetLimit int                  `json:"omitted_citations_by_snippet_limit,omitempty"`
+	Truncated                      bool                 `json:"truncated"`
+	Degraded                       bool                 `json:"degraded"`
+	Warnings                       []string             `json:"warnings,omitempty"`
+	PayloadTokensEstimate          int                  `json:"payload_tokens_estimate"`
+}
+
+// bundlePayload mirrors Bundle without PayloadTokensEstimate so the estimate
+// is computed from the serialized response excluding its own field.
+type bundlePayload struct {
+	Instructions                   []instructions.EffectiveInstruction `json:"instructions"`
+	Lessons                        []learning.Lesson                   `json:"lessons"`
+	Citations                      []retrieval.Citation                `json:"citations"`
+	UsedTokens                     int                                 `json:"used_tokens"`
+	BudgetTokens                   int                                 `json:"budget_tokens"`
+	OmittedInstructions            int                                 `json:"omitted_instructions"`
+	OmittedLessons                 int                                 `json:"omitted_lessons"`
+	OmittedCitations               int                                 `json:"omitted_citations"`
+	OmittedCitationsByBudget       int                                 `json:"omitted_citations_by_budget,omitempty"`
+	OmittedCitationsBySnippetLimit int                                 `json:"omitted_citations_by_snippet_limit,omitempty"`
+	Truncated                      bool                                `json:"truncated"`
+	Degraded                       bool                                `json:"degraded"`
+	Warnings                       []string                            `json:"warnings,omitempty"`
+}
+
+// compactBundlePayload mirrors CompactBundle without PayloadTokensEstimate so
+// the estimate is computed from the serialized response excluding its own field.
+type compactBundlePayload struct {
+	Instructions                   []CompactInstruction `json:"instructions"`
+	Lessons                        []CompactLesson      `json:"lessons"`
+	Citations                      []CompactCitation    `json:"citations"`
+	UsedTokens                     int                  `json:"used_tokens"`
+	BudgetTokens                   int                  `json:"budget_tokens"`
+	OmittedInstructions            int                  `json:"omitted_instructions"`
+	OmittedLessons                 int                  `json:"omitted_lessons"`
+	OmittedCitations               int                  `json:"omitted_citations"`
+	OmittedCitationsByBudget       int                  `json:"omitted_citations_by_budget,omitempty"`
+	OmittedCitationsBySnippetLimit int                  `json:"omitted_citations_by_snippet_limit,omitempty"`
+	Truncated                      bool                 `json:"truncated"`
+	Degraded                       bool                 `json:"degraded"`
+	Warnings                       []string             `json:"warnings,omitempty"`
 }
 
 // Service composes budgeted context bundles from its injected dependencies.
@@ -120,6 +253,117 @@ func EstimateTokens(text string) int {
 		return 0
 	}
 	return (n + tokenCharsApprox - 1) / tokenCharsApprox
+}
+
+func finalizeBundle(bundle Bundle) (Bundle, error) {
+	payload := bundlePayload{
+		Instructions:                   bundle.Instructions,
+		Lessons:                        bundle.Lessons,
+		Citations:                      bundle.Citations,
+		UsedTokens:                     bundle.UsedTokens,
+		BudgetTokens:                   bundle.BudgetTokens,
+		OmittedInstructions:            bundle.OmittedInstructions,
+		OmittedLessons:                 bundle.OmittedLessons,
+		OmittedCitations:               bundle.OmittedCitations,
+		OmittedCitationsByBudget:       bundle.OmittedCitationsByBudget,
+		OmittedCitationsBySnippetLimit: bundle.OmittedCitationsBySnippetLimit,
+		Truncated:                      bundle.Truncated,
+		Degraded:                       bundle.Degraded,
+		Warnings:                       bundle.Warnings,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return Bundle{}, apperr.Internal("contextpack: failed to estimate payload tokens")
+	}
+	bundle.PayloadTokensEstimate = EstimateTokens(string(raw))
+	return bundle, nil
+}
+
+// Compact converts a full Bundle into its compact wire representation. It
+// preserves all budget and accounting fields exactly and reduces instructions,
+// lessons, and citations to their useful content, dropping redundant citation
+// metadata (chunk_id, revision_seq, revision_hash, text) and audit metadata.
+// The returned CompactBundle carries its own PayloadTokensEstimate computed
+// from the serialized compact payload without the estimate field.
+func Compact(bundle Bundle) (CompactBundle, error) {
+	compact := CompactBundle{
+		Instructions:                   make([]CompactInstruction, 0, len(bundle.Instructions)),
+		Lessons:                        make([]CompactLesson, 0, len(bundle.Lessons)),
+		Citations:                      make([]CompactCitation, 0, len(bundle.Citations)),
+		UsedTokens:                     bundle.UsedTokens,
+		BudgetTokens:                   bundle.BudgetTokens,
+		OmittedInstructions:            bundle.OmittedInstructions,
+		OmittedLessons:                 bundle.OmittedLessons,
+		OmittedCitations:               bundle.OmittedCitations,
+		OmittedCitationsByBudget:       bundle.OmittedCitationsByBudget,
+		OmittedCitationsBySnippetLimit: bundle.OmittedCitationsBySnippetLimit,
+		Truncated:                      bundle.Truncated,
+		Degraded:                       bundle.Degraded,
+		Warnings:                       bundle.Warnings,
+	}
+	for _, item := range bundle.Instructions {
+		compact.Instructions = append(compact.Instructions, CompactInstruction{
+			ID:             item.Instruction.ID,
+			Title:          item.Instruction.Title,
+			Body:           item.Instruction.Body,
+			Priority:       item.Instruction.Priority,
+			Status:         item.Instruction.Status,
+			PrecedenceRank: item.PrecedenceRank,
+		})
+	}
+	for _, item := range bundle.Lessons {
+		compact.Lessons = append(compact.Lessons, CompactLesson{
+			ID:        item.ID,
+			Title:     item.Title,
+			Rule:      item.Rule,
+			Condition: item.Condition,
+			Status:    item.Status,
+		})
+	}
+	for _, item := range bundle.Citations {
+		compact.Citations = append(compact.Citations, CompactCitation{
+			MemoryID:   item.MemoryID,
+			MemoryKey:  item.MemoryKey,
+			ChunkIndex: item.ChunkIndex,
+			Snippet:    item.Snippet,
+			Score:      item.Score,
+		})
+	}
+	payload := compactBundlePayload{
+		Instructions:                   compact.Instructions,
+		Lessons:                        compact.Lessons,
+		Citations:                      compact.Citations,
+		UsedTokens:                     compact.UsedTokens,
+		BudgetTokens:                   compact.BudgetTokens,
+		OmittedInstructions:            compact.OmittedInstructions,
+		OmittedLessons:                 compact.OmittedLessons,
+		OmittedCitations:               compact.OmittedCitations,
+		OmittedCitationsByBudget:       compact.OmittedCitationsByBudget,
+		OmittedCitationsBySnippetLimit: compact.OmittedCitationsBySnippetLimit,
+		Truncated:                      compact.Truncated,
+		Degraded:                       compact.Degraded,
+		Warnings:                       compact.Warnings,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return CompactBundle{}, apperr.Internal("contextpack: failed to estimate compact payload tokens")
+	}
+	compact.PayloadTokensEstimate = EstimateTokens(string(raw))
+	return compact, nil
+}
+
+// Render returns the context bundle response for the requested format. Full
+// returns Bundle (with PayloadTokensEstimate finalized); compact returns
+// CompactBundle. Invalid formats return apperr.Invalid.
+func Render(bundle Bundle, format ResponseFormat) (any, error) {
+	switch format {
+	case "", ResponseFormatFull:
+		return finalizeBundle(bundle)
+	case ResponseFormatCompact:
+		return Compact(bundle)
+	default:
+		return nil, apperr.Invalid("response_format must be one of full or compact")
+	}
 }
 
 // Build composes a context bundle for the requested scope and query.
@@ -184,9 +428,6 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 		totalTokens = DefaultTotalTokens
 	}
 	maxSnippets := budget.MaxMemorySnippets
-	if maxSnippets == 0 {
-		maxSnippets = DefaultMaxMemorySnippets
-	}
 
 	bundle := Bundle{
 		Instructions: make([]instructions.EffectiveInstruction, 0),
@@ -293,19 +534,28 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 		bundle.Truncated = bundle.OmittedInstructions > 0 ||
 			bundle.OmittedLessons > 0 ||
 			bundle.OmittedCitations > 0
-		return bundle, nil
+		return finalizeBundle(bundle)
 	}
 	if s.retriever == nil {
 		bundle.Warnings = append(bundle.Warnings, "contextpack: retriever dependency is not configured; memory retrieval skipped")
 		bundle.Degraded = true
-		return bundle, nil
+		return finalizeBundle(bundle)
 	}
 
 	remaining := totalTokens - bundle.UsedTokens
 	if remaining <= 0 {
 		bundle.Warnings = append(bundle.Warnings, "contextpack: no token budget remaining for memory retrieval; memory retrieval skipped")
 		bundle.Truncated = true
-		return bundle, nil
+		return finalizeBundle(bundle)
+	}
+	if maxSnippets == 0 {
+		maxSnippets = remaining / DefaultTokensPerSnippet
+		if maxSnippets < 1 {
+			maxSnippets = 1
+		}
+		if maxSnippets > retrievalMaxLimit {
+			maxSnippets = retrievalMaxLimit
+		}
 	}
 	limit := max(minRetrievalLimit, maxSnippets*2)
 	if limit > retrievalMaxLimit {
@@ -332,11 +582,13 @@ func (s *Service) Build(ctx context.Context, actor events.Actor, orgID, workspac
 	bundle.Citations = append(bundle.Citations, pack.Citations...)
 	bundle.UsedTokens += pack.UsedTokens
 	bundle.OmittedCitations += pack.Omitted
+	bundle.OmittedCitationsByBudget += pack.OmittedByBudget
+	bundle.OmittedCitationsBySnippetLimit += pack.OmittedBySnippetLimit
 	bundle.Warnings = append(bundle.Warnings, pack.Warnings...)
 	bundle.Degraded = bundle.Degraded || pack.Degraded
 	bundle.Truncated = bundle.OmittedInstructions > 0 ||
 		bundle.OmittedLessons > 0 ||
 		bundle.OmittedCitations > 0 ||
 		pack.Truncated
-	return bundle, nil
+	return finalizeBundle(bundle)
 }

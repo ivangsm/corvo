@@ -66,16 +66,20 @@ type LinkInput struct {
 
 // StoreInput describes a create, OCC update, or forced overwrite of a memory key.
 type StoreInput struct {
-	OrgID              string      `json:"org_id"`
-	WorkspaceID        string      `json:"workspace_id"`
-	ProjectID          string      `json:"project_id"`
-	Key                string      `json:"key"`
-	Content            string      `json:"content"`
-	Digest             string      `json:"digest"`
-	Rationale          string      `json:"rationale"`
-	AuthorPrincipalID  string      `json:"author_principal_id"`
-	AuthorKind         string      `json:"author_kind"`
-	Forced             bool        `json:"forced"`
+	OrgID             string `json:"org_id"`
+	WorkspaceID       string `json:"workspace_id"`
+	ProjectID         string `json:"project_id"`
+	Key               string `json:"key"`
+	Content           string `json:"content"`
+	Digest            string `json:"digest"`
+	Rationale         string `json:"rationale"`
+	AuthorPrincipalID string `json:"author_principal_id"`
+	AuthorKind        string `json:"author_kind"`
+	Forced            bool   `json:"forced"`
+	// SkipRedaction stores content, rationale, and link evidence verbatim for
+	// trusted documentation ingestion. It is opt-in and never silently bypasses
+	// redaction for normal writes.
+	SkipRedaction      bool        `json:"skip_redaction,omitempty"`
 	ExpectedParentHash *string     `json:"expected_parent_hash,omitempty"`
 	Links              []LinkInput `json:"links,omitempty"`
 }
@@ -87,6 +91,9 @@ type StoreResult struct {
 	Revision Revision `json:"revision"`
 	Created  bool     `json:"created"`
 	Links    []Edge   `json:"links"`
+	// Redacted reports whether secret redaction changed content, rationale, or
+	// link evidence during this write.
+	Redacted bool `json:"redacted"`
 }
 
 // Anchor identifies a graph node within a project.

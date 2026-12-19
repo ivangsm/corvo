@@ -30,6 +30,7 @@ type createProjectRequest struct {
 
 type listProjectsResponse struct {
 	Projects []identity.Project `json:"projects"`
+	ListPage
 }
 
 type createPrincipalRequest struct {
@@ -189,7 +190,7 @@ func (s *server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, apperr.Unauthenticated("missing authenticated principal"))
 		return
 	}
-	query, err := parseListQuery(r, "workspace_id", "limit")
+	query, err := parseListQuery(r, "workspace_id", "limit", "offset")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -199,8 +200,13 @@ func (s *server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, err)
 		return
 	}
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
 	workspaceID := strings.TrimSpace(query["workspace_id"])
-	projects, err := s.identity.ListProjects(r.Context(), ac.actor, ac.actor.OrgID, workspaceID, limit)
+	projects, hasMore, err := s.identity.ListProjectsPage(r.Context(), ac.actor, ac.actor.OrgID, workspaceID, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -208,7 +214,7 @@ func (s *server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	if projects == nil {
 		projects = []identity.Project{}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, listProjectsResponse{Projects: projects})
+	httpapi.WriteJSON(w, http.StatusOK, listProjectsResponse{Projects: projects, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleCreatePrincipal(w http.ResponseWriter, r *http.Request) {

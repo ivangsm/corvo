@@ -4,11 +4,13 @@ import (
 	"flag"
 	"net/url"
 	"strings"
+
+	"github.com/ivangsm/corvo/internal/contextpack"
 )
 
 const (
 	contextBundleUsage = `Usage: corvo context-bundle --project ID [--query TEXT] [--budget-tokens N]
-       [--max-memory-snippets N]
+       [--max-memory-snippets N] [--response-format full|compact]
 `
 	auditUsage = `Usage: corvo audit <list|verify> [flags]
 
@@ -63,6 +65,7 @@ func (r *runner) cmdContextBundle(args []string) error {
 	queryText := fs.String("query", "", "search query")
 	budgetTokens := fs.Int("budget-tokens", 0, "token budget")
 	maxMemorySnippets := fs.Int("max-memory-snippets", 0, "maximum memory snippets")
+	responseFormat := fs.String("response-format", "", "response format: full or compact")
 	if err := parseFlags(fs, args, contextBundleUsage); err != nil {
 		return err
 	}
@@ -84,6 +87,13 @@ func (r *runner) cmdContextBundle(args []string) error {
 			return usagef(contextBundleUsage, "--max-memory-snippets must not be negative")
 		}
 		body["max_memory_snippets"] = *maxMemorySnippets
+	}
+	if wasSet(fs, "response-format") {
+		format := contextpack.ResponseFormat(*responseFormat)
+		if format != contextpack.ResponseFormatFull && format != contextpack.ResponseFormatCompact {
+			return usagef(contextBundleUsage, "--response-format must be one of full or compact")
+		}
+		body["response_format"] = string(format)
 	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {

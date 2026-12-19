@@ -36,7 +36,7 @@ Subcommands:
 `
 	conflictsResolveUsage = `Usage: corvo conflicts resolve --id ID --state STATE --reason TEXT
 `
-	conflictsListUsage = `Usage: corvo conflicts list [--project ID]
+	conflictsListUsage = `Usage: corvo conflicts list [--project ID] [--limit N] [--offset N]
 `
 	confirmationsUsage = `Usage: corvo confirmations <request|decide|review|queue|pending> [flags]
 
@@ -45,8 +45,8 @@ Subcommands:
           --execution-mode MODE [--mode-source S] [--workspace ID] [--project ID] [--expires-at RFC3339]
   decide --id ID --approve[=true|false] --reason R
   review --id ID --notes N
-  queue [--project ID]
-  pending [--project ID] [--limit N]
+  queue [--project ID] [--limit N] [--offset N]
+  pending [--project ID] [--limit N] [--offset N]
 `
 	confirmationsRequestUsage = `Usage: corvo confirmations request --action-type T --action-digest D --target-type T --target-id ID
        --target-version V --execution-mode MODE [--mode-source S] [--workspace ID] [--project ID] [--expires-at RFC3339]
@@ -55,9 +55,9 @@ Subcommands:
 `
 	confirmationsReviewUsage = `Usage: corvo confirmations review --id ID --notes N
 `
-	confirmationsQueueUsage = `Usage: corvo confirmations queue [--project ID]
+	confirmationsQueueUsage = `Usage: corvo confirmations queue [--project ID] [--limit N] [--offset N]
 `
-	confirmationsPendingUsage = `Usage: corvo confirmations pending [--project ID] [--limit N]
+	confirmationsPendingUsage = `Usage: corvo confirmations pending [--project ID] [--limit N] [--offset N]
 `
 )
 
@@ -363,15 +363,23 @@ func (r *runner) cmdConflictsResolve(args []string) error {
 func (r *runner) cmdConflictsList(args []string) error {
 	fs := flag.NewFlagSet("conflicts list", flag.ContinueOnError)
 	project := fs.String("project", "", "project ID filter")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, conflictsListUsage); err != nil {
 		return err
 	}
-	params := queryValues("project_id", *project)
+	params, err := parseListPage(conflictsListUsage, fs, *limit, *offset)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*project) != "" {
+		params.Set("project_id", *project)
+	}
 	cl, err := r.newAPIClient(true)
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListPendingConflicts(r.ctx, params)
+	res, err := cl.GetPage(r.ctx, "/v1/conflicts", params)
 	if err != nil {
 		return err
 	}
@@ -525,29 +533,12 @@ func (r *runner) cmdConfirmationsReview(args []string) error {
 func (r *runner) cmdConfirmationsQueue(args []string) error {
 	fs := flag.NewFlagSet("confirmations queue", flag.ContinueOnError)
 	project := fs.String("project", "", "project ID filter")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
 	if err := parseFlags(fs, args, confirmationsQueueUsage); err != nil {
 		return err
 	}
-	params := queryValues("project_id", *project)
-	cl, err := r.newAPIClient(true)
-	if err != nil {
-		return err
-	}
-	res, err := cl.ListReviewQueue(r.ctx, params)
-	if err != nil {
-		return err
-	}
-	return r.writeJSON(res)
-}
-
-func (r *runner) cmdConfirmationsPending(args []string) error {
-	fs := flag.NewFlagSet("confirmations pending", flag.ContinueOnError)
-	project := fs.String("project", "", "project ID filter")
-	limit := fs.Int("limit", 0, "page limit (1-200)")
-	if err := parseFlags(fs, args, confirmationsPendingUsage); err != nil {
-		return err
-	}
-	params, err := parseListLimit(confirmationsPendingUsage, fs, *limit)
+	params, err := parseListPage(confirmationsQueueUsage, fs, *limit, *offset)
 	if err != nil {
 		return err
 	}
@@ -558,7 +549,33 @@ func (r *runner) cmdConfirmationsPending(args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.ListPendingConfirmations(r.ctx, params)
+	res, err := cl.GetPage(r.ctx, "/v1/confirmations/review-queue", params)
+	if err != nil {
+		return err
+	}
+	return r.writeJSON(res)
+}
+
+func (r *runner) cmdConfirmationsPending(args []string) error {
+	fs := flag.NewFlagSet("confirmations pending", flag.ContinueOnError)
+	project := fs.String("project", "", "project ID filter")
+	limit := fs.Int("limit", 0, "page limit (1-200)")
+	offset := fs.Int("offset", 0, "page offset")
+	if err := parseFlags(fs, args, confirmationsPendingUsage); err != nil {
+		return err
+	}
+	params, err := parseListPage(confirmationsPendingUsage, fs, *limit, *offset)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*project) != "" {
+		params.Set("project_id", *project)
+	}
+	cl, err := r.newAPIClient(true)
+	if err != nil {
+		return err
+	}
+	res, err := cl.GetPage(r.ctx, "/v1/confirmations/pending", params)
 	if err != nil {
 		return err
 	}
