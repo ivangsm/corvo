@@ -91,3 +91,34 @@ func TestRemoteSurrealAndEmbeddingEndpointsRequireTLS(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoteSurrealPlaintextRequiresExplicitOptIn(t *testing.T) {
+	env := validEnv()
+	env[EnvSurrealURL] = "ws://surrealdb:8000"
+	if _, err := Load(envMap(env)); err == nil {
+		t.Fatal("Load accepted non-loopback ws:// without explicit opt-in")
+	}
+
+	env[EnvSurrealAllowInsecureWS] = "true"
+	cfg, err := Load(envMap(env))
+	if err != nil {
+		t.Fatalf("Load with explicit opt-in: %v", err)
+	}
+	if !cfg.SurrealAllowInsecureWS {
+		t.Fatal("SurrealAllowInsecureWS = false, want true")
+	}
+
+	for _, raw := range []string{"yes", "1", "on", "tru"} {
+		env := validEnv()
+		env[EnvSurrealURL] = "ws://surrealdb:8000"
+		env[EnvSurrealAllowInsecureWS] = raw
+		_, err := Load(envMap(env))
+		if err == nil {
+			t.Errorf("%s=%q: expected error", EnvSurrealAllowInsecureWS, raw)
+			continue
+		}
+		if !strings.Contains(err.Error(), EnvSurrealAllowInsecureWS) {
+			t.Errorf("%s=%q: error %q does not mention %s", EnvSurrealAllowInsecureWS, raw, err, EnvSurrealAllowInsecureWS)
+		}
+	}
+}

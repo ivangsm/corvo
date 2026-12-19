@@ -14,16 +14,17 @@ import (
 )
 
 const (
-	EnvListenAddr       = "CORVO_LISTEN_ADDR"
-	EnvSurrealURL       = "CORVO_SURREAL_URL"
-	EnvSurrealUsername  = "CORVO_SURREAL_USERNAME"
-	EnvSurrealPassword  = "CORVO_SURREAL_PASSWORD"
-	EnvSurrealNamespace = "CORVO_SURREAL_NAMESPACE"
-	EnvSurrealDatabase  = "CORVO_SURREAL_DATABASE"
-	EnvPoolSize         = "CORVO_POOL_SIZE"
-	EnvBootstrapToken   = "CORVO_BOOTSTRAP_TOKEN"
-	EnvRateLimitRPS     = "CORVO_RATE_LIMIT_RPS"
-	EnvRateLimitBurst   = "CORVO_RATE_LIMIT_BURST"
+	EnvListenAddr             = "CORVO_LISTEN_ADDR"
+	EnvSurrealURL             = "CORVO_SURREAL_URL"
+	EnvSurrealUsername        = "CORVO_SURREAL_USERNAME"
+	EnvSurrealPassword        = "CORVO_SURREAL_PASSWORD"
+	EnvSurrealAllowInsecureWS = "CORVO_SURREAL_ALLOW_INSECURE_WS"
+	EnvSurrealNamespace       = "CORVO_SURREAL_NAMESPACE"
+	EnvSurrealDatabase        = "CORVO_SURREAL_DATABASE"
+	EnvPoolSize               = "CORVO_POOL_SIZE"
+	EnvBootstrapToken         = "CORVO_BOOTSTRAP_TOKEN"
+	EnvRateLimitRPS           = "CORVO_RATE_LIMIT_RPS"
+	EnvRateLimitBurst         = "CORVO_RATE_LIMIT_BURST"
 
 	EnvEmbeddingProvider = "CORVO_EMBEDDING_PROVIDER"
 	EnvEmbeddingBaseURL  = "CORVO_EMBEDDING_BASE_URL"
@@ -59,20 +60,21 @@ const (
 
 // Config holds the server's runtime configuration.
 type Config struct {
-	ListenAddr        string
-	SurrealURL        string
-	SurrealUsername   string
-	SurrealPassword   string
-	SurrealNamespace  string
-	SurrealDatabase   string
-	PoolSize          int
-	BootstrapToken    string
-	RateLimitRPS      float64
-	RateLimitBurst    int
-	EmbeddingProvider string
-	EmbeddingBaseURL  string
-	EmbeddingModel    string
-	EmbeddingAPIKey   string
+	ListenAddr             string
+	SurrealURL             string
+	SurrealUsername        string
+	SurrealPassword        string
+	SurrealAllowInsecureWS bool
+	SurrealNamespace       string
+	SurrealDatabase        string
+	PoolSize               int
+	BootstrapToken         string
+	RateLimitRPS           float64
+	RateLimitBurst         int
+	EmbeddingProvider      string
+	EmbeddingBaseURL       string
+	EmbeddingModel         string
+	EmbeddingAPIKey        string
 
 	// BackupDir is the destination directory for automated backups. Empty
 	// disables backups and corvod logs that fact explicitly at startup.
@@ -115,12 +117,18 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.ListenAddr = trimmed
 	}
 
+	allowInsecureWS, err := optionalBool(getenv, EnvSurrealAllowInsecureWS)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SurrealAllowInsecureWS = allowInsecureWS
+
 	if raw := getenv(EnvSurrealURL); raw != "" {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			return Config{}, fmt.Errorf("config: %s is required", EnvSurrealURL)
 		}
-		if err := validateSurrealURL(trimmed); err != nil {
+		if err := validateSurrealURL(trimmed, allowInsecureWS); err != nil {
 			return Config{}, err
 		}
 		cfg.SurrealURL = trimmed
@@ -362,7 +370,22 @@ func isDegenerateToken(value string) bool {
 	return true
 }
 
-func validateSurrealURL(raw string) error {
+func optionalBool(getenv func(string) string, envName string) (bool, error) {
+	raw := strings.TrimSpace(getenv(envName))
+	if raw == "" {
+		return false, nil
+	}
+	switch strings.ToLower(raw) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("config: %s must be true or false", envName)
+	}
+}
+
+func validateSurrealURL(raw string, allowInsecureWS bool) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("config: %s must be a valid ws:// or wss:// URL", EnvSurrealURL)
@@ -374,8 +397,8 @@ func validateSurrealURL(raw string) error {
 	if u.Host == "" {
 		return fmt.Errorf("config: %s must include a host", EnvSurrealURL)
 	}
-	if scheme == "ws" && !isLoopbackHost(u.Hostname()) {
-		return fmt.Errorf("config: %s must use wss for non-loopback hosts", EnvSurrealURL)
+	if scheme == "ws" && !isLoopbackHost(u.Hostname()) && !allowInsecureWS {
+		return fmt.Errorf("config: %s must use wss for non-loopback hosts (or set %s=true for a trusted internal network)", EnvSurrealURL, EnvSurrealAllowInsecureWS)
 	}
 	return nil
 }

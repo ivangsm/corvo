@@ -32,7 +32,7 @@ Requirements: Docker and Docker Compose.
 export CORVO_SURREAL_PASSWORD="$(openssl rand -hex 24)"
 export CORVO_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
 
-docker compose up -d --build
+docker compose up -d
 curl -sf http://127.0.0.1:8080/healthz
 curl -sf http://127.0.0.1:8080/readyz
 ```
@@ -110,6 +110,7 @@ All variables are read at startup. Missing secrets fail fast, and secrets are ne
 | `CORVO_SURREAL_URL` | Yes | — | SurrealDB `ws://` or `wss://` URL; `ws://` is accepted only for loopback hosts (non-loopback requires `wss://`). |
 | `CORVO_SURREAL_USERNAME` | Yes | — | SurrealDB username. |
 | `CORVO_SURREAL_PASSWORD` | Yes | — | SurrealDB password. |
+| `CORVO_SURREAL_ALLOW_INSECURE_WS` | No | `false` | Explicit opt-in for non-loopback `ws://` on a trusted internal network (the bundled Compose network sets `true`). Accepts `true` or `false`. |
 | `CORVO_SURREAL_NAMESPACE` | No | `corvo` | SurrealDB namespace. |
 | `CORVO_SURREAL_DATABASE` | No | `corvo` | SurrealDB database. |
 | `CORVO_POOL_SIZE` | No | `8` | Connection pool size (1–64). |
