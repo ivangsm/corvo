@@ -27,10 +27,7 @@ services:
       retries: 5
 
   corvod:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: corvo:local
+    image: "${CORVO_IMAGE:-ghcr.io/ivangsm/corvo:0.1.1}"
     init: true
     restart: unless-stopped
     stop_grace_period: 15s
@@ -39,9 +36,8 @@ services:
         condition: service_healthy
     environment:
       CORVO_LISTEN_ADDR: "0.0.0.0:8080"
-      # Internal bridge network; surrealdb is only reachable on the compose network.
-      # Use wss://surrealdb:8000 if TLS is terminated inside the compose network.
       CORVO_SURREAL_URL: "ws://surrealdb:8000"
+      CORVO_SURREAL_ALLOW_INSECURE_WS: "true"
       CORVO_SURREAL_USERNAME: "root"
       CORVO_SURREAL_PASSWORD: "${CORVO_SURREAL_PASSWORD:?set CORVO_SURREAL_PASSWORD}"
       CORVO_SURREAL_NAMESPACE: "corvo"
@@ -74,4 +70,7 @@ networks:
 
 volumes:
   corvo-data:
+    name: "${CORVO_SURREAL_VOLUME:-corvo-data}"
+    external: ${CORVO_SURREAL_VOLUME_EXTERNAL:-false}
   corvo-backups:
+    name: "${CORVO_BACKUP_VOLUME:-corvo-backups}"
