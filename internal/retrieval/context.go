@@ -52,7 +52,7 @@ func (s *Service) BuildContextPack(ctx context.Context, actor events.Actor, orgI
 	terms := sanitizeQueryTokens(req.Query)
 	for _, hit := range result.Hits {
 		if len(pack.Citations) >= maxSnippets {
-			pack.OmittedBySnippetLimit = len(result.Hits) - len(pack.Citations)
+			pack.OmittedBySnippetLimit += len(result.Hits) - len(pack.Citations) - pack.OmittedByBudget
 			break
 		}
 		snippet := hit.Snippet
@@ -61,8 +61,8 @@ func (s *Service) BuildContextPack(ctx context.Context, actor events.Actor, orgI
 		}
 		cost := estimateTokens(snippet)
 		if pack.UsedTokens+cost > maxTokens {
-			pack.OmittedByBudget = len(result.Hits) - len(pack.Citations)
-			break
+			pack.OmittedByBudget++
+			continue
 		}
 		// Only the budgeted snippet is returned; Text is left empty to avoid
 		// duplicating the full chunk in serialized context payloads.

@@ -20,6 +20,7 @@ const (
 	vectorKNNEF       = 100
 	maxVectorOverK    = 1024
 	maxFetchWindow    = maxVectorOverK
+	maxFTSClauses     = 24
 	notArchivedClause = ` AND memory_id NOT IN (SELECT VALUE record::id(id) FROM memory_entry
 		WHERE org_id = $org_id AND project_id = $project_id AND archived = true)`
 )
@@ -371,11 +372,44 @@ func expandQueryTokens(tokens []string) []string {
 }
 
 func buildFTSMatch(tokens []string) (string, string, map[string]any) {
-	expanded := expandQueryTokens(tokens)
-	conditions := make([]string, len(expanded))
-	scores := make([]string, len(expanded))
-	vars := make(map[string]any, len(expanded))
-	for i, token := range expanded {
+	// SurrealDB fails with an internal error when a single query accumulates
+	// too many FTS match references (reproduced at 33 refs on v4.1.1). Always
+	// prioritize original query terms before morphological variants and cap
+	// the total clause count to maxFTSClauses.
+	selected := make([]string, 0, maxFTSClauses)
+	seen := make(map[string]struct{}, maxFTSClauses)
+	add := func(tok string) bool {
+		if tok == "" {
+			return false
+		}
+		if _, ok := seen[tok]; ok {
+			return false
+		}
+		if len(selected) >= maxFTSClauses {
+			return false
+		}
+		seen[tok] = struct{}{}
+		selected = append(selected, tok)
+		return true
+	}
+	for _, token := range tokens {
+		add(token)
+		if len(selected) >= maxFTSClauses {
+			break
+		}
+	}
+	if len(selected) < maxFTSClauses {
+		for _, variant := range expandQueryTokens(tokens) {
+			add(variant)
+			if len(selected) >= maxFTSClauses {
+				break
+			}
+		}
+	}
+	conditions := make([]string, len(selected))
+	scores := make([]string, len(selected))
+	vars := make(map[string]any, len(selected))
+	for i, token := range selected {
 		ref := i + 1
 		name := fmt.Sprintf("term_%d", i)
 		vars[name] = token
@@ -493,7 +527,7 @@ func (s *Service) countScopedVectors(ctx context.Context, st *store.Store, orgID
 func (s *Service) missingEmbeddingStatus(ctx context.Context, orgID, projectID, workspaceID string) (bool, string) {
 	st, err := s.requireStore()
 	if err != nil {
-		return false, ""
+		return true, "vector search degraded: unable to verify embedding status"
 	}
 	query := `SELECT count() AS total FROM memory_chunk
 		WHERE org_id = $org_id AND project_id = $project_id AND embedding_status != 'ready'`
@@ -502,9 +536,12 @@ func (s *Service) missingEmbeddingStatus(ctx context.Context, orgID, projectID, 
 		query += ` AND workspace_id = $workspace_id`
 		vars["workspace_id"] = workspaceID
 	}
-	query += ` GROUP ALL;`
+	query += notArchivedClause + ` GROUP ALL;`
 	rows, err := queryRows(ctx, st, query, vars)
-	if err != nil || len(rows) == 0 {
+	if err != nil {
+		return true, "vector search degraded: unable to verify embedding status"
+	}
+	if len(rows) == 0 {
 		return false, ""
 	}
 	total, _ := intValue(rows[0]["total"])

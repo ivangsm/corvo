@@ -2,8 +2,31 @@ package retrieval
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestBuildFTSMatchCapsClausesAndPrioritizesOriginals(t *testing.T) {
+	terms := make([]string, 0, 30)
+	for i := 0; i < 30; i++ {
+		terms = append(terms, "term"+string(rune('a'+(i%26)))+string(rune('0'+(i/26))))
+	}
+	matchExpr, scoreExpr, vars := buildFTSMatch(terms)
+	if len(vars) != maxFTSClauses {
+		t.Fatalf("vars len = %d, want %d", len(vars), maxFTSClauses)
+	}
+	if strings.Count(matchExpr, "@") != maxFTSClauses*2 {
+		t.Fatalf("matchExpr ref count mismatch: %s", matchExpr)
+	}
+	if strings.Count(scoreExpr, "search::score(") != maxFTSClauses {
+		t.Fatalf("scoreExpr count mismatch: %s", scoreExpr)
+	}
+	for i := 0; i < maxFTSClauses; i++ {
+		if got := vars["term_"+string(rune('0'+i))]; i < 10 && got != terms[i] {
+			t.Fatalf("term_%d = %q, want original %q", i, got, terms[i])
+		}
+	}
+}
 
 func TestExpandQueryTokens(t *testing.T) {
 	cases := []struct {
