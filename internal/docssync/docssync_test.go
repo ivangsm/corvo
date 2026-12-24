@@ -151,18 +151,11 @@ func TestDiscoverMappingExclusionsAndDedupe(t *testing.T) {
 	if !reflect.DeepEqual(keysByPath, wantCanonical) {
 		t.Fatalf("canonical files mismatch\n got: %#v\nwant: %#v", keysByPath, wantCanonical)
 	}
-	if first.Total != 21 {
-		t.Fatalf("Total = %d, want 21", first.Total)
+	if first.Total != 20 {
+		t.Fatalf("Total = %d, want 20", first.Total)
 	}
 
 	wantDups := []Duplicate{
-		{
-			Path:          "birdple-api-hf-security/docs/imagenes.md",
-			Key:           "docs/birdple-api-hf-security/docs/imagenes",
-			CanonicalPath: "birdple-api/docs/imagenes.md",
-			CanonicalKey:  "docs/birdple-api/docs/imagenes",
-			Digest:        sha256Hex("same image doc\n"),
-		},
 		{
 			Path:          "svc/AGENTS.md",
 			Key:           "rules/svc/AGENTS",

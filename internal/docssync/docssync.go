@@ -297,7 +297,7 @@ func shouldSkipDir(relDir, name string) bool {
 	if _, excluded := excludedDirs[name]; excluded {
 		return true
 	}
-	if relDir == "" && strings.HasPrefix(name, "wt-") {
+	if relDir == "" && (strings.HasPrefix(name, "wt-") || strings.HasSuffix(name, "-hf-security")) {
 		return true
 	}
 	if fullRel == ".archiva/.cache" || strings.HasSuffix(fullRel, "/.archiva/.cache") {
