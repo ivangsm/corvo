@@ -359,6 +359,56 @@ func buildTools() []toolSpec {
 			toolConfirmationRequest,
 		),
 		newTool(
+			"corvo_captures_list",
+			"List capture events in a project with optional source, kind, status, order, limit, and offset filters.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"source":     stringProp("Optional source filter (e.g. automatic, task, hook)."),
+				"kind":       stringProp("Optional kind filter (e.g. finding, tool_error, task_handoff)."),
+				"status":     stringProp("Optional status filter."),
+				"order":      enumProp("Optional sort order by created_at (default desc).", "asc", "desc"),
+				"limit":      integerPropMin("Optional maximum captures to return.", 1),
+				"offset":     integerPropMin("Optional pagination offset.", 0),
+			},
+			[]string{"project_id"},
+			toolCapturesList,
+		),
+		newTool(
+			"corvo_lessons_proposed",
+			"List proposed lesson candidates awaiting human review.",
+			map[string]any{
+				"project_id": stringProp("Optional project ID filter."),
+				"limit":      integerPropMin("Optional maximum lessons to return.", 1),
+				"offset":     integerPropMin("Optional pagination offset.", 0),
+			},
+			nil,
+			toolLessonsProposed,
+		),
+		newTool(
+			"corvo_mistakes_list",
+			"List recorded mistakes in a project with optional status filter and pagination.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"status":     enumProp("Optional mistake status filter.", "open", "resolved", "verified", "retired"),
+				"limit":      integerPropMin("Optional maximum mistakes to return.", 1),
+				"offset":     integerPropMin("Optional pagination offset.", 0),
+			},
+			[]string{"project_id"},
+			toolMistakesList,
+		),
+		newTool(
+			"corvo_feedback_list",
+			"List recorded feedback entries in a project with optional outcome filter and pagination.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"outcome":    enumProp("Optional feedback outcome filter.", "accepted", "rejected", "corrected"),
+				"limit":      integerPropMin("Optional maximum feedback entries to return.", 1),
+				"offset":     integerPropMin("Optional pagination offset.", 0),
+			},
+			[]string{"project_id"},
+			toolFeedbackList,
+		),
+		newTool(
 			"corvo_code_status",
 			"Detect project languages and report whether LSP language servers are installed for local code intelligence. Missing supported servers are installed automatically on first code tool use.",
 			map[string]any{
@@ -977,6 +1027,82 @@ func toolLessonsActive(ctx context.Context, c *client.Client, a *argReader) (any
 		return nil, err
 	}
 	return doJSON(ctx, c, http.MethodGet, "/v1/lessons/active", query, nil)
+}
+
+func appendPagination(a *argReader, query url.Values) error {
+	if limit, ok, err := a.optionalInt("limit"); err != nil {
+		return err
+	} else if ok {
+		if limit < 1 {
+			return paramErrorf("limit must be at least 1")
+		}
+		query.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if offset, ok, err := a.optionalInt("offset"); err != nil {
+		return err
+	} else if ok {
+		if offset < 0 {
+			return paramErrorf("offset must not be negative")
+		}
+		query.Set("offset", fmt.Sprintf("%d", offset))
+	}
+	return nil
+}
+
+func toolCapturesList(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	query, err := queryFromOptional(a, "source", "kind", "status", "order")
+	if err != nil {
+		return nil, err
+	}
+	if err := appendPagination(a, query); err != nil {
+		return nil, err
+	}
+	return doJSON(ctx, c, http.MethodGet, "/v1/projects/"+url.PathEscape(projectID)+"/captures", query, nil)
+}
+
+func toolLessonsProposed(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	query, err := queryFromOptional(a, "project_id")
+	if err != nil {
+		return nil, err
+	}
+	if err := appendPagination(a, query); err != nil {
+		return nil, err
+	}
+	return doJSON(ctx, c, http.MethodGet, "/v1/lessons/proposed", query, nil)
+}
+
+func toolMistakesList(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	query, err := queryFromOptional(a, "status")
+	if err != nil {
+		return nil, err
+	}
+	if err := appendPagination(a, query); err != nil {
+		return nil, err
+	}
+	return doJSON(ctx, c, http.MethodGet, "/v1/projects/"+url.PathEscape(projectID)+"/mistakes", query, nil)
+}
+
+func toolFeedbackList(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	query, err := queryFromOptional(a, "outcome")
+	if err != nil {
+		return nil, err
+	}
+	if err := appendPagination(a, query); err != nil {
+		return nil, err
+	}
+	return doJSON(ctx, c, http.MethodGet, "/v1/projects/"+url.PathEscape(projectID)+"/feedback", query, nil)
 }
 
 func toolConfirmationRequest(ctx context.Context, c *client.Client, a *argReader) (any, error) {

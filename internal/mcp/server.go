@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/ivangsm/corvo/internal/client"
 )
@@ -24,7 +25,7 @@ import (
 const (
 	// DefaultVersion is the MCP server version reported when Config.Version is
 	// blank.
-	DefaultVersion = "0.2.0"
+	DefaultVersion = "0.2.1"
 	// DefaultInstructions is returned in the MCP initialize response so clients
 	// such as OpenCode inject the Corvo context-first and learning protocol.
 	DefaultInstructions = "Corvo is the project memory, task, code intelligence, and learning plane. Before acting, call corvo_context with the project_id and a focused query; obey effective instructions and active lessons and cite memory keys from citations. During work, use corvo_search/corvo_memory_get when a snippet is insufficient, corvo_code_* tools (status, symbols, find_symbol, references, definition, hover, diagnostics) for LSP-backed code navigation — always passing an explicit path inside the target repository when cwd may differ — corvo_task_* tools for task state, and record durable findings with corvo_capture (source automatic/task), corrections with corvo_feedback, false assumptions with corvo_mistake, and reusable rules with corvo_lesson_propose (evidence required). Never write canonical memory on your own initiative; lesson candidates require human review. Report confirmed effects only and never claim success without verification."
@@ -65,6 +66,8 @@ type Server struct {
 	defaultProjectID string
 	tools            []toolSpec
 	toolByName       map[string]*toolSpec
+	inflightMu       sync.Mutex
+	inflight         map[string]context.CancelFunc
 }
 
 // New validates cfg and returns a Server.
@@ -93,6 +96,7 @@ func New(cfg Config) (*Server, error) {
 		defaultProjectID: strings.TrimSpace(cfg.DefaultProjectID),
 		tools:            tools,
 		toolByName:       byName,
+		inflight:         map[string]context.CancelFunc{},
 	}, nil
 }
 
@@ -136,21 +140,59 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 	}()
 
+	var (
+		writeMu    sync.Mutex
+		wg         sync.WaitGroup
+		writeErr   error
+		writeErrMu sync.Mutex
+	)
+	recordWriteErr := func(err error) {
+		if err == nil {
+			return
+		}
+		writeErrMu.Lock()
+		if writeErr == nil {
+			writeErr = err
+		}
+		writeErrMu.Unlock()
+	}
+	getWriteErr := func() error {
+		writeErrMu.Lock()
+		defer writeErrMu.Unlock()
+		return writeErr
+	}
+	send := func(v any) error {
+		writeMu.Lock()
+		err := writeJSONLine(out, v)
+		writeMu.Unlock()
+		if err != nil {
+			recordWriteErr(err)
+		}
+		return err
+	}
+
 	for {
+		if err := getWriteErr(); err != nil {
+			wg.Wait()
+			return err
+		}
 		var res readResult
 		select {
 		case <-ctx.Done():
+			wg.Wait()
 			return ctx.Err()
 		case res = <-results:
 		}
 
 		if res.tooLong {
-			if err := writeJSONLine(out, errorResponse(json.RawMessage("null"), codeParseError, "Parse error: message exceeds maximum size", nil)); err != nil {
+			if err := send(errorResponse(json.RawMessage("null"), codeParseError, "Parse error: message exceeds maximum size", nil)); err != nil {
+				wg.Wait()
 				return err
 			}
 			if res.err != nil {
+				wg.Wait()
 				if errors.Is(res.err, io.EOF) {
-					return nil
+					return getWriteErr()
 				}
 				return res.err
 			}
@@ -159,20 +201,73 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 
 		trimmed := bytes.TrimSpace(res.line)
 		if len(trimmed) > 0 {
-			resp := s.processMessage(ctx, trimmed)
-			if resp != nil {
-				if err := writeJSONLine(out, resp); err != nil {
-					return err
+			if s.isConcurrentToolCall(trimmed) {
+				reqLine := append([]byte(nil), trimmed...)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					resp := s.processMessage(ctx, reqLine)
+					if resp != nil {
+						_ = send(resp)
+					}
+				}()
+			} else {
+				resp := s.processMessage(ctx, trimmed)
+				if resp != nil {
+					if err := send(resp); err != nil {
+						wg.Wait()
+						return err
+					}
 				}
 			}
 		}
 
 		if res.err != nil {
+			wg.Wait()
+			if err := getWriteErr(); err != nil {
+				return err
+			}
 			if errors.Is(res.err, io.EOF) {
 				return nil
 			}
 			return res.err
 		}
+	}
+}
+
+func (s *Server) isConcurrentToolCall(line []byte) bool {
+	var envelope struct {
+		Method string          `json:"method"`
+		ID     json.RawMessage `json:"id"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(line, &envelope); err != nil {
+		return false
+	}
+	if envelope.Method != "tools/call" || len(bytes.TrimSpace(envelope.ID)) == 0 {
+		return false
+	}
+	// Run LSP codeintel calls concurrently so slow server startup/auto-install
+	// never blocks ping or fast HTTP memory/task calls, while HTTP calls retain
+	// deterministic arrival ordering.
+	return strings.HasPrefix(envelope.Params.Name, "corvo_code_")
+}
+
+func (s *Server) handleCancelled(params json.RawMessage) {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil || len(bytes.TrimSpace(p.RequestID)) == 0 {
+		return
+	}
+	key := string(bytes.TrimSpace(p.RequestID))
+	s.inflightMu.Lock()
+	cancel := s.inflight[key]
+	s.inflightMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -333,13 +428,33 @@ func (s *Server) processMessage(ctx context.Context, line []byte) map[string]any
 	// Valid envelopes without an id are notifications and never receive a
 	// response, even when the method is unknown or is tools/call.
 	if !hasID {
+		if method == "notifications/cancelled" {
+			s.handleCancelled(fields["params"])
+		}
 		return nil
 	}
 	if method == "notifications/initialized" {
 		return nil
 	}
 
-	result, rpcErr := s.dispatch(ctx, method, fields["params"])
+	callCtx := ctx
+	var cancelKey string
+	if method == "tools/call" && len(bytes.TrimSpace(responseID)) > 0 {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithCancel(ctx)
+		cancelKey = string(bytes.TrimSpace(responseID))
+		s.inflightMu.Lock()
+		s.inflight[cancelKey] = cancel
+		s.inflightMu.Unlock()
+		defer func() {
+			s.inflightMu.Lock()
+			delete(s.inflight, cancelKey)
+			s.inflightMu.Unlock()
+			cancel()
+		}()
+	}
+
+	result, rpcErr := s.dispatch(callCtx, method, fields["params"])
 	if rpcErr != nil {
 		return errorResponse(responseID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
 	}
