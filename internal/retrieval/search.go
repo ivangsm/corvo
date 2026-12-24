@@ -135,6 +135,12 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 	if err != nil {
 		return SearchResult{}, err
 	}
+	// When no embedder or explicit query vector is configured, omitted mode
+	// defaults to clean lexical BM25 instead of reporting degraded hybrid.
+	// Explicit mode="hybrid" or mode="vector" still surfaces degraded warnings.
+	if req.Mode == "" && s.embedder == nil && req.QueryEmbedding == nil {
+		mode = ModeLexical
+	}
 	limit, err := normalizeLimit(req.Limit)
 	if err != nil {
 		return SearchResult{}, err
@@ -156,6 +162,9 @@ func (s *Service) Search(ctx context.Context, actor events.Actor, orgID, project
 	}
 	if workspaceID != "" && scope.WorkspaceID != workspaceID {
 		return SearchResult{}, apperr.NotFound("project not found")
+	}
+	if !actor.AllowsScope(scope.WorkspaceID, projectID, false) {
+		return SearchResult{}, apperr.Forbidden("token scope does not permit searching this project")
 	}
 	if mode != ModeLexical && req.QueryEmbedding != nil {
 		if !isFiniteVector(req.QueryEmbedding, VectorDimensions) {
