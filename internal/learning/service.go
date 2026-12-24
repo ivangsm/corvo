@@ -369,6 +369,11 @@ func validateProjectBelongsToOrg(ctx context.Context, q rowQuerier, orgID, proje
 // belong to the supplied workspace. All required lookups are sent as one
 // multi-statement query round-trip; validation precedence is unchanged.
 func validateTenantScope(ctx context.Context, q rowQuerier, orgID, workspaceID, projectID string) error {
+	_, err := validateTenantScopeWorkspace(ctx, q, orgID, workspaceID, projectID)
+	return err
+}
+
+func validateTenantScopeWorkspace(ctx context.Context, q rowQuerier, orgID, workspaceID, projectID string) (string, error) {
 	needProject := projectID != ""
 	needWorkspace := workspaceID != ""
 	query := `SELECT record::id(id) AS id FROM organization WHERE id = type::record('organization', $org_id) LIMIT 1;`
@@ -381,30 +386,33 @@ func validateTenantScope(ctx context.Context, q rowQuerier, orgID, workspaceID, 
 	results, err := queryAllRowsQ(ctx, q, query,
 		map[string]any{"org_id": orgID, "workspace_id": workspaceID, "project_id": projectID})
 	if err != nil {
-		return fmt.Errorf("learning: validate tenant scope: %w", err)
+		return "", fmt.Errorf("learning: validate tenant scope: %w", err)
 	}
 	idx := 0
 	if len(results) < 1 || len(results[idx]) == 0 {
-		return apperr.NotFound("organization not found")
+		return "", apperr.NotFound("organization not found")
 	}
 	idx++
 	projectWorkspace := ""
 	if needProject {
 		if idx >= len(results) || len(results[idx]) == 0 {
-			return apperr.NotFound("project not found")
+			return "", apperr.NotFound("project not found")
 		}
 		projectWorkspace = stringValue(results[idx][0]["workspace_id"])
 		idx++
 	}
 	if needWorkspace {
 		if idx >= len(results) || len(results[idx]) == 0 {
-			return apperr.NotFound("workspace not found")
+			return "", apperr.NotFound("workspace not found")
 		}
 		if projectWorkspace != "" && projectWorkspace != workspaceID {
-			return apperr.NotFound("workspace not found in project")
+			return "", apperr.NotFound("workspace not found in project")
 		}
 	}
-	return nil
+	if projectWorkspace != "" {
+		return projectWorkspace, nil
+	}
+	return workspaceID, nil
 }
 
 func validateTaskReferenceInTenant(ctx context.Context, q rowQuerier, orgID, projectID, taskID string) error {

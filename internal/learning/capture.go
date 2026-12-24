@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"sync"
 
 	"github.com/ivangsm/corvo/internal/apperr"
@@ -284,9 +285,23 @@ func (s *Service) ListCaptureEvents(ctx context.Context, actor events.Actor, org
 	return items, err
 }
 
+// CaptureFilter holds optional filters and sort order for listing capture events.
+type CaptureFilter struct {
+	Source string
+	Kind   string
+	Status string
+	Order  string // "asc" or "desc" (defaults to "asc" for ListCaptureEventsPage)
+}
+
 // ListCaptureEventsPage returns one ordered page of capture events and reports
 // whether more events exist after this page.
 func (s *Service) ListCaptureEventsPage(ctx context.Context, actor events.Actor, orgID, projectID string, limit, offset int) ([]CaptureEvent, bool, error) {
+	return s.ListCaptureEventsPageFiltered(ctx, actor, orgID, projectID, CaptureFilter{Order: "asc"}, limit, offset)
+}
+
+// ListCaptureEventsPageFiltered returns one filtered, ordered page of capture
+// events and enforces token scope ACLs in the domain layer.
+func (s *Service) ListCaptureEventsPageFiltered(ctx context.Context, actor events.Actor, orgID, projectID string, filter CaptureFilter, limit, offset int) ([]CaptureEvent, bool, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
 		return nil, false, err
 	}
@@ -294,12 +309,37 @@ func (s *Service) ListCaptureEventsPage(ctx context.Context, actor events.Actor,
 	if err != nil {
 		return nil, false, err
 	}
+	cleanSource, err := cleanOptionalToken("source", filter.Source, maxTokenLength)
+	if err != nil {
+		return nil, false, err
+	}
+	cleanKind, err := cleanOptionalToken("kind", filter.Kind, maxTokenLength)
+	if err != nil {
+		return nil, false, err
+	}
+	cleanStatus, err := cleanOptionalToken("status", filter.Status, maxTokenLength)
+	if err != nil {
+		return nil, false, err
+	}
+	orderDir := "ASC"
+	switch strings.ToLower(strings.TrimSpace(filter.Order)) {
+	case "", "asc":
+		orderDir = "ASC"
+	case "desc":
+		orderDir = "DESC"
+	default:
+		return nil, false, apperr.Invalid("order must be asc or desc")
+	}
 	st, err := s.requireStore()
 	if err != nil {
 		return nil, false, err
 	}
-	if err := validateTenantScope(ctx, st, orgID, "", cleanProjectID); err != nil {
+	wsID, err := validateTenantScopeWorkspace(ctx, st, orgID, "", cleanProjectID)
+	if err != nil {
 		return nil, false, err
+	}
+	if !actor.AllowsScope(wsID, cleanProjectID, false) {
+		return nil, false, apperr.Forbidden("token scope does not permit reading capture events in this scope")
 	}
 	if offset < 0 {
 		return nil, false, apperr.Invalid("offset must not be negative")
@@ -311,7 +351,19 @@ func (s *Service) ListCaptureEventsPage(ctx context.Context, actor events.Actor,
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = cleanProjectID
 	}
-	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
+	if cleanSource != "" {
+		query += ` AND source = $source`
+		vars["source"] = cleanSource
+	}
+	if cleanKind != "" {
+		query += ` AND kind = $kind`
+		vars["kind"] = cleanKind
+	}
+	if cleanStatus != "" {
+		query += ` AND status = $status`
+		vars["status"] = cleanStatus
+	}
+	query += ` ORDER BY created_at ` + orderDir + `, id ` + orderDir + ` LIMIT $limit START $offset;`
 	rows, err := queryRows(ctx, st, query, vars)
 	if err != nil {
 		return nil, false, fmt.Errorf("learning: list capture events: %w", err)
