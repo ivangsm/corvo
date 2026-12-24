@@ -40,6 +40,13 @@ const READ_ONLY_TOOLS = new Set([
   "read", "glob", "grep", "list", "codesearch", "webfetch", "websearch", "todowrite",
   "corvo_context", "corvo_search", "corvo_memory_get", "corvo_instructions_effective",
   "corvo_lessons_active", "corvo_task_list",
+  "corvo_code_status", "corvo_code_symbols", "corvo_code_find_symbol",
+  "corvo_code_references", "corvo_code_definition", "corvo_code_hover",
+  "corvo_code_diagnostics",
+])
+const TRANSIENT_EDIT_TOOLS = new Set([
+  "edit", "edit_file", "multiedit", "write", "write_file",
+  "replace_file_content", "multi_replace_file_content", "write_to_file",
 ])
 
 function readEnvFile(): Record<string, string> {
@@ -203,7 +210,7 @@ function resolveRuntime(options: PluginOptions = {}, dirCandidates: unknown[] = 
         break
       }
     }
-    if (!projectId) projectId = String(file.CORVO_PROJECT_ID || "").trim()
+    if (!projectId) projectId = ""
   }
   return {
     url: (options.url || env.CORVO_URL || file.CORVO_URL || "http://127.0.0.1:8080").replace(/\/+$/, ""),
@@ -228,6 +235,11 @@ function warnOnce(key: string, message: string) {
 function normalizeToolName(tool: string): string {
   const lower = tool.toLowerCase()
   const last = lower.split(/[.:/]/).pop() || lower
+  // OpenCode and Antigravity prefix MCP tool names (e.g. corvo_corvo_context,
+  // mcp__corvo__corvo_code_symbols). Strip known server prefixes so read-only
+  // and task filters match the canonical Corvo tool name.
+  if (last.startsWith("mcp__corvo__")) return last.slice("mcp__corvo__".length)
+  if (last.startsWith("corvo_corvo_")) return last.slice("corvo_".length)
   return last
 }
 
@@ -346,7 +358,7 @@ async function handleFailedTool(
 ) {
   if (!config.captureToolErrors) return
   const tool = normalizeToolName(toolRaw)
-  if (READ_ONLY_TOOLS.has(tool) || tool.startsWith("corvo_task_")) return
+  if (READ_ONLY_TOOLS.has(tool) || TRANSIENT_EDIT_TOOLS.has(tool) || tool.startsWith("corvo_task_")) return
   const projectId = projectIdFor(input, config)
   if (!projectId) return
   const content = [
@@ -429,7 +441,11 @@ function toolResultText(result: unknown): string {
       .join("\n")
   }
   if (typeof obj.output === "string") return obj.output
-  return ""
+  try {
+    return JSON.stringify(obj)
+  } catch {
+    return ""
+  }
 }
 
 function rememberInput(sessionID: string, callID: string, input: Record<string, unknown>) {
@@ -482,13 +498,14 @@ function sharedHooks(config: RuntimeConfig) {
 export default {
   id: "corvo",
   async setup(ctx: any) {
-    const config = resolveRuntime((ctx?.options ?? {}) as PluginOptions, [
+    const pluginDirs: unknown[] = [
       ctx?.directory,
       ctx?.worktree,
       ctx?.project?.directory,
       ctx?.project?.worktree,
-      process.cwd(),
-    ])
+    ]
+    if (!collectDirs(pluginDirs).length) pluginDirs.push(process.cwd())
+    const config = resolveRuntime((ctx?.options ?? {}) as PluginOptions, pluginDirs)
     const hooks = sharedHooks(config)
     const registrations: Array<{ dispose: () => Promise<void> }> = []
 
@@ -529,14 +546,15 @@ export default {
     }
   },
   async server(ctx?: any) {
-    const config = resolveRuntime({}, [
+    const serverDirs: unknown[] = [
       ctx?.directory,
       ctx?.worktree,
       ctx?.cwd,
       ctx?.project?.directory,
       ctx?.project?.worktree,
-      process.cwd(),
-    ])
+    ]
+    if (!collectDirs(serverDirs).length) serverDirs.push(process.cwd())
+    const config = resolveRuntime({}, serverDirs)
     return sharedHooks(config)
   },
 }

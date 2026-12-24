@@ -10,8 +10,10 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ivangsm/corvo/internal/client"
+	"github.com/ivangsm/corvo/internal/codeintel"
 	"github.com/ivangsm/corvo/internal/mcp"
 )
 
@@ -52,8 +54,12 @@ func run(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, getenv 
 		fmt.Fprintf(stderr, "corvo-mcp: %v\n", err)
 		return 1
 	}
-	if err := server.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Fprintf(stderr, "corvo-mcp: %v\n", err)
+	serveErr := server.Serve(ctx, stdin, stdout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	codeintel.Default().Shutdown(shutdownCtx)
+	cancel()
+	if serveErr != nil && !errors.Is(serveErr, context.Canceled) {
+		fmt.Fprintf(stderr, "corvo-mcp: %v\n", serveErr)
 		return 1
 	}
 	return 0

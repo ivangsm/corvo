@@ -220,6 +220,10 @@ find_binding() {
   return 0
 }
 
+if [ -L "$ENV_FILE" ]; then
+  printf 'corvo-mcp-wrapper: env file %s must not be a symlink\n' "$ENV_FILE" >&2
+  exit 1
+fi
 if [ -f "$ENV_FILE" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     line=$(trim "$line")

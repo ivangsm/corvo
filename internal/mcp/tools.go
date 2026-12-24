@@ -175,6 +175,8 @@ func buildTools() []toolSpec {
 				"status":                stringProp("Optional workflow status filter."),
 				"assignee_principal_id": stringProp("Optional assignee principal filter."),
 				"parent_task_id":        stringProp("Optional parent task filter."),
+				"limit":                 integerPropMin("Optional maximum tasks to return (default server limit).", 1),
+				"offset":                integerPropMin("Optional pagination offset.", 0),
 			},
 			[]string{"project_id"},
 			toolTaskList,
@@ -356,6 +358,85 @@ func buildTools() []toolSpec {
 			[]string{"action_type", "action_digest", "target_type", "target_id", "target_version", "execution_mode"},
 			toolConfirmationRequest,
 		),
+		newTool(
+			"corvo_code_status",
+			"Detect project languages and report whether LSP language servers are installed for local code intelligence. Missing supported servers are installed automatically on first code tool use.",
+			map[string]any{
+				"path": stringProp("Optional repository or directory path (default current working directory)."),
+			},
+			nil,
+			toolCodeStatus,
+		),
+		newTool(
+			"corvo_code_symbols",
+			"Get LSP document symbols for a file (path is a file and query omitted), or search workspace symbols across the LSP workspace.",
+			map[string]any{
+				"path":     stringProp("Optional file or workspace directory path (default current working directory)."),
+				"query":    stringProp("Optional symbol query for workspace symbol search."),
+				"language": enumProp("Optional language override.", "go", "typescript", "python", "elixir", "dart", "rust"),
+				"limit":    integerPropMin("Optional maximum workspace symbols to return.", 1),
+			},
+			nil,
+			toolCodeSymbols,
+		),
+		newTool(
+			"corvo_code_find_symbol",
+			"Find symbols by name across an LSP workspace. Uses automatic language detection and on-demand language server installation.",
+			map[string]any{
+				"query":    stringProp("Symbol name or substring to find."),
+				"path":     stringProp("Optional file or workspace directory path (default current working directory)."),
+				"language": enumProp("Optional language override.", "go", "typescript", "python", "elixir", "dart", "rust"),
+				"limit":    integerPropMin("Optional maximum symbols to return.", 1),
+			},
+			[]string{"query"},
+			toolCodeFindSymbol,
+		),
+		newTool(
+			"corvo_code_references",
+			"Find LSP references for the symbol at a 1-based line/character position or by symbol name in a file.",
+			map[string]any{
+				"path":                stringProp("Source file path."),
+				"line":                integerPropMin("Optional 1-based line number.", 1),
+				"character":           integerPropMin("Optional 1-based character/column number.", 1),
+				"symbol":              stringProp("Optional symbol name to resolve inside the file."),
+				"include_declaration": boolProp("Include the declaration in results (default true)."),
+			},
+			[]string{"path"},
+			toolCodeReferences,
+		),
+		newTool(
+			"corvo_code_definition",
+			"Go to the LSP definition for a symbol at a 1-based line/character position or by symbol name in a file.",
+			map[string]any{
+				"path":      stringProp("Source file path."),
+				"line":      integerPropMin("Optional 1-based line number.", 1),
+				"character": integerPropMin("Optional 1-based character/column number.", 1),
+				"symbol":    stringProp("Optional symbol name to resolve inside the file."),
+			},
+			[]string{"path"},
+			toolCodeDefinition,
+		),
+		newTool(
+			"corvo_code_hover",
+			"Get LSP hover documentation/type information for a symbol at a 1-based line/character position or by symbol name in a file.",
+			map[string]any{
+				"path":      stringProp("Source file path."),
+				"line":      integerPropMin("Optional 1-based line number.", 1),
+				"character": integerPropMin("Optional 1-based character/column number.", 1),
+				"symbol":    stringProp("Optional symbol name to resolve inside the file."),
+			},
+			[]string{"path"},
+			toolCodeHover,
+		),
+		newTool(
+			"corvo_code_diagnostics",
+			"Get LSP diagnostics for a source file from the detected language server.",
+			map[string]any{
+				"path": stringProp("Source file path."),
+			},
+			[]string{"path"},
+			toolCodeDiagnostics,
+		),
 	}
 }
 
@@ -531,6 +612,22 @@ func toolTaskList(ctx context.Context, c *client.Client, a *argReader) (any, err
 		if ok && value != "" {
 			query.Set(field, value)
 		}
+	}
+	if limit, ok, err := a.optionalInt("limit"); err != nil {
+		return nil, err
+	} else if ok {
+		if limit < 1 {
+			return nil, paramErrorf("limit must be at least 1")
+		}
+		query.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if offset, ok, err := a.optionalInt("offset"); err != nil {
+		return nil, err
+	} else if ok {
+		if offset < 0 {
+			return nil, paramErrorf("offset must not be negative")
+		}
+		query.Set("offset", fmt.Sprintf("%d", offset))
 	}
 	return doJSON(ctx, c, http.MethodGet, "/v1/projects/"+url.PathEscape(projectID)+"/tasks", query, nil)
 }
@@ -1070,6 +1167,24 @@ func toolSuccessResult(value any) (any, error) {
 
 func toolErrorResult(requestID string, err error) map[string]any {
 	envelope := map[string]any{}
+	if codeErr, ok := isCodeintelError(err); ok {
+		retryable := codeErr.Code == "lsp_connection_closed" || codeErr.Code == "diagnostics_timeout" || codeErr.Code == "install_failed"
+		envelope["code"] = codeErr.Code
+		envelope["message"] = codeErr.Message
+		envelope["details"] = codeErr.Details
+		envelope["retryable"] = retryable
+		envelope["request_id"] = requestID
+		payload, marshalErr := json.Marshal(map[string]any{"error": envelope})
+		if marshalErr != nil {
+			payload = []byte(`{"error":{"code":"internal","message":"internal error while executing Corvo API request","details":null,"retryable":false,"request_id":""}}`)
+		}
+		return map[string]any{
+			"content": []map[string]any{
+				{"type": "text", "text": string(payload)},
+			},
+			"isError": true,
+		}
+	}
 	var apiErr *client.APIError
 	if errors.As(err, &apiErr) && apiErr != nil {
 		rid := strings.TrimSpace(apiErr.RequestID)

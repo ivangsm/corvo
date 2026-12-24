@@ -193,6 +193,32 @@ test("failed tool captures remain enabled by default", async () => {
   expect(body.content).toContain("exit status 1")
 })
 
+test("prefixed corvo read-only, codeintel, and transient edit errors are not captured", async () => {
+  const { ctx, toolHooks } = makeCtx()
+  await plugin.setup(ctx)
+  const after = toolHooks.get("execute.after")
+
+  for (const tool of [
+    "corvo_corvo_context",
+    "corvo_corvo_code_symbols",
+    "mcp__corvo__corvo_code_diagnostics",
+    "edit",
+    "edit_file",
+    "write",
+  ]) {
+    await after!({
+      sessionID: "ses_skip",
+      id: `call_${tool}`,
+      tool,
+      status: "error",
+      input: { path: "foo.ts" },
+      error: { message: "transient or read-only error" },
+    })
+  }
+
+  expect(calls.length).toBe(0)
+})
+
 test("plugin auto-detect ignores parent binding outside the repository boundary", async () => {
   const parent = mkdtempSync(join(tmpdir(), "corvo-plugin-parent-"))
   mkdirSync(join(parent, ".corvo"))
