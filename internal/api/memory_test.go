@@ -174,12 +174,21 @@ func TestMemoryGraphRetrievalAPI(t *testing.T) {
 			t.Fatalf("search result = %+v", search)
 		}
 
+		defaultRec := env.doWithToken(http.MethodPost, base+"/search", fx.Token, map[string]any{
+			"query": "blue-green",
+		})
+		defaultRes := decodeBodyAt[retrieval.SearchResult](t, defaultRec, http.StatusOK)
+		if len(defaultRes.Hits) == 0 || defaultRes.Mode != retrieval.ModeLexical || defaultRes.Degraded || len(defaultRes.Warnings) != 0 {
+			t.Fatalf("omitted mode without embedder should default cleanly to lexical: %+v", defaultRes)
+		}
+
 		hybridRec := env.doWithToken(http.MethodPost, base+"/search", fx.Token, map[string]any{
 			"query": "blue-green",
+			"mode":  "hybrid",
 		})
 		hybrid := decodeBodyAt[retrieval.SearchResult](t, hybridRec, http.StatusOK)
 		if len(hybrid.Hits) == 0 || !hybrid.Degraded || len(hybrid.Warnings) == 0 {
-			t.Fatalf("hybrid without embedder should degrade to lexical: %+v", hybrid)
+			t.Fatalf("explicit hybrid without embedder should degrade to lexical: %+v", hybrid)
 		}
 
 		ctxRec := env.doWithToken(http.MethodPost, base+"/context", fx.Token, map[string]any{
