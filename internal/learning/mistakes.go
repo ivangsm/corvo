@@ -230,6 +230,66 @@ func (s *Service) RecordMistake(ctx context.Context, actor events.Actor, meta ev
 	return result, nil
 }
 
+// ListMistakesPage returns one newest-first page of mistake records for orgID
+// (optionally filtered by projectID and status) and enforces token scope ACLs.
+func (s *Service) ListMistakesPage(ctx context.Context, actor events.Actor, orgID, projectID, status string, limit, offset int) ([]MistakeRecord, bool, error) {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return nil, false, err
+	}
+	cleanProjectID, err := cleanOptionalToken("project_id", projectID, maxTokenLength)
+	if err != nil {
+		return nil, false, err
+	}
+	cleanStatus, err := cleanOptionalToken("status", status, maxTokenLength)
+	if err != nil {
+		return nil, false, err
+	}
+	if cleanStatus != "" {
+		if _, ok := validMistakeStatuses[cleanStatus]; !ok {
+			return nil, false, apperr.Invalid("status must be one of open, resolved, verified, retired")
+		}
+	}
+	st, err := s.requireStore()
+	if err != nil {
+		return nil, false, err
+	}
+	wsID, err := validateTenantScopeWorkspace(ctx, st, orgID, "", cleanProjectID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !actor.AllowsScope(wsID, cleanProjectID, false) {
+		return nil, false, apperr.Forbidden("token scope does not permit reading mistakes in this scope")
+	}
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
+	query := `SELECT ` + mistakeProjection + ` FROM mistake_record WHERE org_id = $org_id`
+	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
+	if cleanProjectID != "" {
+		query += ` AND project_id = $project_id`
+		vars["project_id"] = cleanProjectID
+	}
+	if cleanStatus != "" {
+		query += ` AND status = $status`
+		vars["status"] = cleanStatus
+	}
+	query += ` ORDER BY created_at DESC, id DESC LIMIT $limit START $offset;`
+	rows, err := queryRows(ctx, st, query, vars)
+	if err != nil {
+		return nil, false, fmt.Errorf("learning: list mistakes: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	out := make([]MistakeRecord, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, decodeMistake(store.NormalizeRow(row)))
+	}
+	return out, hasMore, nil
+}
+
 // UpdateMistakeStatus applies an explicit lifecycle transition. Allowed
 // transitions: open -> resolved|retired; resolved -> verified|retired|open;
 // verified -> retired; retired is terminal. Any transition to the current

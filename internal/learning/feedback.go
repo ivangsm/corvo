@@ -19,6 +19,66 @@ var validFeedbackOutcomes = map[string]struct{}{
 // RecordFeedback records an explicit review outcome. The acting principal from
 // events.Actor is stored as the reviewer, and the note is redacted before
 // persistence; audit and outbox metadata never contain the note.
+// ListFeedbackPage returns one newest-first page of feedback records for orgID
+// (optionally filtered by projectID and outcome) and enforces token scope ACLs.
+func (s *Service) ListFeedbackPage(ctx context.Context, actor events.Actor, orgID, projectID, outcome string, limit, offset int) ([]FeedbackRecord, bool, error) {
+	if err := requireActorOrg(actor, orgID); err != nil {
+		return nil, false, err
+	}
+	cleanProjectID, err := cleanOptionalToken("project_id", projectID, maxTokenLength)
+	if err != nil {
+		return nil, false, err
+	}
+	cleanOutcome, err := cleanOptionalToken("outcome", outcome, maxTokenLength)
+	if err != nil {
+		return nil, false, err
+	}
+	if cleanOutcome != "" {
+		if _, ok := validFeedbackOutcomes[cleanOutcome]; !ok {
+			return nil, false, apperr.Invalid("outcome must be one of accepted, rejected, corrected")
+		}
+	}
+	st, err := s.requireStore()
+	if err != nil {
+		return nil, false, err
+	}
+	wsID, err := validateTenantScopeWorkspace(ctx, st, orgID, "", cleanProjectID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !actor.AllowsScope(wsID, cleanProjectID, false) {
+		return nil, false, apperr.Forbidden("token scope does not permit reading feedback in this scope")
+	}
+	if offset < 0 {
+		return nil, false, apperr.Invalid("offset must not be negative")
+	}
+	limit = normalizeListLimitArg([]int{limit})
+	query := `SELECT ` + feedbackProjection + ` FROM feedback_record WHERE org_id = $org_id`
+	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
+	if cleanProjectID != "" {
+		query += ` AND project_id = $project_id`
+		vars["project_id"] = cleanProjectID
+	}
+	if cleanOutcome != "" {
+		query += ` AND outcome = $outcome`
+		vars["outcome"] = cleanOutcome
+	}
+	query += ` ORDER BY created_at DESC, id DESC LIMIT $limit START $offset;`
+	rows, err := queryRows(ctx, st, query, vars)
+	if err != nil {
+		return nil, false, fmt.Errorf("learning: list feedback: %w", err)
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	out := make([]FeedbackRecord, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, decodeFeedback(store.NormalizeRow(row)))
+	}
+	return out, hasMore, nil
+}
+
 func (s *Service) RecordFeedback(ctx context.Context, actor events.Actor, meta events.Meta, in RecordFeedbackInput) (FeedbackRecord, error) {
 	if err := requireActorOrg(actor, in.OrgID); err != nil {
 		return FeedbackRecord{}, err

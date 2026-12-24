@@ -22,6 +22,16 @@ type listCaptureEventsResponse struct {
 	ListPage
 }
 
+type listMistakesResponse struct {
+	Mistakes []learning.MistakeRecord `json:"mistakes"`
+	ListPage
+}
+
+type listFeedbackResponse struct {
+	Feedback []learning.FeedbackRecord `json:"feedback"`
+	ListPage
+}
+
 type recordFeedbackRequest struct {
 	TargetType string `json:"target_type"`
 	TargetID   string `json:"target_id"`
@@ -115,7 +125,7 @@ func (s *server) handleListCaptureEvents(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, apperr.Unavailable("learning service unavailable"))
 		return
 	}
-	query, err := parseListQuery(r, "limit", "offset")
+	query, err := parseListQuery(r, "limit", "offset", "source", "kind", "status", "order")
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -135,7 +145,16 @@ func (s *server) handleListCaptureEvents(w http.ResponseWriter, r *http.Request)
 		httpapi.WriteError(w, r, err)
 		return
 	}
-	events, hasMore, err := s.learning.ListCaptureEventsPage(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit, offset)
+	order := strings.TrimSpace(query["order"])
+	if order == "" {
+		order = "desc"
+	}
+	events, hasMore, err := s.learning.ListCaptureEventsPageFiltered(r.Context(), ac.actor, ac.actor.OrgID, project.ID, learning.CaptureFilter{
+		Source: strings.TrimSpace(query["source"]),
+		Kind:   strings.TrimSpace(query["kind"]),
+		Status: strings.TrimSpace(query["status"]),
+		Order:  order,
+	}, limit, offset)
 	if err != nil {
 		httpapi.WriteError(w, r, err)
 		return
@@ -144,6 +163,86 @@ func (s *server) handleListCaptureEvents(w http.ResponseWriter, r *http.Request)
 		events = []learning.CaptureEvent{}
 	}
 	httpapi.WriteJSON(w, http.StatusOK, listCaptureEventsResponse{Events: events, ListPage: newListPage(limit, offset, hasMore)})
+}
+
+func (s *server) handleListMistakes(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.learning == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("learning service unavailable"))
+		return
+	}
+	query, err := parseListQuery(r, "limit", "offset", "status")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	mistakes, hasMore, err := s.learning.ListMistakesPage(r.Context(), ac.actor, ac.actor.OrgID, project.ID, strings.TrimSpace(query["status"]), limit, offset)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	if mistakes == nil {
+		mistakes = []learning.MistakeRecord{}
+	}
+	httpapi.WriteJSON(w, http.StatusOK, listMistakesResponse{Mistakes: mistakes, ListPage: newListPage(limit, offset, hasMore)})
+}
+
+func (s *server) handleListFeedback(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.learning == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("learning service unavailable"))
+		return
+	}
+	query, err := parseListQuery(r, "limit", "offset", "outcome")
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit, err := parseOptionalListLimit(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	offset, err := parseOptionalListOffset(query)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	feedback, hasMore, err := s.learning.ListFeedbackPage(r.Context(), ac.actor, ac.actor.OrgID, project.ID, strings.TrimSpace(query["outcome"]), limit, offset)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	if feedback == nil {
+		feedback = []learning.FeedbackRecord{}
+	}
+	httpapi.WriteJSON(w, http.StatusOK, listFeedbackResponse{Feedback: feedback, ListPage: newListPage(limit, offset, hasMore)})
 }
 
 func (s *server) handleRecordFeedback(w http.ResponseWriter, r *http.Request) {

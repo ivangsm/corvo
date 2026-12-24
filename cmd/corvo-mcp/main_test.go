@@ -101,7 +101,7 @@ func TestRunServesProtocolUntilEOF(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("decode tools/list response: %v", err)
 	}
-	if len(listResp.Result.Tools) != 25 {
-		t.Fatalf("tools count = %d, want 25", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 29 {
+		t.Fatalf("tools count = %d, want 29", len(listResp.Result.Tools))
 	}
 }

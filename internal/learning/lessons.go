@@ -387,8 +387,12 @@ func (s *Service) listActiveLessons(ctx context.Context, actor events.Actor, org
 	if err != nil {
 		return nil, err
 	}
-	if err := validateTenantScope(ctx, st, orgID, cleanWorkspaceID, cleanProjectID); err != nil {
+	wsID, err := validateTenantScopeWorkspace(ctx, st, orgID, cleanWorkspaceID, cleanProjectID)
+	if err != nil {
 		return nil, err
+	}
+	if !actor.AllowsScope(wsID, cleanProjectID, false) {
+		return nil, apperr.Forbidden("token scope does not permit reading active lessons in this scope")
 	}
 
 	rows, err := queryRows(ctx, st,
@@ -460,11 +464,17 @@ func (s *Service) ListProposedLessonsPage(ctx context.Context, actor events.Acto
 		WHERE org_id = $org_id AND status = 'proposed'`
 	vars := map[string]any{"org_id": orgID, "limit": limit + 1, "offset": offset}
 	if cleanProjectID != "" {
-		if _, err := validateProjectBelongsToOrg(ctx, st, orgID, cleanProjectID); err != nil {
+		wsID, err := validateProjectBelongsToOrg(ctx, st, orgID, cleanProjectID)
+		if err != nil {
 			return nil, false, err
+		}
+		if !actor.AllowsScope(wsID, cleanProjectID, false) {
+			return nil, false, apperr.Forbidden("token scope does not permit reading proposed lessons in this scope")
 		}
 		query += ` AND project_id = $project_id`
 		vars["project_id"] = cleanProjectID
+	} else if !actor.AllowsScope("", "", false) {
+		return nil, false, apperr.Forbidden("token scope does not permit reading org-wide proposed lessons")
 	}
 	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
 	rows, err := queryRows(ctx, st, query, vars)
