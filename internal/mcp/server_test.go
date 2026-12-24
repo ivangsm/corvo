@@ -387,8 +387,8 @@ func TestToolsListCatalog(t *testing.T) {
 	if !ok {
 		t.Fatalf("tools = %T, want array", result["tools"])
 	}
-	if len(toolsValue) != 18 {
-		t.Fatalf("tools count = %d, want 18", len(toolsValue))
+	if len(toolsValue) != 25 {
+		t.Fatalf("tools count = %d, want 25", len(toolsValue))
 	}
 
 	wantRequired := map[string][]string{
@@ -410,6 +410,13 @@ func TestToolsListCatalog(t *testing.T) {
 		"corvo_instructions_effective": {},
 		"corvo_lessons_active":         {},
 		"corvo_confirmation_request":   {"action_type", "action_digest", "target_type", "target_id", "target_version", "execution_mode"},
+		"corvo_code_status":            {},
+		"corvo_code_symbols":           {},
+		"corvo_code_find_symbol":       {"query"},
+		"corvo_code_references":        {"path"},
+		"corvo_code_definition":        {"path"},
+		"corvo_code_hover":             {"path"},
+		"corvo_code_diagnostics":       {"path"},
 	}
 	seen := map[string]bool{}
 	for _, itemValue := range toolsValue {

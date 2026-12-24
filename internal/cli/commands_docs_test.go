@@ -29,6 +29,7 @@ type docsCLIResult struct {
 
 func runDocsCommand(t *testing.T, args []string, env map[string]string) docsCLIResult {
 	t.Helper()
+	t.Chdir(t.TempDir())
 	var stdout, stderr bytes.Buffer
 	r := &runner{
 		ctx:    context.Background(),
@@ -36,6 +37,7 @@ func runDocsCommand(t *testing.T, args []string, env map[string]string) docsCLIR
 		stdout: &stdout,
 		stderr: &stderr,
 		getenv: func(key string) string { return env[key] },
+		cwd:    t.TempDir(),
 	}
 	err := r.dispatchDocs(args)
 	return docsCLIResult{stdout: stdout.String(), stderr: stderr.String(), err: err}

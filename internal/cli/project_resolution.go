@@ -24,10 +24,14 @@ func (r *runner) resolveProjectIDWithSource(flagValue, cwd string) (string, stri
 		return value, "env", nil
 	}
 	if strings.TrimSpace(cwd) == "" {
-		var err error
-		cwd, err = os.Getwd()
-		if err != nil {
-			cwd = ""
+		if strings.TrimSpace(r.cwd) != "" {
+			cwd = r.cwd
+		} else {
+			var err error
+			cwd, err = os.Getwd()
+			if err != nil {
+				cwd = ""
+			}
 		}
 	}
 	if cwd != "" {

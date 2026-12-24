@@ -37,6 +37,8 @@ type recordedRequest struct {
 
 func runCLI(t *testing.T, args []string, stdin string, env map[string]string) cliResult {
 	t.Helper()
+	// Isolate tests from any .corvo/project.json in the repository working tree.
+	t.Chdir(t.TempDir())
 	var stdout, stderr bytes.Buffer
 	getenv := func(key string) string { return env[key] }
 	code := Run(context.Background(), args, strings.NewReader(stdin), &stdout, &stderr, getenv)

@@ -42,6 +42,7 @@ Commands:
   docs sync --project ID --root DIR [--apply] [--json]
   setup opencode [flags]
   init [--root DIR] [--workspace ID|NAME] [--name NAME] [--skip-docs]
+  code status|warm
   graph link|traverse|unlink
   search --project ID --query Q [--limit N] [--mode hybrid|lexical|vector]
   context --project ID --query Q [flags]
@@ -105,6 +106,7 @@ type runner struct {
 	stderr  io.Writer
 	getenv  func(string) string
 	fileEnv map[string]string
+	cwd     string
 }
 
 // Run executes the corvo CLI with the given arguments and returns the process
@@ -211,6 +213,8 @@ func (r *runner) dispatch(args []string) error {
 		return r.dispatchSetup(rest)
 	case "init":
 		return r.cmdInit(rest)
+	case "code":
+		return r.dispatchCode(rest)
 	case "graph":
 		return r.dispatchGraph(rest)
 	case "search":
