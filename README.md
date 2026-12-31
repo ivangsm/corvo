@@ -325,7 +325,7 @@ internal/
   auth/             token cryptography (crypto/rand, SHA-256 hashing, display hints)
   httpapi/          HTTP foundation, request IDs, recovery, envelopes, health/readiness
   config/           fail-fast environment configuration
-  store/            SurrealDB pool, transactions, and embedded migrations (0001–0015)
+  store/            SurrealDB pool, transactions, and embedded migrations (0001–0016)
   events/           hash-chained audit (v1/v2) + transactional outbox
   identity/         organizations, workspaces, projects, principals, tokens, RBAC
   id/               prefixed opaque identifier generation
