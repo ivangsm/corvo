@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/ivangsm/corvo/internal/apperr"
@@ -21,6 +22,26 @@ type createTaskRequest struct {
 	ParentTaskID        string  `json:"parent_task_id,omitempty"`
 	AssigneePrincipalID string  `json:"assignee_principal_id,omitempty"`
 	DueAt               *string `json:"due_at,omitempty"`
+}
+
+type reorderTasksRequest struct {
+	Items []work.TaskPosition `json:"items"`
+}
+
+type updateTaskRequest struct {
+	Title               *string   `json:"title,omitempty"`
+	Description         *string   `json:"description,omitempty"`
+	Priority            *int      `json:"priority,omitempty"`
+	AssigneePrincipalID *string   `json:"assignee_principal_id,omitempty"`
+	DueAt               *string   `json:"due_at,omitempty"`
+	StartDate           *string   `json:"start_date,omitempty"`
+	TimeEstimateSeconds *int      `json:"time_estimate_seconds,omitempty"`
+	SprintPoints        *int      `json:"sprint_points,omitempty"`
+	Tags                *[]string `json:"tags,omitempty"`
+}
+
+type addTaskCommentRequest struct {
+	Body string `json:"body"`
 }
 
 type listTasksResponse struct {
@@ -155,6 +176,207 @@ func (s *server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpapi.WriteJSON(w, http.StatusCreated, task)
+}
+
+func (s *server) handleReorderTasks(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req reorderTasksRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	if err := s.work.ReorderTasks(r.Context(), ac.actor, ac.meta, work.ReorderTasksInput{
+		OrgID:       ac.actor.OrgID,
+		WorkspaceID: project.WorkspaceID,
+		ProjectID:   project.ID,
+		Items:       req.Items,
+	}); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req updateTaskRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	task, err := s.work.UpdateTask(r.Context(), ac.actor, ac.meta, work.UpdateTaskInput{
+		OrgID:               ac.actor.OrgID,
+		WorkspaceID:         project.WorkspaceID,
+		ProjectID:           project.ID,
+		TaskID:              r.PathValue("task_id"),
+		Title:               req.Title,
+		Description:         req.Description,
+		Priority:            req.Priority,
+		AssigneePrincipalID: req.AssigneePrincipalID,
+		DueAt:               req.DueAt,
+		StartDate:           req.StartDate,
+		TimeEstimateSeconds: req.TimeEstimateSeconds,
+		SprintPoints:        req.SprintPoints,
+		Tags:                req.Tags,
+	})
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, task)
+}
+
+func (s *server) handleListTaskComments(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	comments, err := s.work.ListTaskComments(r.Context(), ac.actor, ac.actor.OrgID, project.ID, r.PathValue("task_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"comments": comments})
+}
+
+func (s *server) handleAddTaskComment(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	var req addTaskCommentRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	comment, err := s.work.AddTaskComment(r.Context(), ac.actor, ac.meta, ac.actor.OrgID, project.WorkspaceID, project.ID, r.PathValue("task_id"), req.Body)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusCreated, comment)
+}
+
+func (s *server) handleListTaskActivity(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	activity, err := s.work.ListTaskActivity(r.Context(), ac.actor, ac.actor.OrgID, project.ID, r.PathValue("task_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"activity": activity})
+}
+
+func (s *server) handleProjectActivity(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	limit := 20
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		parsed, parseErr := strconv.Atoi(raw)
+		if parseErr != nil || parsed < 1 {
+			httpapi.WriteError(w, r, apperr.Invalid("limit must be a positive integer"))
+			return
+		}
+		limit = parsed
+	}
+	activity, err := s.work.ListProjectActivity(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	comments, err := s.work.ListProjectRecentComments(r.Context(), ac.actor, ac.actor.OrgID, project.ID, limit)
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"activity": activity, "comments": comments})
+}
+
+func (s *server) handleListTaskTimeEntries(w http.ResponseWriter, r *http.Request) {
+	ac, ok := requireAuthContext(w, r)
+	if !ok {
+		return
+	}
+	if s.work == nil {
+		httpapi.WriteError(w, r, apperr.Unavailable("work service unavailable"))
+		return
+	}
+	project, err := s.resolveProject(r.Context(), ac.actor, r.PathValue("project_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	entries, err := s.work.ListTaskTimeEntries(r.Context(), ac.actor, ac.actor.OrgID, project.ID, r.PathValue("task_id"))
+	if err != nil {
+		httpapi.WriteError(w, r, err)
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, map[string]any{"time_entries": entries})
 }
 
 func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {

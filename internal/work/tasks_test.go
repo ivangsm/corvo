@@ -122,7 +122,7 @@ func TestTaskCreateGetListAndValidation(t *testing.T) {
 		{name: "control title", in: CreateTaskInput{OrgID: f.orgID, ProjectID: f.projectID, Title: "bad\x01title"}, code: apperr.CodeInvalidArgument},
 		{name: "long title", in: CreateTaskInput{OrgID: f.orgID, ProjectID: f.projectID, Title: strings.Repeat("a", maxTitleLength+1)}, code: apperr.CodeInvalidArgument},
 		{name: "long description", in: CreateTaskInput{OrgID: f.orgID, ProjectID: f.projectID, Title: "ok", Description: strings.Repeat("d", maxDescriptionLength+1)}, code: apperr.CodeInvalidArgument},
-		{name: "control description", in: CreateTaskInput{OrgID: f.orgID, ProjectID: f.projectID, Title: "ok", Description: "bad\ndesc"}, code: apperr.CodeInvalidArgument},
+		{name: "control description", in: CreateTaskInput{OrgID: f.orgID, ProjectID: f.projectID, Title: "ok", Description: "bad\x01desc"}, code: apperr.CodeInvalidArgument},
 		{name: "workspace mismatch", in: CreateTaskInput{OrgID: f.orgID, WorkspaceID: f.otherWSID, ProjectID: f.projectID, Title: "ok"}, code: apperr.CodeNotFound},
 		{name: "unknown parent", in: CreateTaskInput{OrgID: f.orgID, ProjectID: f.projectID, Title: "ok", ParentTaskID: mustID(t, id.PrefixTask)}, code: apperr.CodeNotFound},
 		{name: "unknown assignee", in: CreateTaskInput{OrgID: f.orgID, ProjectID: f.projectID, Title: "ok", AssigneePrincipalID: mustID(t, id.PrefixPrincipal)}, code: apperr.CodeNotFound},
@@ -533,5 +533,72 @@ func TestClaimExpiryReclaimAndTransitionFencing(t *testing.T) {
 	rows := requireRows(t, f.s, `SELECT lease_id, rationale FROM task_transition WHERE task_id = $id;`, map[string]any{"id": task2.ID})
 	if len(rows) != 1 || rows[0]["lease_id"] != nil || rows[0]["rationale"] != "move expired" {
 		t.Fatalf("expired-clear transition row mismatch: %#v", rows)
+	}
+}
+
+func TestReorderTasksPersistsOrderAndAudits(t *testing.T) {
+	f := newFixture(t)
+	ctx := testContext(t)
+	f.createStandardWorkflow(t)
+
+	first := f.createTask(t, "first", 0)
+	second := f.createTask(t, "second", 0)
+	third := f.createTask(t, "third", 0)
+
+	if err := f.svc.ReorderTasks(ctx, f.human, metaFor("reorder"), ReorderTasksInput{
+		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID,
+		Items: []TaskPosition{
+			{TaskID: third.ID, Position: 0},
+			{TaskID: first.ID, Position: 1},
+			{TaskID: second.ID, Position: 2},
+		},
+	}); err != nil {
+		t.Fatalf("ReorderTasks: %v", err)
+	}
+	list, err := f.svc.ListTasks(ctx, f.human, f.orgID, f.projectID, TaskFilter{})
+	if err != nil {
+		t.Fatalf("ListTasks after reorder: %v", err)
+	}
+	if len(list) != 3 || list[0].ID != third.ID || list[1].ID != first.ID || list[2].ID != second.ID {
+		t.Fatalf("reordered tasks = %+v", list)
+	}
+	if list[0].Position != 0 || list[1].Position != 1 || list[2].Position != 2 {
+		t.Fatalf("reordered positions = %d,%d,%d", list[0].Position, list[1].Position, list[2].Position)
+	}
+
+	fourth := f.createTask(t, "fourth", 0)
+	list, err = f.svc.ListTasks(ctx, f.human, f.orgID, f.projectID, TaskFilter{})
+	if err != nil {
+		t.Fatalf("ListTasks after new task: %v", err)
+	}
+	if len(list) != 4 || list[3].ID != fourth.ID {
+		t.Fatalf("new task should append at end: %+v", list)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		items []TaskPosition
+		code  apperr.Code
+	}{
+		{name: "empty", items: nil, code: apperr.CodeInvalidArgument},
+		{name: "duplicate", items: []TaskPosition{{TaskID: first.ID, Position: 0}, {TaskID: first.ID, Position: 1}}, code: apperr.CodeInvalidArgument},
+		{name: "negative", items: []TaskPosition{{TaskID: first.ID, Position: -1}}, code: apperr.CodeInvalidArgument},
+		{name: "unknown task", items: []TaskPosition{{TaskID: mustID(t, id.PrefixTask), Position: 0}}, code: apperr.CodeNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := f.svc.ReorderTasks(ctx, f.human, metaFor("reorder_bad"), ReorderTasksInput{
+				OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID, Items: tc.items,
+			})
+			requireAppCode(t, err, tc.code)
+		})
+	}
+	if n := countRows(t, f.s, "audit_event", "action = 'task.reorder'", nil); n != 1 {
+		t.Fatalf("task.reorder audit rows = %d, want 1", n)
+	}
+	if n := countRows(t, f.s, "outbox_event", "event_type = 'task.reorder'", nil); n != 1 {
+		t.Fatalf("task.reorder outbox rows = %d, want 1", n)
+	}
+	if err := events.VerifyChain(ctx, f.s, "project:"+f.projectID); err != nil {
+		t.Fatalf("VerifyChain: %v", err)
 	}
 }

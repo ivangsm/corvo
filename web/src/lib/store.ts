@@ -11,6 +11,7 @@ import type {
   ProjectStats,
   SessionResponse,
   Task,
+  TaskTag,
   TimeEntry,
   TokenMetadata,
   Workflow,
@@ -88,17 +89,29 @@ export const activeProjectId = ref(readStorage(PROJECT_KEY))
 export const workflowCache = reactive<Record<string, WorkflowCacheEntry>>({})
 export const tasksCache = reactive<Record<string, TaskCacheEntry>>({})
 export const statsCache = reactive<Record<string, StatsCacheEntry>>({})
+
+type TagsStatus = 'idle' | 'ready' | 'error'
+export interface TagsCacheEntry {
+  status: TagsStatus
+  tags: TaskTag[]
+  error: string
+  loading: boolean
+}
+export const tagsCache = reactive<Record<string, TagsCacheEntry>>({})
 export const activeTimers = reactive<Record<string, TimeEntry>>({})
 
 const taskInflight = new Map<string, Promise<Task[]>>()
 const workflowInflight = new Map<string, Promise<Workflow | null>>()
 const statsInflight = new Map<string, Promise<ProjectStats | null>>()
+const tagsInflight = new Map<string, Promise<TaskTag[]>>()
 const taskReqSeq = new Map<string, number>()
 const workflowReqSeq = new Map<string, number>()
 const statsReqSeq = new Map<string, number>()
+const tagsReqSeq = new Map<string, number>()
 let taskSeqCounter = 0
 let workflowSeqCounter = 0
 let statsSeqCounter = 0
+let tagsSeqCounter = 0
 
 function emptyTaskEntry(): TaskCacheEntry {
   return { status: 'idle', tasks: [], error: '', loading: false, loadedAt: 0 }
@@ -110,6 +123,10 @@ function emptyWorkflowEntry(): WorkflowCacheEntry {
 
 function emptyStatsEntry(): StatsCacheEntry {
   return { status: 'idle', stats: null, error: '', loading: false }
+}
+
+function emptyTagsEntry(): TagsCacheEntry {
+  return { status: 'idle', tags: [], error: '', loading: false }
 }
 
 export const activeWorkspace = computed<Workspace | null>(
@@ -224,14 +241,31 @@ function persistSelection() {
 /* Tasks                                                               */
 /* ------------------------------------------------------------------ */
 
+async function fetchAllProjectTasks(projectId: string): Promise<Task[]> {
+  const base = `/v1/projects/${encodeURIComponent(projectId)}/tasks`
+  const first = await api.apiGet<{ tasks?: Task[]; truncated?: boolean; next_offset?: number | null }>(base)
+  const tasks = Array.isArray(first?.tasks) ? [...first.tasks] : []
+  if (!first?.truncated || tasks.length === 0) return tasks
+  let offset = typeof first.next_offset === 'number' ? first.next_offset : tasks.length
+  for (let guard = 0; guard < 100; guard++) {
+    const page = await api.apiGet<{ tasks?: Task[]; truncated?: boolean; next_offset?: number | null }>(base, {
+      limit: 200,
+      offset,
+    })
+    const pageTasks = Array.isArray(page?.tasks) ? page.tasks : []
+    tasks.push(...pageTasks)
+    if (!page?.truncated || pageTasks.length === 0) break
+    offset = typeof page.next_offset === 'number' ? page.next_offset : offset + pageTasks.length
+  }
+  return tasks
+}
+
 function startTaskFetch(projectId: string): Promise<Task[]> {
   const seq = ++taskSeqCounter
   const prev = tasksCache[projectId] ?? emptyTaskEntry()
   tasksCache[projectId] = { ...prev, loading: true, error: '' }
-  const promise = api
-    .apiGet<{ tasks?: Task[] }>(`/v1/projects/${encodeURIComponent(projectId)}/tasks`)
-    .then((res) => {
-      const tasks = Array.isArray(res?.tasks) ? res.tasks : []
+  const promise = fetchAllProjectTasks(projectId)
+    .then((tasks) => {
       tasksCache[projectId] = {
         status: 'ready',
         tasks,
@@ -396,6 +430,57 @@ export function ensureStats(projectId: string, force = false): Promise<ProjectSt
   return startStatsFetch(projectId)
 }
 
+function startTagsFetch(projectId: string): Promise<TaskTag[]> {
+  const seq = ++tagsSeqCounter
+  const prev = tagsCache[projectId] ?? emptyTagsEntry()
+  tagsCache[projectId] = { ...prev, loading: true, error: '' }
+  const promise = api
+    .apiGet<{ tags?: TaskTag[] }>(`/v1/projects/${encodeURIComponent(projectId)}/tags`)
+    .then((res) => {
+      const tags = Array.isArray(res?.tags) ? res.tags : []
+      tagsCache[projectId] = { status: 'ready', tags, error: '', loading: false }
+      return tags
+    })
+    .catch((err: unknown) => {
+      const cur = tagsCache[projectId] ?? emptyTagsEntry()
+      tagsCache[projectId] = {
+        ...cur,
+        status: cur.tags.length > 0 ? 'ready' : 'error',
+        error: errorText(err, 'Failed to load tags'),
+        loading: false,
+      }
+      throw err
+    })
+    .finally(() => {
+      if (tagsReqSeq.get(projectId) === seq) {
+        tagsReqSeq.delete(projectId)
+        tagsInflight.delete(projectId)
+      }
+    })
+  tagsReqSeq.set(projectId, seq)
+  tagsInflight.set(projectId, promise)
+  return promise
+}
+
+export function ensureProjectTags(projectId: string, force = false): Promise<TaskTag[]> {
+  if (!projectId) return Promise.resolve([])
+  if (!force) {
+    const inflight = tagsInflight.get(projectId)
+    if (inflight) return inflight
+    const cur = tagsCache[projectId]
+    if (cur && (cur.status === 'ready' || cur.status === 'error')) return Promise.resolve(cur.tags)
+  }
+  return startTagsFetch(projectId)
+}
+
+export function setProjectTags(projectId: string, tags: TaskTag[]) {
+  tagsCache[projectId] = { status: 'ready', tags, error: '', loading: false }
+}
+
+export async function refreshProjectTags(projectId: string): Promise<TaskTag[]> {
+  return startTagsFetch(projectId)
+}
+
 export async function refreshProject(projectId: string): Promise<void> {
   if (!projectId) return
   await Promise.allSettled([ensureTasks(projectId, true), ensureStats(projectId, true)])
@@ -418,6 +503,7 @@ function loadProjectData(projectId: string) {
   void ensureWorkflow(projectId).catch(() => undefined)
   void ensureTasks(projectId).catch(() => undefined)
   void ensureStats(projectId).catch(() => undefined)
+  void ensureProjectTags(projectId).catch(() => undefined)
 }
 
 export function selectProject(projectId: string) {
@@ -635,13 +721,16 @@ function clearSessionState() {
   for (const k of Object.keys(tasksCache)) delete tasksCache[k]
   for (const k of Object.keys(workflowCache)) delete workflowCache[k]
   for (const k of Object.keys(statsCache)) delete statsCache[k]
+  for (const k of Object.keys(tagsCache)) delete tagsCache[k]
   for (const k of Object.keys(activeTimers)) delete activeTimers[k]
   taskInflight.clear()
   workflowInflight.clear()
   statsInflight.clear()
+  tagsInflight.clear()
   taskReqSeq.clear()
   workflowReqSeq.clear()
   statsReqSeq.clear()
+  tagsReqSeq.clear()
   activeWorkspaceId.value = ''
   activeProjectId.value = ''
   writeStorage(WS_KEY, '')

@@ -6,6 +6,7 @@ import ErrorBanner from '../components/ErrorBanner.vue'
 import Icon from '../components/Icon.vue'
 import ListView from '../components/ListView.vue'
 import Spinner from '../components/Spinner.vue'
+import TagManagerModal from '../components/TagManagerModal.vue'
 import TaskDetailDrawer from '../components/TaskDetailDrawer.vue'
 import { errorDetail, errorText } from '../lib/api'
 import {
@@ -15,6 +16,7 @@ import {
   activeTasks,
   activeWorkspaceId,
   activeWorkspaceName,
+  ensureProjectTags,
   ensureStats,
   ensureTasks,
   ensureWorkflow,
@@ -77,6 +79,7 @@ const view = ref<TaskViewMode>(
 const listRef = ref<InstanceType<typeof ListView> | null>(null)
 const refreshing = ref(false)
 const creatingWorkflow = ref(false)
+const tagManagerOpen = ref(false)
 const starred = ref<string[]>(readStars())
 
 const project = computed(() => activeProject.value)
@@ -199,6 +202,7 @@ watch(
       void ensureWorkflow(pid).catch(() => undefined)
       void ensureTasks(pid).catch(() => undefined)
       void ensureStats(pid).catch(() => undefined)
+      void ensureProjectTags(pid).catch(() => undefined)
     }
     if (activeWorkspaceId.value) void loadWorkspaceCounts(activeWorkspaceId.value)
   },
@@ -639,6 +643,16 @@ function projectCountError(id: string): boolean {
 
         <span class="min-w-0 flex-1"></span>
 
+        <!-- Tags manager -->
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm text-mist-300"
+          title="Manage project tags"
+          @click="tagManagerOpen = true"
+        >
+          <Icon name="hash" :size="14" /> Tags
+        </button>
+
         <!-- Collapse / expand (List view) -->
         <div v-if="view === 'list'" class="flex items-center gap-0.5">
           <div class="tooltip-wrap">
@@ -775,5 +789,6 @@ function projectCountError(id: string): boolean {
       <!-- Task detail drawer -->
       <TaskDetailDrawer :task-id="taskId" @close="closeTask" @open-task="openTask" />
     </template>
+    <TagManagerModal :open="tagManagerOpen" :project-id="projectId" @close="tagManagerOpen = false" />
   </div>
 </template>

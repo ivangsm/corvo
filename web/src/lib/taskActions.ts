@@ -1,5 +1,5 @@
-import { apiPost, errorText } from './api'
-import { statusLabel } from './format'
+import { apiPatch, apiPost, apiPut, errorText } from './api'
+import { isLeaseActive, statusLabel } from './format'
 import { applyTask, workflowCache } from './store'
 import type { Task, TransitionDef } from './types'
 
@@ -18,7 +18,93 @@ export interface CreateTaskResult {
   transitionError?: string
 }
 
+export interface TaskOrderItem {
+  task_id: string
+  position: number
+}
+
 const enc = encodeURIComponent
+
+/** Persists a batch of manual task positions within a project. */
+export async function reorderTasksInProject(projectId: string, items: TaskOrderItem[]): Promise<void> {
+  if (!items.length) return
+  await apiPut(`/v1/projects/${enc(projectId)}/tasks/order`, { items })
+}
+
+export interface UpdateTaskPayload {
+  title?: string
+  description?: string
+  priority?: number
+  assignee_principal_id?: string
+  due_at?: string
+  start_date?: string
+  time_estimate_seconds?: number
+  sprint_points?: number
+  tags?: string[]
+}
+
+/** Partial update of a task's detail fields. */
+export async function updateTaskInProject(
+  projectId: string,
+  taskId: string,
+  payload: UpdateTaskPayload,
+): Promise<Task> {
+  const updated = await apiPatch<Task>(
+    `/v1/projects/${enc(projectId)}/tasks/${enc(taskId)}`,
+    payload,
+  )
+  applyTask(projectId, updated)
+  return updated
+}
+
+export interface MoveTaskResult {
+  task: Task
+  moved: boolean
+  transitionError?: string
+}
+
+/**
+ * Walks the workflow graph from the task's current status to targetStatus and
+ * applies each transition. Returns the partial result if a step fails.
+ */
+export async function moveTaskToStatus(
+  projectId: string,
+  task: Task,
+  targetStatus: string,
+): Promise<MoveTaskResult> {
+  if (task.status === targetStatus) return { task, moved: false }
+  const workflow = workflowCache[projectId]?.workflow ?? null
+  const path = workflow
+    ? findTransitionPath(workflow.definition.transitions ?? [], task.status, targetStatus)
+    : [targetStatus]
+  if (!path) {
+    return {
+      task,
+      moved: false,
+      transitionError: `No allowed transition path from "${statusLabel(task.status)}" to "${statusLabel(targetStatus)}".`,
+    }
+  }
+  let current = task
+  let moved = false
+  let transitionError: string | undefined
+  for (const next of path) {
+    const body: Record<string, unknown> = { to_status: next }
+    if (isLeaseActive(current) && current.lease_id) body['lease_id'] = current.lease_id
+    try {
+      const updated = await apiPost<Task>(
+        `/v1/projects/${enc(projectId)}/tasks/${enc(current.id)}/transition`,
+        body,
+      )
+      current = updated
+      moved = true
+      applyTask(projectId, updated)
+    } catch (err) {
+      transitionError = errorText(err, `Could not move to "${statusLabel(next)}"`)
+      break
+    }
+  }
+  return { task: current, moved, transitionError }
+}
 
 /** Finds the shortest directed path of allowed workflow transitions from -> to. */
 function findTransitionPath(transitions: TransitionDef[], from: string, to: string): string[] | null {

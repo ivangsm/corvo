@@ -166,6 +166,10 @@ export function apiPut<T = unknown>(path: string, body?: unknown): Promise<T> {
   return apiRequest<T>(path, { method: 'PUT', body: body ?? {} })
 }
 
+export function apiPatch<T = unknown>(path: string, body?: unknown): Promise<T> {
+  return apiRequest<T>(path, { method: 'PATCH', body: body ?? {} })
+}
+
 export function apiDelete<T = unknown>(path: string): Promise<T> {
   return apiRequest<T>(path, { method: 'DELETE' })
 }
