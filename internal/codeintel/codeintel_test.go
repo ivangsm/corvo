@@ -227,6 +227,76 @@ func TestDetectResolveAndStatus(t *testing.T) {
 	}
 }
 
+func TestResolveDirRootSelectsSingleLanguageSubworkspace(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/root\n\ngo 1.23\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	web := filepath.Join(root, "web")
+	if err := os.MkdirAll(web, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(web, "tsconfig.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "worktrees", "ignored"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "worktrees", "ignored", "tsconfig.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".ds-sync"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".ds-sync", "tsconfig.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target, err := ResolveTarget(root, "typescript")
+	if err != nil {
+		t.Fatalf("ResolveTarget dir+typescript: %v", err)
+	}
+	if target.Root != web || target.Language.ID != "typescript" {
+		t.Fatalf("target = %+v, want typescript web root", target)
+	}
+	detections, err := Detect(root)
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
+	}
+	for _, det := range detections {
+		if strings.Contains(det.Root, "worktrees") || strings.Contains(det.Root, ".ds-sync") {
+			t.Fatalf("Detect included skipped directory: %+v", det)
+		}
+	}
+}
+
+func TestResolveDirRootReportsMultipleLanguageWorkspaces(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"one", "two"} {
+		path := filepath.Join(root, dir)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "tsconfig.json"), []byte(`{}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := ResolveTarget(root, "typescript")
+	ce, ok := err.(*Error)
+	if !ok || ce.Code != "multiple_workspaces" || !strings.Contains(ce.Message, "one") || !strings.Contains(ce.Message, "two") {
+		t.Fatalf("ResolveTarget error = %#v, want multiple_workspaces with choices", err)
+	}
+}
+
+func TestWorkspaceSymbolsRejectsServerWithoutCapability(t *testing.T) {
+	spec := *languageByID("elixir")
+	c := &Client{spec: &spec, serverCaps: map[string]json.RawMessage{"documentSymbolProvider": json.RawMessage("true")}}
+	_, err := c.workspaceSymbols(context.Background(), "Query")
+	ce, ok := err.(*Error)
+	if !ok || ce.Code != "workspace_symbols_unsupported" {
+		t.Fatalf("workspaceSymbols error = %#v, want workspace_symbols_unsupported", err)
+	}
+}
+
 func TestEnsureServerFailsFastWhenMissingAndAutoDisabled(t *testing.T) {
 	env := map[string]string{"CORVO_LSP_AUTO_INSTALL": "0"}
 	m := NewManager(t.TempDir(), func(key string) string { return env[key] })

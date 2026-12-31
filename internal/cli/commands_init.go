@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"github.com/ivangsm/corvo/internal/client"
 	"github.com/ivangsm/corvo/internal/docssync"
 	"github.com/ivangsm/corvo/internal/projectconfig"
+	"github.com/ivangsm/corvo/internal/work"
 )
 
 const initUsage = `Usage: corvo init [flags]
@@ -141,6 +144,11 @@ func (r *runner) cmdInit(args []string) error {
 		result.Binding = bindingPath
 	}
 
+	if err := r.ensureInitWorkflow(cl, result.ProjectID); err != nil {
+		return fmt.Errorf("project %q (%s) is configured (binding: %s), but workflow setup failed: %w",
+			result.ProjectName, result.ProjectID, result.Binding, err)
+	}
+
 	if !*skipDocs {
 		report, err := docssync.Sync(r.ctx, cl, docssync.Options{
 			ProjectID: result.ProjectID,
@@ -154,6 +162,22 @@ func (r *runner) cmdInit(args []string) error {
 		result.Docs = &report
 	}
 	return r.writeJSON(result)
+}
+
+func (r *runner) ensureInitWorkflow(cl *client.Client, projectID string) error {
+	if _, err := cl.GetWorkflow(r.ctx, projectID); err == nil {
+		return nil
+	} else {
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+			return err
+		}
+	}
+	_, err := cl.UpsertWorkflow(r.ctx, projectID, map[string]any{
+		"name":       work.DefaultWorkflowName,
+		"definition": work.DefaultWorkflowDefinition(),
+	})
+	return err
 }
 
 func (r *runner) validateExistingInitBinding(cl *client.Client, binding projectconfig.Binding, bindingPath string) (map[string]any, map[string]any, error) {

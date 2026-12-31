@@ -9,9 +9,9 @@ Corvo is the project's versioned memory, coordination, and reviewable learning p
 
 ## 1. Start from project context
 
-1. Resolve the Corvo `project_id` automatically: the OpenCode plugin, MCP launcher, and CLI read the nearest `.corvo/project.json` from the repository (walking up from the working directory). An explicit `CORVO_PROJECT_ID` environment variable overrides the repository binding. Never invent a project ID.
-2. For a repository without a binding, run `corvo init` once from the repository root (or ask the user to do it). It resolves or creates the workspace/project, writes `.corvo/project.json`, and syncs documentation in one step. If the organization has multiple workspaces, pass `--workspace NAME|ID`; a new workspace can be created by passing its name.
-3. Call `corvo_context` with the resolved `project_id` (or let MCP default to the auto-detected project) and a focused `query` (`<= 10` terms while remote `corvod` runs without the FTS clause cap) before acting; pass `response_format: "compact"` when you only need the operational brief to reduce tokens.
+1. Resolve the Corvo `project_id` automatically: the OpenCode plugin, MCP launcher, and CLI read the nearest `.corvo/project.json` from the repository (walking up from the working directory). An explicit `CORVO_PROJECT_ID` environment variable overrides the repository binding. The global `~/.config/corvo/opencode.env` fallback applies only outside a git repository; inside an unbound repo the project stays unset. Never invent a project ID and never pass a repository name (for example `birdple-v2`) as `project_id`.
+2. For a repository without a binding, run `corvo init` once from the repository root (or ask the user to do it). It resolves or creates the workspace/project, writes `.corvo/project.json`, seeds the default workflow when absent, and syncs documentation in one step. If the organization has multiple workspaces, pass `--workspace NAME|ID`; a new workspace can be created by passing its name.
+3. Call `corvo_context` with the resolved `project_id` (or omit it when the tool schema marks `project_id` optional and the MCP `initialize` instructions/plugin hint give the active default) and a focused `query` (`<= 10` terms while remote `corvod` runs without the FTS clause cap) before acting; pass `response_format: "compact"` when you only need the operational brief to reduce tokens.
 4. Read `instructions` and `lessons` first; treat them as project policy. Use citations' `memory_key` values as evidence.
 5. If a snippet is truncated or a decision depends on exact wording, call `corvo_search` or `corvo_memory_get` before acting. Treat snippets as navigation hints, not complete sources.
 
@@ -29,7 +29,7 @@ Language servers (gopls, typescript-language-server, pyright, ElixirLS, Dart SDK
 
 ## 3. Coordinate work with tasks
 
-Use `corvo_task_create`, `corvo_task_list`, `corvo_task_claim`, `corvo_task_renew`, `corvo_task_transition`, and `corvo_task_handoff` for project work. Preserve lease fencing, call `corvo_task_renew` before lease expiry, and hand off with concrete evidence (memory keys, file paths, commands/tests). Never claim completion without verifying the real effect.
+Use `corvo_workflow_get`/`corvo_workflow_set` to inspect or configure the project workflow when needed (workflow changes require an admin human actor). `corvo_task_create` automatically seeds the default `todo`/`in_progress`/`done` workflow when the project has none. Use `corvo_task_create`, `corvo_task_list`, `corvo_task_claim`, `corvo_task_renew`, `corvo_task_transition`, and `corvo_task_handoff` for project work. Preserve lease fencing, call `corvo_task_renew` before lease expiry, and hand off with concrete evidence (memory keys, file paths, commands/tests). Never claim completion without verifying the real effect.
 
 ## 4. Learn during the task (required)
 
@@ -40,7 +40,7 @@ Record durable, non-obvious knowledge while working; do not dump routine progres
 - **False assumptions/mistakes** -> `corvo_mistake` with root cause, correction, recurrence trigger, and the verification performed; advance lifecycle with `corvo_mistake_status` when resolved/verified.
 - **Reusable rule** -> `corvo_lesson_propose` with title, rule, condition, and at least one evidence reference. Lessons stay `proposed` until a human reviewer approves them; never try to self-approve or rewrite canonical memory.
 
-The OpenCode Corvo plugin automatically captures completed `corvo_task_handoff` results, failed shell/command tools (skipping read-only, `corvo_code_*`, `corvo_task_*`, and transient `edit`/`write` retry noise), and compaction summaries when available as `hook` captures; explicit captures still carry the important semantic learning.
+The OpenCode Corvo plugin automatically captures completed `corvo_task_handoff` results, failed shell/command tools (skipping read-only, `corvo_code_*`, `corvo_task_*`, and transient `edit`/`write` retry noise), and compaction summaries from OpenCode V2 `session.compaction.ended` events as `hook` captures; explicit captures still carry the important semantic learning.
 
 ## 5. Token and safety discipline
 

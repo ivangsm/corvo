@@ -15,8 +15,8 @@ import (
 
 // CreateTask creates a task in the project's current workflow version at the
 // workflow initial state. The initial state transition is not recorded as a
-// task_transition row; task_transition only stores actual state changes. If
-// the project has no workflow, CreateTask returns apperr.Invalid. A nonblank
+// task_transition row; task_transition only stores actual state changes. When
+// the project has no workflow, the default workflow is seeded first. A nonblank
 // parent task must exist in the same project and a nonblank assignee principal
 // must exist in the same organization.
 func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta events.Meta, in CreateTaskInput) (Task, error) {
@@ -45,6 +45,9 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 	var dueAt time.Time
 	if hasDue {
 		dueAt = in.DueAt.UTC()
+	}
+	if _, err := s.EnsureDefaultWorkflow(ctx, actor, meta, in.OrgID, in.WorkspaceID, in.ProjectID); err != nil {
+		return Task{}, err
 	}
 
 	var result Task

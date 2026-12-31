@@ -3,6 +3,7 @@ package codeintel
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,8 +62,88 @@ func (c *Client) documentSymbols(ctx context.Context, file string) ([]Symbol, er
 	return convertSymbols(c.root, abs, rows), nil
 }
 
+func capabilityEnabled(raw json.RawMessage, ok bool) bool {
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null" && trimmed != "false"
+}
+
+func (c *Client) hasCapability(name string) bool {
+	raw, ok := c.serverCaps[name]
+	return capabilityEnabled(raw, ok)
+}
+
+func findTypeScriptPrimeFile(root string) string {
+	var found string
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if found != "" {
+			return fs.SkipAll
+		}
+		if entry.IsDir() {
+			if path == root {
+				return nil
+			}
+			if shouldSkipDetectDir(entry.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		lower := strings.ToLower(entry.Name())
+		if strings.HasSuffix(lower, ".d.ts") {
+			return nil
+		}
+		switch filepath.Ext(lower) {
+		case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs":
+			found = path
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func (c *Client) primeTypeScriptWorkspace(ctx context.Context) error {
+	if c.spec == nil || c.spec.ID != "typescript" {
+		return nil
+	}
+	c.docMu.Lock()
+	hasDocuments := len(c.documents) > 0
+	c.docMu.Unlock()
+	if hasDocuments {
+		return nil
+	}
+	prime := findTypeScriptPrimeFile(c.root)
+	if prime == "" {
+		return nil
+	}
+	_, _, _, err := c.ensureDocument(ctx, prime)
+	return err
+}
+
 func (c *Client) workspaceSymbols(ctx context.Context, query string) ([]rawSymbol, error) {
+	if !c.hasCapability("workspaceSymbolProvider") {
+		name := "language server"
+		if c.spec != nil && strings.TrimSpace(c.spec.Name) != "" {
+			name = c.spec.Name
+		}
+		return nil, errorf("workspace_symbols_unsupported", "%s does not advertise workspace/symbol support", name)
+	}
+	if err := c.primeTypeScriptWorkspace(ctx); err != nil {
+		return nil, err
+	}
 	raw, err := c.call(ctx, "workspace/symbol", map[string]any{"query": query})
+	if err != nil && c.spec != nil && c.spec.ID == "typescript" && strings.Contains(err.Error(), "No Project") {
+		// Some TypeScript servers still need an opened source document before
+		// workspace/symbol sees the project; retry once after priming.
+		if primeErr := c.primeTypeScriptWorkspace(ctx); primeErr == nil {
+			raw, err = c.call(ctx, "workspace/symbol", map[string]any{"query": query})
+		}
+	}
 	if err != nil {
 		return nil, errorf("lsp_request_failed", "workspace/symbol: %v", err)
 	}

@@ -1,13 +1,13 @@
 /**
- * Corvo OpenCode adapter (V1 + V2).
+ * Corvo OpenCode V2 adapter.
  *
- * Connects OpenCode lifecycle/tool hooks to the Corvo HTTP API for automatic
+ * Connects OpenCode V2 lifecycle/tool hooks to the Corvo HTTP API for automatic
  * learning capture while agents work. Explicit context/search/task/learning
  * operations are exposed through the Corvo MCP server; this plugin supplies
  * the automatic safety net:
  *   - successful corvo task handoffs become structured captures;
  *   - failed mutating/shell tools become captures for later review;
- *   - compaction summaries become session captures when available.
+ *   - compaction summaries from session.compaction.ended become session captures.
  *
  * It is fail-open: a missing token, unreachable server, or HTTP error never
  * blocks or crashes the host. Secrets are redacted server-side and never logged.
@@ -29,13 +29,17 @@ type RuntimeConfig = {
   url: string
   token: string
   projectId: string
+  fileProjectId: string
   projectExplicit: boolean
   autoLearning: boolean
   captureToolErrors: boolean
   captureHandoffs: boolean
 }
 
-const ENV_FILE = process.env.CORVO_OPENCODE_ENV || resolve(homedir(), ".config/corvo/opencode.env")
+const DEFAULT_ENV_FILE = resolve(homedir(), ".config/corvo/opencode.env")
+function envFilePath(): string {
+  return process.env.CORVO_OPENCODE_ENV || DEFAULT_ENV_FILE
+}
 const READ_ONLY_TOOLS = new Set([
   "read", "glob", "grep", "list", "codesearch", "webfetch", "websearch", "todowrite",
   "corvo_context", "corvo_search", "corvo_memory_get", "corvo_instructions_effective",
@@ -51,7 +55,7 @@ const TRANSIENT_EDIT_TOOLS = new Set([
 
 function readEnvFile(): Record<string, string> {
   try {
-    const contents = readFileSync(ENV_FILE, "utf8")
+    const contents = readFileSync(envFilePath(), "utf8")
     const out: Record<string, string> = {}
     for (const line of contents.split(/\r?\n/)) {
       const trimmed = line.trim()
@@ -153,26 +157,30 @@ function repoBoundary(abs: string): string {
   }
 }
 
-function findRepoProjectId(startDir: string): string {
+function findRepoProject(startDir: string): { handled: boolean; projectId: string } {
   const abs = resolve(startDir)
   let stat
   try {
     stat = statSync(abs)
   } catch (err) {
-    if (isNotFoundError(err)) return ""
+    if (isNotFoundError(err)) return { handled: false, projectId: "" }
     throw err
   }
-  if (!stat.isDirectory()) return ""
+  if (!stat.isDirectory()) return { handled: false, projectId: "" }
   const boundary = repoBoundary(abs)
+  const insideRepo = lstatIfExists(join(boundary, ".git")) !== null
   let dir = abs
   for (;;) {
     const projectId = readBindingAt(dir)
-    if (projectId !== undefined) return projectId
-    if (dir === boundary) return ""
+    if (projectId !== undefined) return { handled: true, projectId }
+    if (dir === boundary) break
     const parent = dirname(dir)
-    if (parent === dir) return ""
+    if (parent === dir) break
     dir = parent
   }
+  // Inside a git repository without a binding, fail closed instead of leaking
+  // a global opencode.env fallback into the wrong project.
+  return { handled: insideRepo, projectId: "" }
 }
 
 function collectDirs(candidates: unknown[]): string[] {
@@ -186,13 +194,19 @@ function collectDirs(candidates: unknown[]): string[] {
   return dirs
 }
 
+function resolveProjectFromDirs(dirCandidates: unknown[]): string | undefined {
+  for (const dir of collectDirs(dirCandidates)) {
+    const repo = findRepoProject(dir)
+    if (repo.handled) return repo.projectId
+  }
+  return undefined
+}
+
 function resolveProjectIdFromDirs(explicitProjectId: unknown, dirCandidates: unknown[], config: RuntimeConfig): string {
   if (typeof explicitProjectId === "string" && explicitProjectId.trim()) return explicitProjectId.trim()
   if (!config.projectExplicit) {
-    for (const dir of collectDirs(dirCandidates)) {
-      const repoProjectId = findRepoProjectId(dir)
-      if (repoProjectId) return repoProjectId
-    }
+    const resolved = resolveProjectFromDirs(dirCandidates)
+    if (resolved !== undefined) return resolved
   }
   return config.projectId
 }
@@ -201,21 +215,17 @@ function resolveRuntime(options: PluginOptions = {}, dirCandidates: unknown[] = 
   const file = readEnvFile()
   const env = process.env
   const explicit = String(options.projectId || env.CORVO_PROJECT_ID || "").trim()
+  const fileProjectId = String(file.CORVO_PROJECT_ID || "").trim()
   let projectId = explicit
   if (!projectId) {
-    for (const dir of collectDirs(dirCandidates)) {
-      const repoProjectId = findRepoProjectId(dir)
-      if (repoProjectId) {
-        projectId = repoProjectId
-        break
-      }
-    }
-    if (!projectId) projectId = ""
+    const resolved = resolveProjectFromDirs(dirCandidates)
+    projectId = resolved !== undefined ? resolved : fileProjectId
   }
   return {
     url: (options.url || env.CORVO_URL || file.CORVO_URL || "http://127.0.0.1:8080").replace(/\/+$/, ""),
-    token: env.CORVO_TOKEN || file.CORVO_TOKEN || "",
+    token: env.CORVO_TOKEN || file.CORVO_AGENT_TOKEN || file.CORVO_TOKEN || "",
     projectId,
+    fileProjectId,
     projectExplicit: Boolean(explicit),
     autoLearning: options.autoLearning !== false && env.CORVO_AUTO_LEARNING !== "false",
     captureToolErrors: options.captureToolErrors !== false && env.CORVO_CAPTURE_TOOL_ERRORS !== "false",
@@ -224,7 +234,6 @@ function resolveRuntime(options: PluginOptions = {}, dirCandidates: unknown[] = 
 }
 
 const warned = new Set<string>()
-const callInputs = new Map<string, Record<string, unknown>>()
 
 function warnOnce(key: string, message: string) {
   if (warned.has(key)) return
@@ -382,36 +391,18 @@ async function handleFailedTool(
 }
 
 function compactionProjectId(event: any, config: RuntimeConfig): string {
-  return resolveProjectIdFromDirs(event?.project_id, [
-    event?.directory,
-    event?.worktree,
-    event?.cwd,
-    typeof event?.session === "string" ? event.session : undefined,
-    event?.session?.directory,
-    event?.session?.worktree,
-    event?.session?.cwd,
-    event?.session?.path,
-    event?.project?.directory,
-    event?.project?.worktree,
-    event?.result?.directory,
-    event?.result?.worktree,
-    event?.result?.cwd,
+  return resolveProjectIdFromDirs(undefined, [
+    event?.location?.directory,
+    event?.data?.location?.directory,
   ], config)
 }
 
 async function handleCompaction(config: RuntimeConfig, event: any) {
-  const summary = typeof event?.result?.summary === "string" ? event.result.summary.trim() : ""
+  if (event?.type !== "session.compaction.ended") return
+  const summary = typeof event?.data?.text === "string" ? event.data.text.trim() : ""
   if (!summary) return
   const projectId = compactionProjectId(event, config)
-  const sessionID = String(
-    event?.sessionID ??
-      event?.sessionId ??
-      event?.session_id ??
-      event?.session?.id ??
-      event?.result?.sessionID ??
-      event?.result?.session_id ??
-      "",
-  )
+  const sessionID = String(event?.data?.sessionID ?? "")
   const content = [
     summary,
     sessionID ? `session_id: ${sessionID}` : "",
@@ -423,10 +414,25 @@ async function handleCompaction(config: RuntimeConfig, event: any) {
     content: truncate(content, 18000),
     metadata: {
       automatic: true,
-      trigger: "compaction",
+      trigger: "session.compaction.ended",
       session_id: sessionID,
     },
   })
+}
+
+function shellFailureText(result: unknown): string {
+  if (!result || typeof result !== "object") return ""
+  const obj = result as Record<string, any>
+  const metadata = obj.metadata && typeof obj.metadata === "object" ? obj.metadata : {}
+  let exit: unknown = metadata.exit ?? metadata.exitCode ?? metadata.exit_code
+  if (typeof exit === "string" && /^-?\d+$/.test(exit.trim())) exit = Number(exit.trim())
+  if (typeof exit === "number" && Number.isFinite(exit) && exit !== 0) {
+    return `exit code ${exit}\n${toolResultText(result)}`.trim()
+  }
+  const text = toolResultText(result)
+  const match = text.match(/(?:^|\n)Exit code:\s*(-?\d+)/)
+  if (match && Number(match[1]) !== 0) return `exit code ${match[1]}\n${text}`.trim()
+  return ""
 }
 
 function toolResultText(result: unknown): string {
@@ -448,113 +454,73 @@ function toolResultText(result: unknown): string {
   }
 }
 
-function rememberInput(sessionID: string, callID: string, input: Record<string, unknown>) {
-  if (callID) callInputs.set(`${sessionID}:${callID}`, input)
-  if (callInputs.size > 500) {
-    const first = callInputs.keys().next().value
-    if (first) callInputs.delete(first)
+function contextHint(config: RuntimeConfig): string {
+  if (config.projectId) {
+    return `Corvo MCP is active for project_id=${config.projectId}. Follow the Corvo memory/learning protocol and use corvo_context before acting. Pass project_id=${config.projectId} when calling Corvo tools that accept project_id; project-scoped tools also default to it when project_id is omitted.`
   }
-}
-
-function takeInput(sessionID: string, callID: string, fallback: unknown): Record<string, unknown> {
-  const stored = callInputs.get(`${sessionID}:${callID}`)
-  if (callID) callInputs.delete(`${sessionID}:${callID}`)
-  if (stored) return stored
-  return fallback && typeof fallback === "object" ? fallback as Record<string, unknown> : {}
-}
-
-function sharedHooks(config: RuntimeConfig) {
-  return {
-    "tool.execute.before": async (input: any, output: any) => {
-      if (!input || !output || typeof output !== "object") return
-      const args = output.args && typeof output.args === "object" ? output.args : {}
-      rememberInput(String(input.sessionID ?? ""), String(input.callID ?? ""), args)
-    },
-    "tool.execute.after": async (input: any, output: any, errorText?: string, status?: string) => {
-      const sessionID = String(input?.sessionID ?? "")
-      const callID = String(input?.callID ?? input?.id ?? "")
-      const args = takeInput(sessionID, callID, input?.args ?? input?.input)
-      if (status === "error" || errorText) {
-        await handleFailedTool(config, String(input?.tool ?? ""), args, errorText || toolResultText(output), sessionID)
-        return
-      }
-      await handleCompletedTool(config, String(input?.tool ?? ""), args, output, sessionID)
-    },
-    "experimental.chat.system.transform": async (_input: any, output: any) => {
-      const hint = config.projectId
-        ? `Corvo MCP is active for project_id=${config.projectId}. Follow the Corvo memory/learning protocol and use corvo_context before acting.`
-        : "Corvo MCP is active. Follow the Corvo memory/learning protocol and pass the project_id explicitly to Corvo tools."
-      if (Array.isArray(output?.system)) {
-        if (output.system.length > 0 && typeof output.system[output.system.length - 1] === "string") {
-          output.system[output.system.length - 1] += `\n\n${hint}`
-        } else {
-          output.system.push(hint)
-        }
-      }
-    },
-  }
+  return "Corvo MCP is active, but no Corvo project is bound to this workspace. Run corvo init or read project_id from .corvo/project.json; never pass a repository name as project_id."
 }
 
 export default {
   id: "corvo",
   async setup(ctx: any) {
     const pluginDirs: unknown[] = [
-      ctx?.directory,
-      ctx?.worktree,
-      ctx?.project?.directory,
-      ctx?.project?.worktree,
+      ctx?.location?.directory,
+      ctx?.location?.project?.directory,
     ]
-    if (!collectDirs(pluginDirs).length) pluginDirs.push(process.cwd())
     const config = resolveRuntime((ctx?.options ?? {}) as PluginOptions, pluginDirs)
-    const hooks = sharedHooks(config)
     const registrations: Array<{ dispose: () => Promise<void> }> = []
+    let compactionController: AbortController | undefined
+    let compactionTask: Promise<void> | undefined
 
-    if (ctx?.session?.hook) {
-      registrations.push(await ctx.session.hook("context", async (event: any) => {
-        const hint = config.projectId
-          ? `Corvo MCP is active for project_id=${config.projectId}. Follow the Corvo memory/learning protocol and use corvo_context before acting.`
-          : "Corvo MCP is active. Follow the Corvo memory/learning protocol and pass the project_id explicitly to Corvo tools."
-        if (Array.isArray(event?.system)) {
-          event.system.push({ type: "text", text: hint })
+    registrations.push(await ctx.session.hook("context", async (event: any) => {
+      const hint = contextHint(config)
+      if (Array.isArray(event?.system)) {
+        event.system.push({ type: "text", text: hint })
+      }
+    }))
+
+    compactionController = new AbortController()
+    const signal = compactionController.signal
+    const stream = ctx.event.subscribe({ types: ["session.compaction.ended"], signal })
+    compactionTask = (async () => {
+      try {
+        for await (const event of stream) {
+          if (signal.aborted) break
+          await handleCompaction(config, event)
         }
-      }))
-      registrations.push(await ctx.session.hook("compaction", async (event: any) => {
-        await handleCompaction(config, event)
-      }))
-    }
-    if (ctx?.tool?.hook) {
-      registrations.push(await ctx.tool.hook("execute.before", async (call: any) => {
-        const args = call?.input && typeof call.input === "object" ? call.input : {}
-        rememberInput(String(call?.sessionID ?? ""), String(call?.id ?? ""), args)
-      }))
-      registrations.push(await ctx.tool.hook("execute.after", async (call: any) => {
-        const sessionID = String(call?.sessionID ?? "")
-        const callID = String(call?.id ?? "")
-        const args = call?.input && typeof call.input === "object" ? call.input as Record<string, unknown> : takeInput(sessionID, callID, {})
-        if (callID) callInputs.delete(`${sessionID}:${callID}`)
-        if (call?.status === "error") {
-          await handleFailedTool(config, String(call?.tool ?? ""), args, truncate(call?.error?.message ?? call?.error ?? "", 6000), sessionID)
-        } else if (call?.status === "completed") {
-          await handleCompletedTool(config, String(call?.tool ?? ""), args, call?.result, sessionID)
+      } catch (err) {
+        if (!signal.aborted) {
+          warnOnce("compaction-event", `compaction event subscription ended: ${err instanceof Error ? err.message : String(err)}`)
         }
-      }))
-    }
+      }
+    })()
+
+    registrations.push(await ctx.tool.hook("execute.after", async (call: any) => {
+      const sessionID = String(call?.sessionID ?? "")
+      const args = call?.input && typeof call.input === "object" ? call.input as Record<string, unknown> : {}
+      if (call?.status === "error") {
+        await handleFailedTool(config, String(call?.tool ?? ""), args, truncate(call?.error?.message ?? call?.error ?? "", 6000), sessionID)
+      } else if (call?.status === "completed") {
+        await handleCompletedTool(config, String(call?.tool ?? ""), args, call?.result, sessionID)
+        const toolName = normalizeToolName(String(call?.tool ?? ""))
+        if (toolName === "shell" || toolName === "bash" || toolName === "terminal") {
+          const failureText = shellFailureText(call?.result)
+          if (failureText) {
+            await handleFailedTool(config, String(call?.tool ?? ""), args, truncate(failureText, 6000), sessionID)
+          }
+        }
+      }
+    }))
+
     return async () => {
+      compactionController.abort()
+      if (compactionTask) {
+        try { await compactionTask } catch {}
+      }
       for (const registration of registrations) {
         try { await registration.dispose() } catch {}
       }
     }
-  },
-  async server(ctx?: any) {
-    const serverDirs: unknown[] = [
-      ctx?.directory,
-      ctx?.worktree,
-      ctx?.cwd,
-      ctx?.project?.directory,
-      ctx?.project?.worktree,
-    ]
-    if (!collectDirs(serverDirs).length) serverDirs.push(process.cwd())
-    const config = resolveRuntime({}, serverDirs)
-    return sharedHooks(config)
   },
 }

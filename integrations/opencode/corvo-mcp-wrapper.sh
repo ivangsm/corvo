@@ -167,10 +167,12 @@ find_binding() {
   fi
   _start=$(cd "$_start" 2>/dev/null && pwd -P) || return 0
   _boundary="$_start"
+  _inside_repo=0
   _d="$_start"
   while :; do
     if [ -e "$_d/.git" ] || [ -L "$_d/.git" ]; then
       _boundary="$_d"
+      _inside_repo=1
       break
     fi
     if [ "$_d" = "/" ]; then
@@ -217,6 +219,9 @@ find_binding() {
     [ "$_parent" = "$_d" ] && break
     _d="$_parent"
   done
+  if [ "$_inside_repo" = "1" ]; then
+    return 3
+  fi
   return 0
 }
 
@@ -224,6 +229,9 @@ if [ -L "$ENV_FILE" ]; then
   printf 'corvo-mcp-wrapper: env file %s must not be a symlink\n' "$ENV_FILE" >&2
   exit 1
 fi
+process_token=$(trim "${CORVO_TOKEN:-}")
+file_token=""
+file_agent_token=""
 if [ -f "$ENV_FILE" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     line=$(trim "$line")
@@ -237,10 +245,16 @@ if [ -f "$ENV_FILE" ]; then
     key=$(trim "${line%%=*}")
     value=$(trim "${line#*=}")
     case "$key" in
-      CORVO_URL|CORVO_TOKEN)
+      CORVO_URL)
         if [ -z "$(trim "$(printenv "$key" 2>/dev/null)")" ]; then
           export "$key=$value"
         fi
+        ;;
+      CORVO_TOKEN)
+        file_token="$value"
+        ;;
+      CORVO_AGENT_TOKEN)
+        file_agent_token="$value"
         ;;
       CORVO_PROJECT_ID)
         file_project="$value"
@@ -248,20 +262,30 @@ if [ -f "$ENV_FILE" ]; then
     esac
   done < "$ENV_FILE"
 fi
+if [ -z "$process_token" ]; then
+  if [ -n "$file_agent_token" ]; then
+    export CORVO_TOKEN="$file_agent_token"
+  elif [ -n "$file_token" ]; then
+    export CORVO_TOKEN="$file_token"
+  fi
+fi
 
 explicit_project=$(trim "${CORVO_PROJECT_ID:-}")
 if [ -n "$explicit_project" ]; then
   export CORVO_PROJECT_ID="$explicit_project"
 else
   resolved_project=""
-  if resolved_project=$(find_binding "$PWD"); then
-    if [ -n "$resolved_project" ]; then
-      export CORVO_PROJECT_ID="$resolved_project"
-    elif [ -n "$file_project" ]; then
-      export CORVO_PROJECT_ID="$file_project"
-    fi
-  else
+  resolved_project=$(find_binding "$PWD")
+  binding_status=$?
+  if [ "$binding_status" -eq 1 ]; then
     exit 1
+  fi
+  if [ -n "$resolved_project" ]; then
+    export CORVO_PROJECT_ID="$resolved_project"
+  elif [ "$binding_status" -eq 0 ] && [ -n "$file_project" ]; then
+    # Only use the global fallback outside any git repository; inside a repo
+    # without .corvo/project.json fail closed to avoid crossing projects.
+    export CORVO_PROJECT_ID="$file_project"
   fi
 fi
 

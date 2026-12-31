@@ -15,6 +15,7 @@ var skippedDetectDirs = map[string]bool{
 	".worktrees": true, ".idea": true, ".vscode": true, "vendor": true,
 	".bun-cache": true, ".npm-cache": true, ".gopath": true,
 	"deps": true, "_build": true, "coverage": true,
+	"worktrees": true, ".ds-sync": true,
 }
 
 func shouldSkipDetectDir(name string) bool {

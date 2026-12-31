@@ -44,6 +44,17 @@ func TestInitCreatesProjectWritesBindingAndSyncsDocs(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": "prj_new", "name": body["name"], "workspace_id": "wsp_1",
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/prj_new/workflow":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"workflow not found"}}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/projects/prj_new/workflow":
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			if body["name"] != "Default" || body["definition"] == nil {
+				t.Errorf("unexpected workflow body: %#v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "wf_1", "version": 1})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/prj_new/memories":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"memories": []map[string]any{}, "limit": 200, "offset": 0, "truncated": false,
@@ -162,6 +173,11 @@ func TestInitExistingBindingLoadsRealNamesAndValidates(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"workspaces": []map[string]any{{"id": "wsp_1", "name": "Real Workspace"}}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
 			_ = json.NewEncoder(w).Encode(map[string]any{"projects": []map[string]any{{"id": "prj_existing", "workspace_id": "wsp_1", "name": "Real Project"}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/prj_existing/workflow":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"workflow not found"}}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/projects/prj_existing/workflow":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "wf_1", "version": 1})
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
@@ -239,6 +255,11 @@ func TestInitPaginatesWorkspacesAndProjects(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
 			created = true
 			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/prj_existing/workflow":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"workflow not found"}}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/projects/prj_existing/workflow":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "wf_1", "version": 1})
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
@@ -322,6 +343,11 @@ func TestInitReportsPartialFailuresWithoutSuccessOutput(t *testing.T) {
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
 				w.WriteHeader(http.StatusCreated)
 				_ = json.NewEncoder(w).Encode(map[string]any{"id": "prj_docs_fail", "workspace_id": "wsp_1", "name": filepath.Base(repo)})
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/prj_docs_fail/workflow":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"workflow not found"}}`)
+			case r.Method == http.MethodPut && r.URL.Path == "/v1/projects/prj_docs_fail/workflow":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "wf_1", "version": 1})
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/prj_docs_fail/memories":
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = io.WriteString(w, `{"error":{"code":"internal","message":"manifest failed"}}`)

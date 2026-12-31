@@ -11,20 +11,40 @@ import (
 	"github.com/ivangsm/corvo/internal/id"
 )
 
-func TestTaskCreateGetListAndValidation(t *testing.T) {
+func TestCreateTaskAutoSeedsDefaultWorkflow(t *testing.T) {
 	f := newFixture(t)
 	ctx := testContext(t)
 
-	_, err := f.svc.CreateTask(ctx, f.human, metaFor("no_wf"), CreateTaskInput{
-		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID, Title: "orphan",
+	task, err := f.svc.CreateTask(ctx, f.human, metaFor("auto_wf"), CreateTaskInput{
+		OrgID: f.orgID, WorkspaceID: f.wsID, ProjectID: f.projectID, Title: "seed task",
 	})
-	requireAppCode(t, err, apperr.CodeInvalidArgument)
-	if ae, ok := apperr.As(err); !ok || ae.Message != "project has no workflow; create workflow first" {
-		t.Fatalf("missing workflow error = %v, want explicit message", err)
+	if err != nil {
+		t.Fatalf("CreateTask with no workflow: %v", err)
 	}
-	if n := countRows(t, f.s, "task", "", nil); n != 0 {
-		t.Fatalf("task rows after failed create = %d, want 0", n)
+	if task.Status != "todo" {
+		t.Fatalf("task status = %q, want default initial state todo", task.Status)
 	}
+	wf, err := f.svc.GetWorkflow(ctx, f.human, f.orgID, f.projectID)
+	if err != nil {
+		t.Fatalf("GetWorkflow after auto-seed: %v", err)
+	}
+	if wf.Name != DefaultWorkflowName || wf.Version != 1 || wf.ID != task.WorkflowID || task.WorkflowVersion != 1 {
+		t.Fatalf("auto-seeded workflow = %+v, task workflow = %s/%d", wf, task.WorkflowID, task.WorkflowVersion)
+	}
+	if wf.Definition.InitialState != "todo" || len(wf.Definition.States) != 3 || len(wf.Definition.Transitions) != 3 {
+		t.Fatalf("default workflow definition = %+v", wf.Definition)
+	}
+	if n := countRows(t, f.s, "audit_event", "action = 'workflow.upsert'", nil); n != 1 {
+		t.Fatalf("workflow.upsert audit rows = %d, want 1", n)
+	}
+	if n := countRows(t, f.s, "audit_event", "action = 'task.create'", nil); n != 1 {
+		t.Fatalf("task.create audit rows = %d, want 1", n)
+	}
+}
+
+func TestTaskCreateGetListAndValidation(t *testing.T) {
+	f := newFixture(t)
+	ctx := testContext(t)
 
 	wf := f.createStandardWorkflow(t)
 	due := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)

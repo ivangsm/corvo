@@ -387,8 +387,8 @@ func TestToolsListCatalog(t *testing.T) {
 	if !ok {
 		t.Fatalf("tools = %T, want array", result["tools"])
 	}
-	if len(toolsValue) != 29 {
-		t.Fatalf("tools count = %d, want 29", len(toolsValue))
+	if len(toolsValue) != 31 {
+		t.Fatalf("tools count = %d, want 31", len(toolsValue))
 	}
 
 	wantRequired := map[string][]string{
@@ -396,6 +396,8 @@ func TestToolsListCatalog(t *testing.T) {
 		"corvo_search":                 {"project_id", "query"},
 		"corvo_memory_get":             {"project_id", "key"},
 		"corvo_memory_store":           {"project_id", "key", "content", "rationale"},
+		"corvo_workflow_get":           {"project_id"},
+		"corvo_workflow_set":           {"project_id", "name", "definition"},
 		"corvo_task_list":              {"project_id"},
 		"corvo_task_create":            {"project_id", "title"},
 		"corvo_task_claim":             {"project_id"},
@@ -531,6 +533,113 @@ func TestToolsListCatalog(t *testing.T) {
 	wantKinds := []any{"memory", "task", "handoff", "file", "symbol", "service", "artifact"}
 	if !reflect.DeepEqual(linkKindProp["enum"], wantKinds) {
 		t.Fatalf("memory_store link to_kind enum = %v, want %v", linkKindProp["enum"], wantKinds)
+	}
+	mistakeProps := byName["corvo_mistake"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	mistakeScope := mistakeProps["scope"].(map[string]any)["enum"]
+	if !reflect.DeepEqual(mistakeScope, []any{"project", "workspace", "org"}) {
+		t.Fatalf("mistake scope enum = %v, want project/workspace/org", mistakeScope)
+	}
+}
+
+func TestDefaultProjectIDMakesProjectArgumentOptional(t *testing.T) {
+	c, fake := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"instructions":[],"lessons":[],"citations":[]}`)
+	})
+	s, err := New(Config{
+		Client:           c,
+		Version:          "test-1.0",
+		Instructions:     "Use Corvo.",
+		DefaultProjectID: "prj_auto",
+	})
+	if err != nil {
+		t.Fatalf("mcp.New: %v", err)
+	}
+
+	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n" +
+		toolCallLine(t, "corvo_context", map[string]any{"query": "auto"})
+	responses, _ := runServer(t, s, input)
+	if len(responses) != 3 {
+		t.Fatalf("responses = %d, want 3", len(responses))
+	}
+	initResult := resultMap(t, responses[0])
+	instructions, _ := initResult["instructions"].(string)
+	if !strings.Contains(instructions, "prj_auto") || !strings.Contains(instructions, "default") {
+		t.Fatalf("initialize instructions = %q, want default project note", instructions)
+	}
+
+	toolsValue := resultMap(t, responses[1])["tools"].([]any)
+	var contextTool map[string]any
+	for _, item := range toolsValue {
+		tool := item.(map[string]any)
+		if tool["name"] == "corvo_context" {
+			contextTool = tool
+			break
+		}
+	}
+	if contextTool == nil {
+		t.Fatal("corvo_context tool not found")
+	}
+	schema := contextTool["inputSchema"].(map[string]any)
+	required := schema["required"].([]any)
+	for _, item := range required {
+		if item == "project_id" {
+			t.Fatalf("project_id must be optional when DefaultProjectID is set: %v", required)
+		}
+	}
+	prop := schema["properties"].(map[string]any)["project_id"].(map[string]any)
+	if !strings.Contains(fmt.Sprint(prop["description"]), "prj_auto") {
+		t.Fatalf("project_id description = %v, want default project id", prop["description"])
+	}
+
+	if isError, text := extractToolResult(t, responses[2]); isError {
+		t.Fatalf("corvo_context without project_id returned isError=true: %s", text)
+	}
+	reqs := fake.snapshot()
+	if len(reqs) != 1 || reqs[0].Path != "/v1/projects/prj_auto/context-bundle" {
+		t.Fatalf("requests = %+v, want default project injected", reqs)
+	}
+}
+
+func TestWorkflowToolsCallWorkflowEndpoints(t *testing.T) {
+	definition := map[string]any{
+		"initial_state": "todo",
+		"states":        []any{map[string]any{"name": "todo"}, map[string]any{"name": "done"}},
+		"transitions":   []any{map[string]any{"from": "todo", "to": "done"}},
+	}
+	c, fake := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"wf_1","version":1}`)
+	})
+	s := newTestMCPServer(t, c, "test-1.0", "", nil)
+	input := toolCallLine(t, "corvo_workflow_get", map[string]any{"project_id": "prj_1"}) +
+		toolCallLine(t, "corvo_workflow_set", map[string]any{"project_id": "prj_1", "name": "Default", "definition": definition})
+	responses, _ := runServer(t, s, input)
+	if len(responses) != 2 {
+		t.Fatalf("responses = %d, want 2", len(responses))
+	}
+	for i, resp := range responses {
+		if isError, text := extractToolResult(t, resp); isError {
+			t.Fatalf("response %d isError=true: %s", i, text)
+		}
+	}
+	reqs := fake.snapshot()
+	if len(reqs) != 2 {
+		t.Fatalf("requests = %d, want 2", len(reqs))
+	}
+	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/v1/projects/prj_1/workflow" {
+		t.Fatalf("workflow_get request = %+v", reqs[0])
+	}
+	if reqs[1].Method != http.MethodPut || reqs[1].Path != "/v1/projects/prj_1/workflow" {
+		t.Fatalf("workflow_set request = %+v", reqs[1])
+	}
+	var body map[string]any
+	if err := json.Unmarshal(reqs[1].Body, &body); err != nil {
+		t.Fatalf("decode workflow_set body: %v", err)
+	}
+	if body["name"] != "Default" || body["definition"] == nil {
+		t.Fatalf("workflow_set body = %#v", body)
 	}
 }
 
@@ -1381,7 +1490,7 @@ func TestNewRejectsNilClient(t *testing.T) {
 	}
 }
 
-func TestDefaultProjectIDOnlyInjectsForRequiredProjectTools(t *testing.T) {
+func TestDefaultProjectIDInjectionPreservesExplicitWorkspaceScope(t *testing.T) {
 	c, fake := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"instructions":[],"lessons":[],"citations":[],"confirmations":[]}`)
@@ -1416,6 +1525,33 @@ func TestDefaultProjectIDOnlyInjectsForRequiredProjectTools(t *testing.T) {
 	}
 	if confirmBody["workspace_id"] != "wsp_1" || confirmBody["project_id"] != nil {
 		t.Fatalf("confirmation body = %#v, want workspace-only without injected project_id", confirmBody)
+	}
+}
+
+func TestDefaultProjectIDInjectsForOptionalProjectToolsWithoutWorkspace(t *testing.T) {
+	c, fake := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"instructions":[],"lessons":[]}`)
+	})
+	s, err := New(Config{Client: c, Version: "test-1.0", DefaultProjectID: "prj_auto"})
+	if err != nil {
+		t.Fatalf("mcp.New: %v", err)
+	}
+	input := toolCallLine(t, "corvo_instructions_effective", map[string]any{}) +
+		toolCallLine(t, "corvo_lessons_active", map[string]any{}) +
+		toolCallLine(t, "corvo_lessons_proposed", map[string]any{})
+	responses, _ := runServer(t, s, input)
+	if len(responses) != 3 {
+		t.Fatalf("got %d responses, want 3", len(responses))
+	}
+	reqs := fake.snapshot()
+	if len(reqs) != 3 {
+		t.Fatalf("got %d requests, want 3: %+v", len(reqs), reqs)
+	}
+	for i, req := range reqs {
+		if req.Query.Get("project_id") != "prj_auto" {
+			t.Fatalf("request %d = %+v, want injected project_id=prj_auto", i, req)
+		}
 	}
 }
 
