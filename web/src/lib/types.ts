@@ -155,6 +155,11 @@ export interface Task {
   description?: string | null
   status: string
   priority: number
+  position?: number
+  start_date?: string | null
+  time_estimate_seconds?: number
+  sprint_points?: number
+  tags?: string[]
   parent_task_id?: string | null
   assignee_principal_id?: string | null
   due_at?: string | null
@@ -163,6 +168,40 @@ export interface Task {
   lease_expires_at?: string | null
   attempts: number
   created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface TaskActivity {
+  id: string
+  task_id?: string
+  action: string
+  actor_principal_id: string
+  actor_kind: string
+  metadata_json: string
+  created_at: string
+}
+
+export interface TaskTag {
+  id: string
+  org_id: string
+  workspace_id: string
+  project_id: string
+  name: string
+  color: string
+  created_at: string
+  updated_at: string
+}
+
+export interface TaskComment {
+  id: string
+  org_id: string
+  workspace_id: string
+  project_id: string
+  task_id: string
+  author_principal_id: string
+  author_kind: string
+  body: string
   created_at: string
   updated_at: string
 }

@@ -312,3 +312,155 @@ func TestWorkAPIFlow(t *testing.T) {
 		}
 	})
 }
+
+func TestReorderTasksAPI(t *testing.T) {
+	env := newTestEnv(t, nil)
+	fx := env.newProjectFixture("Work Reorder")
+	base := "/v1/projects/" + fx.Project.ID
+
+	t1 := decodeBodyAt[work.Task](t, env.doWithToken(http.MethodPost, base+"/tasks", fx.Token, map[string]any{"title": "One"}), http.StatusCreated)
+	t2 := decodeBodyAt[work.Task](t, env.doWithToken(http.MethodPost, base+"/tasks", fx.Token, map[string]any{"title": "Two"}), http.StatusCreated)
+	t3 := decodeBodyAt[work.Task](t, env.doWithToken(http.MethodPost, base+"/tasks", fx.Token, map[string]any{"title": "Three"}), http.StatusCreated)
+
+	rec := env.doWithToken(http.MethodPut, base+"/tasks/order", fx.Token, map[string]any{
+		"items": []map[string]any{
+			{"task_id": t3.ID, "position": 0},
+			{"task_id": t1.ID, "position": 1},
+			{"task_id": t2.ID, "position": 2},
+		},
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("reorder status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	list := decodeBodyAt[struct {
+		Tasks []work.Task `json:"tasks"`
+	}](t, env.doWithToken(http.MethodGet, base+"/tasks", fx.Token, nil), http.StatusOK)
+	if len(list.Tasks) != 3 || list.Tasks[0].ID != t3.ID || list.Tasks[1].ID != t1.ID || list.Tasks[2].ID != t2.ID {
+		t.Fatalf("reordered list = %+v", list.Tasks)
+	}
+
+	emptyRec := env.doWithToken(http.MethodPut, base+"/tasks/order", fx.Token, map[string]any{"items": []any{}})
+	assertError(t, emptyRec, http.StatusBadRequest, "invalid_argument", "")
+	missingRec := env.doWithToken(http.MethodPut, base+"/tasks/order", fx.Token, map[string]any{
+		"items": []map[string]any{{"task_id": "tsk_missing", "position": 0}},
+	})
+	assertError(t, missingRec, http.StatusNotFound, "not_found", "")
+	unauth := env.do(http.MethodPut, base+"/tasks/order", nil, map[string]any{"items": []any{}})
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated reorder status = %d, want 401", unauth.Code)
+	}
+}
+
+func TestTaskDetailInteractionsAPI(t *testing.T) {
+	env := newTestEnv(t, nil)
+	fx := env.newProjectFixture("Work Detail")
+	base := "/v1/projects/" + fx.Project.ID
+
+	task := decodeBodyAt[work.Task](t, env.doWithToken(http.MethodPost, base+"/tasks", fx.Token, map[string]any{
+		"title": "Detail task",
+	}), http.StatusCreated)
+
+	due := "2027-01-05T12:00:00Z"
+	start := "2026-12-30T12:00:00Z"
+	updated := decodeBodyAt[work.Task](t, env.doWithToken(http.MethodPatch, base+"/tasks/"+task.ID, fx.Token, map[string]any{
+		"title":                 "Detail task edited",
+		"description":           "Line 1\r\nLine 2",
+		"priority":              4,
+		"assignee_principal_id": fx.Owner.ID,
+		"due_at":                due,
+		"start_date":            start,
+		"time_estimate_seconds": 5400,
+		"sprint_points":         3,
+		"tags":                  []string{"external-report", "needs-info"},
+	}), http.StatusOK)
+	if updated.Title != "Detail task edited" || updated.Description == nil || *updated.Description != "Line 1\nLine 2" ||
+		updated.Priority != 4 || updated.AssigneePrincipalID == nil || *updated.AssigneePrincipalID != fx.Owner.ID ||
+		updated.StartDate == nil || updated.DueAt == nil || updated.TimeEstimateSeconds != 5400 ||
+		updated.SprintPoints != 3 || len(updated.Tags) != 2 {
+		t.Fatalf("updated task = %+v", updated)
+	}
+	bad := env.doWithToken(http.MethodPatch, base+"/tasks/"+task.ID, fx.Token, map[string]any{"description": "bad\x01"})
+	assertError(t, bad, http.StatusBadRequest, "invalid_argument", "")
+	unauth := env.do(http.MethodPatch, base+"/tasks/"+task.ID, nil, map[string]any{"title": "nope"})
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated patch status = %d, want 401", unauth.Code)
+	}
+
+	comment := decodeBodyAt[work.TaskComment](t, env.doWithToken(http.MethodPost, base+"/tasks/"+task.ID+"/comments", fx.Token, map[string]any{
+		"body": "First comment\nwith newline",
+	}), http.StatusCreated)
+	if comment.TaskID != task.ID || comment.Body != "First comment\nwith newline" {
+		t.Fatalf("comment = %+v", comment)
+	}
+	commentList := decodeBodyAt[struct {
+		Comments []work.TaskComment `json:"comments"`
+	}](t, env.doWithToken(http.MethodGet, base+"/tasks/"+task.ID+"/comments", fx.Token, nil), http.StatusOK)
+	if len(commentList.Comments) != 1 || commentList.Comments[0].ID != comment.ID {
+		t.Fatalf("comments = %+v", commentList.Comments)
+	}
+	act := decodeBodyAt[struct {
+		Activity []work.TaskActivity `json:"activity"`
+	}](t, env.doWithToken(http.MethodGet, base+"/tasks/"+task.ID+"/activity", fx.Token, nil), http.StatusOK)
+	if len(act.Activity) < 2 || act.Activity[0].Action != "task.create" || act.Activity[1].Action != "task.update" {
+		t.Fatalf("activity = %+v", act.Activity)
+	}
+	entries := env.doWithToken(http.MethodGet, base+"/tasks/"+task.ID+"/time-entries", fx.Token, nil)
+	if entries.Code != http.StatusOK {
+		t.Fatalf("time entries status = %d body=%s", entries.Code, entries.Body.String())
+	}
+	projectActivity := decodeBodyAt[struct {
+		Activity []work.TaskActivity `json:"activity"`
+		Comments []work.TaskComment  `json:"comments"`
+	}](t, env.doWithToken(http.MethodGet, base+"/activity?limit=10", fx.Token, nil), http.StatusOK)
+	if len(projectActivity.Activity) < 2 || projectActivity.Activity[0].TaskID != task.ID {
+		t.Fatalf("project activity = %+v", projectActivity.Activity)
+	}
+	if len(projectActivity.Comments) != 1 || projectActivity.Comments[0].ID != comment.ID {
+		t.Fatalf("project comments = %+v", projectActivity.Comments)
+	}
+	badLimit := env.doWithToken(http.MethodGet, base+"/activity?limit=zero", fx.Token, nil)
+	assertError(t, badLimit, http.StatusBadRequest, "invalid_argument", "")
+}
+
+func TestTaskTagsAPI(t *testing.T) {
+	env := newTestEnv(t, nil)
+	fx := env.newProjectFixture("Work Tags")
+	base := "/v1/projects/" + fx.Project.ID
+
+	list := decodeBodyAt[struct {
+		Tags []work.TaskTag `json:"tags"`
+	}](t, env.doWithToken(http.MethodGet, base+"/tags", fx.Token, nil), http.StatusOK)
+	if len(list.Tags) != len(work.RecommendedTaskTags) {
+		t.Fatalf("default tags = %d, want %d", len(list.Tags), len(work.RecommendedTaskTags))
+	}
+
+	created := decodeBodyAt[work.TaskTag](t, env.doWithToken(http.MethodPost, base+"/tags", fx.Token, map[string]any{
+		"name":  "customer",
+		"color": "#22C55E",
+	}), http.StatusCreated)
+	if created.Name != "customer" || created.Color != "#22c55e" {
+		t.Fatalf("created tag = %+v", created)
+	}
+	dup := env.doWithToken(http.MethodPost, base+"/tags", fx.Token, map[string]any{"name": "customer", "color": "#000000"})
+	assertError(t, dup, http.StatusConflict, "conflict", "")
+	bad := env.doWithToken(http.MethodPost, base+"/tags", fx.Token, map[string]any{"name": "bad", "color": "red"})
+	assertError(t, bad, http.StatusBadRequest, "invalid_argument", "")
+
+	updated := decodeBodyAt[work.TaskTag](t, env.doWithToken(http.MethodPatch, base+"/tags/"+created.ID, fx.Token, map[string]any{
+		"name":  "vip",
+		"color": "#123456",
+	}), http.StatusOK)
+	if updated.Name != "vip" || updated.Color != "#123456" {
+		t.Fatalf("updated tag = %+v", updated)
+	}
+	del := env.doWithToken(http.MethodDelete, base+"/tags/"+created.ID, fx.Token, nil)
+	if del.Code != http.StatusNoContent {
+		t.Fatalf("delete tag status = %d body=%s", del.Code, del.Body.String())
+	}
+	missing := env.doWithToken(http.MethodPatch, base+"/tags/"+created.ID, fx.Token, map[string]any{"color": "#ffffff"})
+	assertError(t, missing, http.StatusNotFound, "not_found", "")
+	unauth := env.do(http.MethodGet, base+"/tags", nil, nil)
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated tags status = %d, want 401", unauth.Code)
+	}
+}

@@ -11,6 +11,8 @@
     "preview": "bun --bun vite preview"
   },
   "dependencies": {
+    "dompurify": "^3.5.2",
+    "marked": "^18.4.5",
     "vue": "^3.5.47"
   },
   "devDependencies": {

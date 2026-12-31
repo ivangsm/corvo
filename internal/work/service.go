@@ -53,7 +53,12 @@ const (
 		type::string(created_at) AS created_at, type::string(updated_at) AS updated_at`
 
 	taskProjection = `record::id(id) AS id, org_id, workspace_id, project_id, workflow_id, workflow_version,
-		title, description, status, priority, parent_task_id, assignee_principal_id,
+		title, description, status, priority, IF position = NONE THEN 0 ELSE position END AS position,
+		IF start_date = NONE THEN NONE ELSE type::string(start_date) END AS start_date,
+		IF time_estimate_seconds = NONE THEN 0 ELSE time_estimate_seconds END AS time_estimate_seconds,
+		IF sprint_points = NONE THEN 0 ELSE sprint_points END AS sprint_points,
+		tags_json,
+		parent_task_id, assignee_principal_id,
 		IF due_at = NONE THEN NONE ELSE type::string(due_at) END AS due_at,
 		lease_id, lease_owner_principal_id,
 		IF lease_expires_at = NONE THEN NONE ELSE type::string(lease_expires_at) END AS lease_expires_at,
@@ -189,6 +194,25 @@ func requireAdminActor(actor events.Actor, orgID string) error {
 
 func hasControl(s string) bool {
 	return strings.IndexFunc(s, unicode.IsControl) >= 0
+}
+
+// hasDisallowedMultilineControl forbids control characters except the
+// standard line breaks and tabs used by multiline descriptions and comments.
+func hasDisallowedMultilineControl(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t'
+	}) >= 0
+}
+
+func cleanOptionalMultiline(field, raw string, maxLen int) (string, error) {
+	if hasDisallowedMultilineControl(raw) {
+		return "", apperr.Invalid(fmt.Sprintf("%s must not contain control characters", field))
+	}
+	value := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n"))
+	if utf8.RuneCountInString(value) > maxLen {
+		return "", apperr.Invalid(fmt.Sprintf("%s must be at most %d characters", field, maxLen))
+	}
+	return value, nil
 }
 
 func cleanRequired(field, raw string, maxLen int) (string, error) {
@@ -483,6 +507,18 @@ func decodeTaskState(row map[string]any) (Task, bool, error) {
 	if err != nil {
 		return Task{}, false, err
 	}
+	position, _ := intValue(row["position"])
+	timeEstimate, _ := intValue(row["time_estimate_seconds"])
+	sprintPoints, _ := intValue(row["sprint_points"])
+	tags := []string{}
+	if rawTags := optionalString(row, "tags_json"); rawTags != nil && strings.TrimSpace(*rawTags) != "" {
+		if err := json.Unmarshal([]byte(*rawTags), &tags); err != nil {
+			return Task{}, false, fmt.Errorf("work: decode tags_json: %w", err)
+		}
+	}
+	if tags == nil {
+		tags = []string{}
+	}
 	return Task{
 		ID:                  stringValue(row["id"]),
 		OrgID:               stringValue(row["org_id"]),
@@ -494,6 +530,11 @@ func decodeTaskState(row map[string]any) (Task, bool, error) {
 		Description:         optionalString(row, "description"),
 		Status:              stringValue(row["status"]),
 		Priority:            priority,
+		Position:            position,
+		StartDate:           optionalString(row, "start_date"),
+		TimeEstimateSeconds: timeEstimate,
+		SprintPoints:        sprintPoints,
+		Tags:                tags,
 		ParentTaskID:        optionalString(row, "parent_task_id"),
 		AssigneePrincipalID: optionalString(row, "assignee_principal_id"),
 		DueAt:               optionalString(row, "due_at"),

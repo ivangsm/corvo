@@ -29,7 +29,7 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 		return Task{}, err
 	}
 	redactedDescription, _ := redact.String(in.Description)
-	description, err := cleanOptional("description", redactedDescription, maxDescriptionLength)
+	description, err := cleanOptionalMultiline("description", redactedDescription, maxDescriptionLength)
 	if err != nil {
 		return Task{}, err
 	}
@@ -112,11 +112,25 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 		if err != nil {
 			return err
 		}
+		nextPosition := 0
+		positionRows, err := queryRowsTx(ctx, tx,
+			`SELECT position FROM task
+				WHERE org_id = $org_id AND project_id = $project_id
+				ORDER BY position DESC LIMIT 1;`,
+			map[string]any{"org_id": in.OrgID, "project_id": in.ProjectID})
+		if err != nil {
+			return fmt.Errorf("work: read task position: %w", err)
+		}
+		if len(positionRows) == 1 {
+			if current, ok := intValue(positionRows[0]["position"]); ok {
+				nextPosition = current + 1
+			}
+		}
 		rows, err := queryRowsTx(ctx, tx,
 			`CREATE task SET id = $id, org_id = $org_id, workspace_id = $workspace_id,
 				project_id = $project_id, workflow_id = $workflow_id, workflow_version = $workflow_version,
 				title = $title, description = IF $description = '' THEN NONE ELSE $description END,
-				status = $status, priority = $priority,
+				status = $status, priority = $priority, position = $position,
 				parent_task_id = IF $parent_task_id = '' THEN NONE ELSE $parent_task_id END,
 				assignee_principal_id = IF $assignee_principal_id = '' THEN NONE ELSE $assignee_principal_id END,
 				due_at = IF $has_due THEN $due_at ELSE NONE END,
@@ -132,6 +146,7 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 				"description":           description,
 				"status":                workflow.Definition.InitialState,
 				"priority":              in.Priority,
+				"position":              nextPosition,
 				"parent_task_id":        parentTaskID,
 				"assignee_principal_id": assigneeID,
 				"has_due":               hasDue,
@@ -214,6 +229,102 @@ func (s *Service) CreateTask(ctx context.Context, actor events.Actor, meta event
 	return result, nil
 }
 
+// ReorderTasks updates the manual ordering position of one or more tasks in
+// a project. Items are validated atomically and the update is audited.
+func (s *Service) ReorderTasks(ctx context.Context, actor events.Actor, meta events.Meta, in ReorderTasksInput) error {
+	if err := requireActorOrg(actor, in.OrgID); err != nil {
+		return err
+	}
+	if err := s.requireStore(); err != nil {
+		return err
+	}
+	if len(in.Items) == 0 {
+		return apperr.Invalid("items is required")
+	}
+	if len(in.Items) > 1000 {
+		return apperr.Invalid("items must contain at most 1000 entries")
+	}
+	seen := make(map[string]bool, len(in.Items))
+	items := make([]TaskPosition, 0, len(in.Items))
+	for _, item := range in.Items {
+		taskID := strings.TrimSpace(item.TaskID)
+		if taskID == "" {
+			return apperr.Invalid("task_id is required")
+		}
+		if seen[taskID] {
+			return apperr.Invalid(fmt.Sprintf("duplicate task_id %q", taskID))
+		}
+		if item.Position < 0 || item.Position > 1000000000 {
+			return apperr.Invalid("position is out of range")
+		}
+		seen[taskID] = true
+		items = append(items, TaskPosition{TaskID: taskID, Position: item.Position})
+	}
+	if err := s.withTx(ctx, in.OrgID, func(tx *store.Tx) error {
+		project, err := loadProjectTx(ctx, tx, in.OrgID, in.ProjectID)
+		if err != nil {
+			return err
+		}
+		resolvedWorkspace, err := resolveWorkspace(project, in.WorkspaceID)
+		if err != nil {
+			return err
+		}
+		taskIDs := make([]string, 0, len(items))
+		for _, item := range items {
+			taskIDs = append(taskIDs, item.TaskID)
+			rows, err := queryRowsTx(ctx, tx,
+				`UPDATE task SET position = $position, updated_at = time::now()
+					WHERE id = type::record('task', $task_id) AND org_id = $org_id AND project_id = $project_id
+					RETURN AFTER;`,
+				map[string]any{
+					"task_id":    item.TaskID,
+					"org_id":     in.OrgID,
+					"project_id": in.ProjectID,
+					"position":   item.Position,
+				})
+			if err != nil {
+				return fmt.Errorf("work: update task position: %w", err)
+			}
+			if len(rows) != 1 {
+				return apperr.NotFound("task not found")
+			}
+		}
+		auditMeta := map[string]any{
+			"organization_id": in.OrgID,
+			"workspace_id":    resolvedWorkspace,
+			"project_id":      in.ProjectID,
+			"task_count":      len(items),
+			"task_ids":        taskIDs,
+		}
+		if _, err := s.w.RecordTx(ctx, tx, events.RecordParams{
+			OrgID:            in.OrgID,
+			WorkspaceID:      resolvedWorkspace,
+			ProjectID:        in.ProjectID,
+			ActorPrincipalID: actor.PrincipalID,
+			ActorKind:        actor.Kind,
+			Action:           "task.reorder",
+			ResourceType:     "project",
+			ResourceID:       in.ProjectID,
+			Outcome:          "success",
+			RequestID:        meta.RequestID,
+			TraceID:          meta.TraceID,
+			Metadata:         auditMeta,
+			Outbox: &events.OutboxInput{
+				EventType:  "task.reorder",
+				EntityType: "project",
+				EntityID:   in.ProjectID,
+				Payload:    auditMeta,
+			},
+		}); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
 // GetTask returns one task scoped to the organization and project.
 func (s *Service) GetTask(ctx context.Context, actor events.Actor, orgID, projectID, taskID string) (Task, error) {
 	if err := requireActorOrg(actor, orgID); err != nil {
@@ -279,7 +390,7 @@ func (s *Service) ListTasksPage(ctx context.Context, actor events.Actor, orgID, 
 		vars["parent_task_id"] = parent
 	}
 	limit := normalizeListLimit(filter.Limit)
-	query += ` ORDER BY created_at ASC, id ASC LIMIT $limit START $offset;`
+	query += ` ORDER BY position ASC, created_at ASC, id ASC LIMIT $limit START $offset;`
 	vars["limit"] = limit + 1
 	vars["offset"] = offset
 	rows, err := queryRows(ctx, s.s, query, vars)

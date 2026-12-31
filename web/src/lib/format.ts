@@ -74,6 +74,106 @@ export interface StatusStyle {
   border: string
 }
 
+export type StatusProgressKind = 'dashed' | 'pie' | 'check' | 'cancelled'
+
+export interface StatusProgress {
+  kind: StatusProgressKind
+  /** Percentage of the pie fill for kind === 'pie'. */
+  percent: number
+}
+
+export function statusProgress(status: string): StatusProgress {
+  const key = (status ?? '').trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ')
+  if (!key) return { kind: 'dashed', percent: 0 }
+  if (key.includes('cancel')) return { kind: 'cancelled', percent: 0 }
+  if (
+    key === 'backlog' ||
+    key === 'open' ||
+    key === 'todo' ||
+    key === 'to do' ||
+    key.includes('backlog') ||
+    key.includes('not started')
+  ) {
+    return { kind: 'dashed', percent: 0 }
+  }
+  if (key.includes('done') || key.includes('ship') || key.includes('complete') || key.includes('closed')) {
+    return { kind: 'check', percent: 100 }
+  }
+  if (key.includes('deploy') || key.includes('release')) return { kind: 'pie', percent: 90 }
+  if (key.includes('test') || key.includes('qa') || key.includes('verify')) return { kind: 'pie', percent: 82 }
+  if (key.includes('review')) return { kind: 'pie', percent: 70 }
+  if (key.includes('progress') || key.includes('doing') || key.includes('development') || key.includes('dev')) {
+    return { kind: 'pie', percent: 50 }
+  }
+  if (key.includes('design')) return { kind: 'pie', percent: 35 }
+  if (key.includes('scop') || key.includes('plan') || key.includes('triage') || key.includes('refine')) {
+    return { kind: 'pie', percent: 22 }
+  }
+  if (key.includes('block') || key.includes('hold')) return { kind: 'pie', percent: 50 }
+  return { kind: 'pie', percent: 35 }
+}
+
+/**
+ * Explains what each workflow state means in the project, in Spanish, so
+ * status chips can show a tooltip with the purpose of the state.
+ */
+export function statusDescription(status: string): string {
+  const key = (status ?? '').trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ')
+  if (!key) return 'Sin estado asignado.'
+  if (key.includes('cancel')) return 'Trabajo descartado; no se va a implementar ni continuar.'
+  if (key === 'backlog' || key === 'open' || key === 'todo' || key === 'to do' || key.includes('backlog') || key.includes('not started')) {
+    return 'Ideas y pendientes sin priorizar ni definir alcance; todavía no se planea trabajarlos.'
+  }
+  if (key.includes('done') || key.includes('ship') || key.includes('complete') || key.includes('closed')) {
+    return 'Trabajo terminado, desplegado o entregado en producción.'
+  }
+  if (key.includes('deploy') || key.includes('release')) return 'El cambio está listo para desplegarse o publicarse en producción.'
+  if (key.includes('test') || key.includes('qa') || key.includes('verify')) {
+    return 'El cambio está en validación de QA o pruebas antes de liberarse.'
+  }
+  if (key.includes('review')) return 'El cambio está terminado y espera revisión de código, MR o aprobación.'
+  if (key.includes('progress') || key.includes('doing') || key.includes('development') || key.includes('dev')) {
+    return 'El equipo está implementando el cambio.'
+  }
+  if (key.includes('design')) return 'Se está diseñando la solución (UI/UX, arquitectura o contrato técnico) antes de programar.'
+  if (key.includes('scop') || key.includes('plan') || key.includes('triage') || key.includes('refine')) {
+    return 'Se está definiendo el alcance, requisitos y esfuerzo antes de diseñar o implementar.'
+  }
+  if (key.includes('block') || key.includes('hold')) return 'Trabajo detenido temporalmente por un bloqueo o dependencia pendiente.'
+  return 'Estado personalizado del workflow del proyecto.'
+}
+
+const FALLBACK_TAG_COLORS = [
+  '#3b82f6',
+  '#ef4444',
+  '#8b5cf6',
+  '#f97316',
+  '#0ea5e9',
+  '#ec4899',
+  '#14b8a6',
+  '#eab308',
+  '#06b6d4',
+  '#dc2626',
+]
+
+export function tagColor(name: string, catalog?: ReadonlyArray<{ name: string; color: string }> | null): string {
+  const found = catalog?.find((tag) => tag.name === name)
+  if (found && /^#[0-9a-fA-F]{6}$/.test(found.color)) return found.color.toLowerCase()
+  return FALLBACK_TAG_COLORS[hashString(name) % FALLBACK_TAG_COLORS.length]
+}
+
+export function tagChipStyle(
+  name: string,
+  catalog?: ReadonlyArray<{ name: string; color: string }> | null,
+): Record<string, string> {
+  const color = tagColor(name, catalog)
+  return {
+    backgroundColor: color + '33',
+    color,
+    boxShadow: `inset 0 0 0 1px ${color}66`,
+  }
+}
+
 const FALLBACK_STATUS_COLORS = [
   '#60a5fa',
   '#a78bfa',

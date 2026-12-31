@@ -42,26 +42,31 @@ type Workflow struct {
 // workflow_version at creation so later workflow updates do not alter the
 // state machine applied to in-flight tasks.
 type Task struct {
-	ID                  string  `json:"id"`
-	OrgID               string  `json:"org_id"`
-	WorkspaceID         string  `json:"workspace_id"`
-	ProjectID           string  `json:"project_id"`
-	WorkflowID          string  `json:"workflow_id"`
-	WorkflowVersion     int     `json:"workflow_version"`
-	Title               string  `json:"title"`
-	Description         *string `json:"description,omitempty"`
-	Status              string  `json:"status"`
-	Priority            int     `json:"priority"`
-	ParentTaskID        *string `json:"parent_task_id,omitempty"`
-	AssigneePrincipalID *string `json:"assignee_principal_id,omitempty"`
-	DueAt               *string `json:"due_at,omitempty"`
-	LeaseID             *string `json:"lease_id,omitempty"`
-	LeaseOwner          *string `json:"lease_owner,omitempty"`
-	LeaseExpiresAt      *string `json:"lease_expires_at,omitempty"`
-	Attempts            int     `json:"attempts"`
-	CreatedBy           string  `json:"created_by"`
-	CreatedAt           string  `json:"created_at"`
-	UpdatedAt           string  `json:"updated_at"`
+	ID                  string   `json:"id"`
+	OrgID               string   `json:"org_id"`
+	WorkspaceID         string   `json:"workspace_id"`
+	ProjectID           string   `json:"project_id"`
+	WorkflowID          string   `json:"workflow_id"`
+	WorkflowVersion     int      `json:"workflow_version"`
+	Title               string   `json:"title"`
+	Description         *string  `json:"description,omitempty"`
+	Status              string   `json:"status"`
+	Priority            int      `json:"priority"`
+	Position            int      `json:"position"`
+	StartDate           *string  `json:"start_date,omitempty"`
+	TimeEstimateSeconds int      `json:"time_estimate_seconds"`
+	SprintPoints        int      `json:"sprint_points"`
+	Tags                []string `json:"tags"`
+	ParentTaskID        *string  `json:"parent_task_id,omitempty"`
+	AssigneePrincipalID *string  `json:"assignee_principal_id,omitempty"`
+	DueAt               *string  `json:"due_at,omitempty"`
+	LeaseID             *string  `json:"lease_id,omitempty"`
+	LeaseOwner          *string  `json:"lease_owner,omitempty"`
+	LeaseExpiresAt      *string  `json:"lease_expires_at,omitempty"`
+	Attempts            int      `json:"attempts"`
+	CreatedBy           string   `json:"created_by"`
+	CreatedAt           string   `json:"created_at"`
+	UpdatedAt           string   `json:"updated_at"`
 }
 
 // CreateTaskInput describes task creation. Blank WorkspaceID defaults to the
@@ -77,6 +82,97 @@ type CreateTaskInput struct {
 	ParentTaskID        string     `json:"parent_task_id"`
 	AssigneePrincipalID string     `json:"assignee_principal_id"`
 	DueAt               *time.Time `json:"due_at,omitempty"`
+}
+
+// TaskPosition is one entry in a manual task reorder request.
+type TaskPosition struct {
+	TaskID   string `json:"task_id"`
+	Position int    `json:"position"`
+}
+
+// ReorderTasksInput describes a batch update of task positions within a
+// project. Positions are opaque ordering keys interpreted by list views.
+type ReorderTasksInput struct {
+	OrgID       string         `json:"org_id"`
+	WorkspaceID string         `json:"workspace_id"`
+	ProjectID   string         `json:"project_id"`
+	Items       []TaskPosition `json:"items"`
+}
+
+// UpdateTaskInput describes a partial update of mutable task detail fields.
+// Nil pointers leave the current value untouched; empty strings clear nullable
+// string fields (description, assignee_principal_id, due_at, start_date).
+type UpdateTaskInput struct {
+	OrgID               string    `json:"org_id"`
+	WorkspaceID         string    `json:"workspace_id"`
+	ProjectID           string    `json:"project_id"`
+	TaskID              string    `json:"task_id"`
+	Title               *string   `json:"title,omitempty"`
+	Description         *string   `json:"description,omitempty"`
+	Priority            *int      `json:"priority,omitempty"`
+	AssigneePrincipalID *string   `json:"assignee_principal_id,omitempty"`
+	DueAt               *string   `json:"due_at,omitempty"`
+	StartDate           *string   `json:"start_date,omitempty"`
+	TimeEstimateSeconds *int      `json:"time_estimate_seconds,omitempty"`
+	SprintPoints        *int      `json:"sprint_points,omitempty"`
+	Tags                *[]string `json:"tags,omitempty"`
+}
+
+// TaskComment is a comment attached to a task.
+type TaskComment struct {
+	ID                string `json:"id"`
+	OrgID             string `json:"org_id"`
+	WorkspaceID       string `json:"workspace_id"`
+	ProjectID         string `json:"project_id"`
+	TaskID            string `json:"task_id"`
+	AuthorPrincipalID string `json:"author_principal_id"`
+	AuthorKind        string `json:"author_kind"`
+	Body              string `json:"body"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
+}
+
+// TaskActivity is a read-only audit projection for the task activity feed.
+type TaskActivity struct {
+	ID               string `json:"id"`
+	TaskID           string `json:"task_id"`
+	Action           string `json:"action"`
+	ActorPrincipalID string `json:"actor_principal_id"`
+	ActorKind        string `json:"actor_kind"`
+	MetadataJSON     string `json:"metadata_json"`
+	CreatedAt        string `json:"created_at"`
+}
+
+// TaskTag is a project-scoped tag definition with a persistent color.
+type TaskTag struct {
+	ID          string `json:"id"`
+	OrgID       string `json:"org_id"`
+	WorkspaceID string `json:"workspace_id"`
+	ProjectID   string `json:"project_id"`
+	Name        string `json:"name"`
+	Color       string `json:"color"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+// CreateTaskTagInput describes a new tag definition in a project.
+type CreateTaskTagInput struct {
+	OrgID       string `json:"org_id"`
+	WorkspaceID string `json:"workspace_id"`
+	ProjectID   string `json:"project_id"`
+	Name        string `json:"name"`
+	Color       string `json:"color"`
+}
+
+// UpdateTaskTagInput describes a partial update of a project tag. Nil fields
+// keep the current value; names are unique within the project.
+type UpdateTaskTagInput struct {
+	OrgID       string  `json:"org_id"`
+	WorkspaceID string  `json:"workspace_id"`
+	ProjectID   string  `json:"project_id"`
+	TagID       string  `json:"tag_id"`
+	Name        *string `json:"name,omitempty"`
+	Color       *string `json:"color,omitempty"`
 }
 
 // TaskFilter restricts ListTasks. Empty fields impose no restriction. Limit is

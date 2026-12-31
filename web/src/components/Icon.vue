@@ -85,6 +85,9 @@ const ICONS: Record<string, string> = {
     '<path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/>',
   bolt: '<path d="M13 2.5 4.5 14H11l-1 7.5L18.5 10H12z"/>',
   layers: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 12.5 9 5 9-5"/><path d="m3 16.5 9 5 9-5"/>',
+  circle: '<circle cx="12" cy="12" r="8"/>',
+  edit: '<path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17z"/><path d="m13.5 6.5 4 4"/>',
+  alignLeft: '<path d="M4 6h16M4 12h12M4 18h14"/>',
   history: '<path d="M3 12a9 9 0 1 0 2.8-6.5L3 8"/><path d="M3 3.5V8h4.5M12 7.5V12l3 1.8"/>',
   inbox:
     '<path d="M4 13V5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5V13"/><path d="M4 13h4.2l1.8 2.8h4L15.8 13H20v5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18z"/>',

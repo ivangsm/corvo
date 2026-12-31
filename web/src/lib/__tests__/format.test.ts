@@ -28,6 +28,10 @@ import {
   PRIORITY_FILTER_OPTIONS,
   projectColor,
   relativeTime,
+  statusDescription,
+  statusProgress,
+  tagChipStyle,
+  tagColor,
   shortHash,
   shortId,
   statesFromWorkflow,
@@ -431,5 +435,49 @@ describe('workflow helpers', () => {
     expect(initialStatusOf(wf, [task({ status: 'blocked' })])).toBe('blocked')
     expect(initialStatusOf(null, [task({ status: 'backlog' })])).toBe('backlog')
     expect(initialStatusOf(null, [])).toBe('todo')
+  })
+})
+
+describe('statusProgress', () => {
+  test('maps statuses to ClickUp-like icon kinds and pie progress', () => {
+    expect(statusProgress('backlog')).toEqual({ kind: 'dashed', percent: 0 })
+    expect(statusProgress('')).toEqual({ kind: 'dashed', percent: 0 })
+    expect(statusProgress('scoping')).toEqual({ kind: 'pie', percent: 22 })
+    expect(statusProgress('in design')).toEqual({ kind: 'pie', percent: 35 })
+    expect(statusProgress('in development')).toEqual({ kind: 'pie', percent: 50 })
+    expect(statusProgress('in_progress')).toEqual({ kind: 'pie', percent: 50 })
+    expect(statusProgress('in review')).toEqual({ kind: 'pie', percent: 70 })
+    expect(statusProgress('testing')).toEqual({ kind: 'pie', percent: 82 })
+    expect(statusProgress('shipped')).toEqual({ kind: 'check', percent: 100 })
+    expect(statusProgress('done')).toEqual({ kind: 'check', percent: 100 })
+    expect(statusProgress('cancelled')).toEqual({ kind: 'cancelled', percent: 0 })
+  })
+})
+
+describe('statusDescription', () => {
+  test('explains each known status and falls back for custom ones', () => {
+    expect(statusDescription('backlog')).toContain('sin priorizar')
+    expect(statusDescription('scoping')).toContain('alcance')
+    expect(statusDescription('in_design')).toContain('diseñando')
+    expect(statusDescription('in development')).toContain('implementando')
+    expect(statusDescription('in review')).toContain('revisión')
+    expect(statusDescription('testing')).toContain('QA')
+    expect(statusDescription('shipped')).toContain('terminado')
+    expect(statusDescription('cancelled')).toContain('descartado')
+    expect(statusDescription('custom-mystery')).toContain('Estado personalizado')
+  })
+})
+
+describe('tag colors', () => {
+  test('uses catalog color when present and stable fallback otherwise', () => {
+    const catalog = [{ name: 'bug', color: '#EF4444' }, { name: 'feature', color: '#3b82f6' }]
+    expect(tagColor('bug', catalog)).toBe('#ef4444')
+    expect(tagColor('feature', catalog)).toBe('#3b82f6')
+    const fallback = tagColor('unknown', catalog)
+    expect(fallback).toMatch(/^#[0-9a-f]{6}$/)
+    expect(tagColor('unknown', catalog)).toBe(fallback)
+    const style = tagChipStyle('bug', catalog)
+    expect(style.color).toBe('#ef4444')
+    expect(style.backgroundColor).toBe('#ef444433')
   })
 })
