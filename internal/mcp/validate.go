@@ -157,6 +157,18 @@ func (a *argReader) optionalObject(name string) (map[string]any, bool, error) {
 	return value, true, nil
 }
 
+func (a *argReader) requireObject(name string) (map[string]any, error) {
+	raw, ok := a.args[name]
+	if !ok || raw == nil {
+		return nil, paramErrorf("missing required argument %q", name)
+	}
+	value, ok := raw.(map[string]any)
+	if !ok {
+		return nil, paramErrorf("argument %q must be an object", name)
+	}
+	return value, nil
+}
+
 func (a *argReader) optionalLinks(name string) ([]map[string]any, bool, error) {
 	raw, ok := a.args[name]
 	if !ok {

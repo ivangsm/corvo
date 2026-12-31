@@ -111,6 +111,42 @@ func linksProp() map[string]any {
 	}
 }
 
+func workflowDefinitionProp() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "Workflow definition: initial_state, states [{name, wip_limit?}], transitions [{from, to}].",
+		"properties": map[string]any{
+			"initial_state": stringProp("Initial workflow state."),
+			"states": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"name":      stringProp("State name."),
+						"wip_limit": integerPropMin("Optional WIP limit (>= 1).", 1),
+					},
+					"required": []string{"name"},
+				},
+			},
+			"transitions": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"from": stringProp("Source state."),
+						"to":   stringProp("Destination state."),
+					},
+					"required": []string{"from", "to"},
+				},
+			},
+		},
+		"required":             []string{"initial_state", "states", "transitions"},
+		"additionalProperties": false,
+	}
+}
+
 func buildTools() []toolSpec {
 	return []toolSpec{
 		newTool(
@@ -166,6 +202,26 @@ func buildTools() []toolSpec {
 			},
 			[]string{"project_id", "key", "content", "rationale"},
 			toolMemoryStore,
+		),
+		newTool(
+			"corvo_workflow_get",
+			"Get the current project workflow definition.",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+			},
+			[]string{"project_id"},
+			toolWorkflowGet,
+		),
+		newTool(
+			"corvo_workflow_set",
+			"Create or update a project workflow definition (admin human actor required).",
+			map[string]any{
+				"project_id": stringProp("Project ID."),
+				"name":       stringProp("Workflow name."),
+				"definition": workflowDefinitionProp(),
+			},
+			[]string{"project_id", "name", "definition"},
+			toolWorkflowSet,
 		),
 		newTool(
 			"corvo_task_list",
@@ -290,7 +346,7 @@ func buildTools() []toolSpec {
 				"correction":         stringProp("Correction applied."),
 				"recurrence_trigger": stringProp("Condition that may trigger recurrence."),
 				"verification":       stringProp("How the correction was verified."),
-				"scope":              stringProp("Optional mistake scope."),
+				"scope":              enumProp("Optional mistake scope.", "project", "workspace", "org"),
 			},
 			[]string{"project_id", "root_cause", "correction", "recurrence_trigger", "verification"},
 			toolMistake,
@@ -342,7 +398,7 @@ func buildTools() []toolSpec {
 		),
 		newTool(
 			"corvo_confirmation_request",
-			"Record a destructive action request. Non-autonomous modes return a blocking/pending confirmation; autonomous modes record the action for later human review. This tool never approves or executes the action.",
+			"Record a destructive action request. Human actors always resolve as interactive/verified blocking confirmations; autonomous modes require an agent principal with an agent profile and record the action for later review. This tool never approves or executes the action.",
 			map[string]any{
 				"workspace_id":   stringProp("Optional workspace ID."),
 				"project_id":     stringProp("Optional project ID."),
@@ -351,8 +407,8 @@ func buildTools() []toolSpec {
 				"target_type":    stringProp("Target resource type."),
 				"target_id":      stringProp("Target resource ID."),
 				"target_version": stringProp("Target resource version."),
-				"execution_mode": stringProp("Agent execution mode (interactive, auto, turbo, etc.)."),
-				"mode_source":    enumProp("Optional provenance of the execution mode.", "declared", "verified"),
+				"execution_mode": stringProp("Advisory client execution mode; the server derives the effective mode from the authenticated principal/agent profile."),
+				"mode_source":    enumProp("Optional advisory provenance of the execution mode.", "declared", "verified"),
 				"expires_at":     stringProp("Optional RFC3339 expiration timestamp."),
 			},
 			[]string{"action_type", "action_digest", "target_type", "target_id", "target_version", "execution_mode"},
@@ -646,6 +702,34 @@ func toolMemoryStore(ctx context.Context, c *client.Client, a *argReader) (any, 
 		body["links"] = links
 	}
 	return doJSON(ctx, c, http.MethodPost, "/v1/projects/"+url.PathEscape(projectID)+"/memories", nil, body)
+}
+
+func toolWorkflowGet(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	return doJSON(ctx, c, http.MethodGet, "/v1/projects/"+url.PathEscape(projectID)+"/workflow", nil, nil)
+}
+
+func toolWorkflowSet(ctx context.Context, c *client.Client, a *argReader) (any, error) {
+	projectID, err := a.requireString("project_id")
+	if err != nil {
+		return nil, err
+	}
+	name, err := a.requireString("name")
+	if err != nil {
+		return nil, err
+	}
+	definition, err := a.requireObject("definition")
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"name":       name,
+		"definition": definition,
+	}
+	return doJSON(ctx, c, http.MethodPut, "/v1/projects/"+url.PathEscape(projectID)+"/workflow", nil, body)
 }
 
 func toolTaskList(ctx context.Context, c *client.Client, a *argReader) (any, error) {
@@ -1191,6 +1275,30 @@ func invokeTool(ctx context.Context, c *client.Client, handler toolHandler, a *a
 	return handler(ctx, c, a)
 }
 
+func specAcceptsProject(spec *toolSpec) bool {
+	if spec == nil {
+		return false
+	}
+	props, ok := spec.InputSchema["properties"].(map[string]any)
+	if !ok {
+		return false
+	}
+	_, ok = props["project_id"]
+	return ok
+}
+
+func hasNonBlankArg(args map[string]any, name string) bool {
+	raw, ok := args[name]
+	if !ok || raw == nil {
+		return false
+	}
+	value, ok := raw.(string)
+	if !ok {
+		return true
+	}
+	return strings.TrimSpace(value) != ""
+}
+
 func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rpcError) {
 	trimmed := bytes.TrimSpace(params)
 	if len(trimmed) == 0 {
@@ -1226,13 +1334,17 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 		}
 		args = argObj
 	}
-	if s.defaultProjectID != "" && spec.requiresProject {
+	if s.defaultProjectID != "" && specAcceptsProject(spec) {
 		raw, exists := args["project_id"]
 		absent := !exists || raw == nil
 		if exists && raw != nil {
 			if value, ok := raw.(string); ok {
 				absent = strings.TrimSpace(value) == ""
 			}
+		}
+		if absent && !spec.requiresProject && hasNonBlankArg(args, "workspace_id") {
+			// An explicit workspace scope keeps its workspace/org-wide semantics.
+			absent = false
 		}
 		if absent {
 			copied := make(map[string]any, len(args)+1)

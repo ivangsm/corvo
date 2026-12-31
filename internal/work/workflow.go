@@ -92,6 +92,10 @@ func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor
 	if err := requireAdminActor(actor, orgID); err != nil {
 		return Workflow{}, err
 	}
+	return s.upsertWorkflow(ctx, actor, meta, orgID, workspaceID, projectID, name, def)
+}
+
+func (s *Service) upsertWorkflow(ctx context.Context, actor events.Actor, meta events.Meta, orgID, workspaceID, projectID, name string, def WorkflowDefinition) (Workflow, error) {
 	redactedName, _ := redact.String(name)
 	cleanName, err := cleanRequired("name", redactedName, maxWorkflowNameLength)
 	if err != nil {
@@ -252,6 +256,49 @@ func (s *Service) CreateOrUpdateWorkflow(ctx context.Context, actor events.Actor
 		return Workflow{}, err
 	}
 	return result, nil
+}
+
+// DefaultWorkflowName is the name used when a project has no workflow yet.
+const DefaultWorkflowName = "Default"
+
+// DefaultWorkflowDefinition is the minimal workflow seeded for projects that
+// have none, so task creation works out of the box.
+func DefaultWorkflowDefinition() WorkflowDefinition {
+	return WorkflowDefinition{
+		InitialState: "todo",
+		States: []StateDef{
+			{Name: "todo"},
+			{Name: "in_progress"},
+			{Name: "done"},
+		},
+		Transitions: []TransitionDef{
+			{From: "todo", To: "in_progress"},
+			{From: "in_progress", To: "done"},
+			{From: "todo", To: "done"},
+		},
+	}
+}
+
+// EnsureDefaultWorkflow returns the project's workflow, creating the default
+// workflow when the project does not have one yet. It is idempotent and does
+// not require an admin actor so task creation can seed a missing workflow.
+func (s *Service) EnsureDefaultWorkflow(ctx context.Context, actor events.Actor, meta events.Meta, orgID, workspaceID, projectID string) (Workflow, error) {
+	existing, err := s.GetWorkflow(ctx, actor, orgID, projectID)
+	if err == nil {
+		return existing, nil
+	}
+	if !apperr.IsCode(err, apperr.CodeNotFound) {
+		return Workflow{}, err
+	}
+	created, createErr := s.upsertWorkflow(ctx, actor, meta, orgID, workspaceID, projectID, DefaultWorkflowName, DefaultWorkflowDefinition())
+	if createErr == nil {
+		return created, nil
+	}
+	// A concurrent request may have created the default workflow first.
+	if existing, getErr := s.GetWorkflow(ctx, actor, orgID, projectID); getErr == nil {
+		return existing, nil
+	}
+	return Workflow{}, createErr
 }
 
 // GetWorkflow returns the current workflow definition for the project.

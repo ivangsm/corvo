@@ -102,6 +102,30 @@ func TestWrapperEnvFileTrimmingAndBindingResolution(t *testing.T) {
 	}
 }
 
+func TestWrapperPrefersAgentTokenFromEnvFile(t *testing.T) {
+	repo := repoWithBinding(t, "prj_binding")
+	env := baseWrapperEnv(t)
+	envFile := "CORVO_TOKEN=owner-token\nCORVO_AGENT_TOKEN=agent-token\n"
+	if err := os.WriteFile(env["CORVO_OPENCODE_ENV"], []byte(envFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runWrapper(t, writeWrapperScript(t), repo, env)
+	if err != nil {
+		t.Fatalf("wrapper failed: %v stderr=%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "TOKEN=agent-token\n") {
+		t.Fatalf("wrapper stdout = %q, want agent token", stdout)
+	}
+	env["CORVO_TOKEN"] = "explicit-token"
+	stdout, stderr, err = runWrapper(t, writeWrapperScript(t), repo, env)
+	if err != nil {
+		t.Fatalf("wrapper failed: %v stderr=%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "TOKEN=explicit-token\n") {
+		t.Fatalf("wrapper stdout = %q, want explicit process token", stdout)
+	}
+}
+
 func TestWrapperExplicitEnvOverridesBinding(t *testing.T) {
 	repo := repoWithBinding(t, "prj_binding")
 	env := baseWrapperEnv(t)
@@ -137,6 +161,43 @@ func TestWrapperFallsBackToEnvFileAndRejectsParentWithoutGit(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "PROJECT=prj_file_fallback\n") {
 		t.Fatalf("wrapper stdout = %q, want env file fallback (not parent binding)", stdout)
+	}
+}
+
+func TestWrapperRepoWithoutBindingIgnoresEnvFileFallback(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := baseWrapperEnv(t)
+	if err := os.WriteFile(env["CORVO_OPENCODE_ENV"], []byte("CORVO_PROJECT_ID=prj_file_fallback\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runWrapper(t, writeWrapperScript(t), repo, env)
+	if err != nil {
+		t.Fatalf("wrapper failed: %v stderr=%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "PROJECT=\n") {
+		t.Fatalf("wrapper stdout = %q, want empty project inside unbound repository", stdout)
+	}
+}
+
+func TestWrapperRepoWithoutBindingHonorsExplicitEnv(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := baseWrapperEnv(t)
+	env["CORVO_PROJECT_ID"] = "prj_explicit"
+	if err := os.WriteFile(env["CORVO_OPENCODE_ENV"], []byte("CORVO_PROJECT_ID=prj_file_fallback\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runWrapper(t, writeWrapperScript(t), repo, env)
+	if err != nil {
+		t.Fatalf("wrapper failed: %v stderr=%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "PROJECT=prj_explicit\n") {
+		t.Fatalf("wrapper stdout = %q, want explicit project", stdout)
 	}
 }
 

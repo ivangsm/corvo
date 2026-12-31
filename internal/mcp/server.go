@@ -25,10 +25,10 @@ import (
 const (
 	// DefaultVersion is the MCP server version reported when Config.Version is
 	// blank.
-	DefaultVersion = "0.2.1"
+	DefaultVersion = "0.3.0"
 	// DefaultInstructions is returned in the MCP initialize response so clients
 	// such as OpenCode inject the Corvo context-first and learning protocol.
-	DefaultInstructions = "Corvo is the project memory, task, code intelligence, and learning plane. Before acting, call corvo_context with the project_id and a focused query; obey effective instructions and active lessons and cite memory keys from citations. During work, use corvo_search/corvo_memory_get when a snippet is insufficient, corvo_code_* tools (status, symbols, find_symbol, references, definition, hover, diagnostics) for LSP-backed code navigation — always passing an explicit path inside the target repository when cwd may differ — corvo_task_* tools for task state, and record durable findings with corvo_capture (source automatic/task), corrections with corvo_feedback, false assumptions with corvo_mistake, and reusable rules with corvo_lesson_propose (evidence required). Never write canonical memory on your own initiative; lesson candidates require human review. Report confirmed effects only and never claim success without verification."
+	DefaultInstructions = "Corvo is the project memory, task, code intelligence, and learning plane. Before acting, call corvo_context with a focused query (pass the active project_id when known, or omit it when the schema marks project_id optional and the server supplies a default; never pass a repository name as project_id); obey effective instructions and active lessons and cite memory keys from citations. During work, use corvo_search/corvo_memory_get when a snippet is insufficient, corvo_code_* tools (status, symbols, find_symbol, references, definition, hover, diagnostics) for LSP-backed code navigation — always passing an explicit path inside the target repository when cwd may differ and a subproject path/language for multi-workspace repositories — corvo_task_* and corvo_workflow_* tools for task state, and record durable findings with corvo_capture (source automatic/task), corrections with corvo_feedback, false assumptions with corvo_mistake, and reusable rules with corvo_lesson_propose (evidence required). Never write canonical memory on your own initiative; lesson candidates require human review. Report confirmed effects only and never claim success without verification."
 
 	// fallbackProtocolVersion is used when initialize omits protocolVersion.
 	fallbackProtocolVersion = "2025-06-18"
@@ -83,21 +83,64 @@ func New(cfg Config) (*Server, error) {
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	defaultProjectID := strings.TrimSpace(cfg.DefaultProjectID)
 	tools := buildTools()
+	if defaultProjectID != "" {
+		tools = applyDefaultProject(tools, defaultProjectID)
+	}
 	byName := make(map[string]*toolSpec, len(tools))
 	for i := range tools {
 		byName[tools[i].Name] = &tools[i]
 	}
+	instructions := strings.TrimSpace(cfg.Instructions)
+	if defaultProjectID != "" {
+		note := fmt.Sprintf("Active Corvo project_id: %s. Project-scoped tools default to this project when project_id is omitted; never pass a repository name as project_id.", defaultProjectID)
+		if instructions == "" {
+			instructions = note
+		} else {
+			instructions = instructions + " " + note
+		}
+	}
 	return &Server{
 		client:           cfg.Client,
 		version:          version,
-		instructions:     cfg.Instructions,
+		instructions:     instructions,
 		stderr:           stderr,
-		defaultProjectID: strings.TrimSpace(cfg.DefaultProjectID),
+		defaultProjectID: defaultProjectID,
 		tools:            tools,
 		toolByName:       byName,
 		inflight:         map[string]context.CancelFunc{},
 	}, nil
+}
+
+func applyDefaultProject(tools []toolSpec, defaultProjectID string) []toolSpec {
+	for i := range tools {
+		if !tools[i].requiresProject {
+			continue
+		}
+		required, ok := tools[i].InputSchema["required"].([]string)
+		if !ok {
+			continue
+		}
+		filtered := make([]string, 0, len(required))
+		for _, field := range required {
+			if field != "project_id" {
+				filtered = append(filtered, field)
+			}
+		}
+		tools[i].InputSchema["required"] = filtered
+		props, ok := tools[i].InputSchema["properties"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, ok := props["project_id"]; ok {
+			props["project_id"] = map[string]any{
+				"type":        "string",
+				"description": fmt.Sprintf("Optional project ID; defaults to %s.", defaultProjectID),
+			}
+		}
+	}
+	return tools
 }
 
 type readResult struct {

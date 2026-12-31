@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ivangsm/corvo/internal/projectconfig"
@@ -41,6 +42,16 @@ func (r *runner) resolveProjectIDWithSource(flagValue, cwd string) (string, stri
 		}
 		if ok {
 			return binding.ProjectID, "repo", nil
+		}
+	}
+	// Only use the global opencode.env fallback outside a git repository;
+	// inside an unbound repository fail closed instead of leaking another
+	// project's memory and tasks.
+	if cwd != "" {
+		if root, err := projectconfig.RepoRoot(cwd); err == nil {
+			if _, statErr := os.Lstat(filepath.Join(root, ".git")); statErr == nil {
+				return "", "none", nil
+			}
 		}
 	}
 	if r.fileEnv != nil {

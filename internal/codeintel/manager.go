@@ -238,7 +238,10 @@ func ResolveTarget(path, language string) (Target, error) {
 		if spec == nil {
 			return Target{}, errorf("unsupported_language", "language %q is not supported", language)
 		}
-		root := findDirRoot(abs, spec)
+		root, err := resolveDirRoot(abs, spec)
+		if err != nil {
+			return Target{}, err
+		}
 		return Target{Root: root, Language: spec}, nil
 	}
 	detections, err := Detect(abs)
@@ -281,23 +284,45 @@ func ResolveTarget(path, language string) (Target, error) {
 	return Target{Root: detections[0].Root, Language: spec}, nil
 }
 
-func findDirRoot(dir string, spec *languageSpec) string {
+func resolveDirRoot(dir string, spec *languageSpec) (string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return dir
+		return "", errorf("invalid_path", "resolve path: %v", err)
 	}
 	boundary := findRepoRoot(abs)
 	for current := abs; ; current = filepath.Dir(current) {
 		if _, ok := findMarker(current, spec.Markers); ok {
-			return current
+			return current, nil
 		}
 		if current == boundary {
-			return abs
+			break
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return abs
+			break
 		}
+	}
+	detections, err := Detect(abs)
+	if err != nil {
+		return "", err
+	}
+	matches := make([]Detection, 0, len(detections))
+	for _, det := range detections {
+		if det.Language == spec.ID {
+			matches = append(matches, det)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0].Root, nil
+	case 0:
+		return "", errorf("unsupported_language", "no %s workspace marker found under %s; pass a path containing %s", spec.Name, abs, strings.Join(spec.Markers, "/"))
+	default:
+		choices := make([]string, 0, len(matches))
+		for _, det := range matches {
+			choices = append(choices, spec.ID+"@"+displayPath(abs, det.Root))
+		}
+		return "", errorf("multiple_workspaces", "multiple %s workspaces detected (%s); pass a path inside one workspace", spec.Name, strings.Join(choices, ", "))
 	}
 }
 
