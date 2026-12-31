@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -465,4 +466,127 @@ func TestApplyMigrationsAfterClosedStore(t *testing.T) {
 	if !errors.Is(err, ErrClosed) {
 		t.Fatalf("ApplyMigrations on closed store error = %v, want ErrClosed", err)
 	}
+}
+
+func TestApplyMigrationsOnPopulatedPreDetailDatabase(t *testing.T) {
+	s := newTestStore(t, 4)
+	ctx := testContext(t)
+	migs, err := loadEmbeddedMigrations()
+	if err != nil {
+		t.Fatalf("loadEmbeddedMigrations: %v", err)
+	}
+	if len(migs) < 13 {
+		t.Fatalf("expected at least 13 migrations, got %d", len(migs))
+	}
+	// Simulate an existing production database at migration 12 with task rows.
+	base := make([]migration, 0, 12)
+	for _, m := range migs {
+		if m.Version <= 12 {
+			base = append(base, m)
+		}
+	}
+	if err := s.applyMigrations(ctx, base); err != nil {
+		t.Fatalf("apply base migrations: %v", err)
+	}
+
+	orgID := mustID(t, id.PrefixOrganization)
+	wsID := mustID(t, id.PrefixWorkspace)
+	projectID := mustID(t, id.PrefixProject)
+	principalID := mustID(t, id.PrefixPrincipal)
+	taskID := mustID(t, id.PrefixTask)
+	requireExec(t, s, `CREATE organization SET id = $id, name = 'Legacy';`, map[string]any{"id": orgID})
+	requireExec(t, s, `CREATE workspace SET id = $id, org_id = $org_id, name = 'Legacy WS';`,
+		map[string]any{"id": wsID, "org_id": orgID})
+	requireExec(t, s, `CREATE project SET id = $id, org_id = $org_id, workspace_id = $workspace_id, name = 'Legacy Project';`,
+		map[string]any{"id": projectID, "org_id": orgID, "workspace_id": wsID})
+	requireExec(t, s, `CREATE principal SET id = $id, org_id = $org_id, kind = 'human', display_name = 'Legacy User', role = 'owner';`,
+		map[string]any{"id": principalID, "org_id": orgID})
+	requireExec(t, s, `CREATE task SET id = $id, org_id = $org_id, workspace_id = $workspace_id,
+		project_id = $project_id, workflow_id = 'wfl_legacy', workflow_version = 1,
+		title = 'Existing task', status = 'todo', priority = 2, created_by = $created_by;`,
+		map[string]any{
+			"id": taskID, "org_id": orgID, "workspace_id": wsID, "project_id": projectID, "created_by": principalID,
+		})
+
+	// Applying every remaining embedded migration must succeed on the populated
+	// SCHEMAFULL table and backfill the new required columns.
+	if err := s.applyMigrations(ctx, migs); err != nil {
+		t.Fatalf("apply migrations on populated database: %v", err)
+	}
+	rows := requireRows(t, s, `SELECT position, time_estimate_seconds, sprint_points, start_date, tags_json FROM task;`, nil)
+	if len(rows) != 1 {
+		t.Fatalf("migrated task rows = %d, want 1", len(rows))
+	}
+	row := rows[0]
+	for _, field := range []string{"position", "time_estimate_seconds", "sprint_points"} {
+		if v, ok := intValue(row[field]); !ok || v != 0 {
+			t.Fatalf("backfilled %s = %#v, want 0", field, row[field])
+		}
+	}
+	if row["start_date"] != nil || row["tags_json"] != nil {
+		t.Fatalf("nullable detail fields = %#v / %#v, want NONE", row["start_date"], row["tags_json"])
+	}
+	if err := s.ApplyMigrations(ctx); err != nil {
+		t.Fatalf("re-apply embedded migrations after upgrade: %v", err)
+	}
+}
+
+func TestNewMigrationsRequireExistingRowBackfill(t *testing.T) {
+	migs, err := loadEmbeddedMigrations()
+	if err != nil {
+		t.Fatalf("loadEmbeddedMigrations: %v", err)
+	}
+	knownTables := map[string]bool{}
+	tableRE := regexp.MustCompile(`(?i)^DEFINE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)`)
+	fieldOnRE := regexp.MustCompile(`(?i)^DEFINE\s+FIELD\s+(?:IF\s+NOT\s+EXISTS\s+|OVERWRITE\s+)?[A-Za-z_][A-Za-z0-9_]*\s+ON\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	typeRE := regexp.MustCompile(`(?is)\bTYPE\s+(.+?)(?:\s+(?:FLEXIBLE|DEFAULT|READONLY|VALUE|ASSERT|PERMISSIONS|COMMENT|MIGRATE|REFERENCE|INLINE|GRAPHQL)\b|$)`)
+	for _, m := range migs {
+		stmtTables := map[string]bool{}
+		for _, raw := range strings.Split(m.SQL, ";") {
+			stmt := strings.TrimSpace(stripSQLComments(raw))
+			if stmt == "" {
+				continue
+			}
+			if match := tableRE.FindStringSubmatch(stmt); match != nil {
+				stmtTables[match[1]] = true
+				continue
+			}
+			fieldMatch := fieldOnRE.FindStringSubmatch(stmt)
+			if fieldMatch == nil {
+				continue
+			}
+			table := fieldMatch[1]
+			if m.Version < 13 || !knownTables[table] {
+				continue
+			}
+			if strings.Contains(strings.ToUpper(stmt), "MIGRATE EXISTING ROWS") {
+				continue
+			}
+			typeMatch := typeRE.FindStringSubmatch(stmt)
+			if typeMatch == nil {
+				continue
+			}
+			fieldType := strings.ToLower(strings.TrimSpace(typeMatch[1]))
+			if strings.HasPrefix(fieldType, "option<") || fieldType == "option" || fieldType == "any" {
+				continue
+			}
+			t.Fatalf("migration %d (%s) adds required field %q (TYPE %s) to existing table %q without MIGRATE EXISTING ROWS",
+				m.Version, m.Name, stmt, fieldType, table)
+		}
+		for table := range stmtTables {
+			knownTables[table] = true
+		}
+	}
+}
+
+func stripSQLComments(sql string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(sql, "\n") {
+		if idx := strings.Index(line, "--"); idx >= 0 {
+			line = line[:idx]
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }

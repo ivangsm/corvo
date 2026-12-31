@@ -1,7 +1,12 @@
 -- Interactive task detail fields and task comments.
+-- Option fields accept NONE for pre-existing rows; required counters carry
+-- MIGRATE EXISTING ROWS so the migration is valid on populated tables at
+-- SurrealDB compatibility level 4.
 DEFINE FIELD IF NOT EXISTS start_date ON task TYPE option<datetime> DEFAULT NONE;
-DEFINE FIELD IF NOT EXISTS time_estimate_seconds ON task TYPE int DEFAULT 0;
-DEFINE FIELD IF NOT EXISTS sprint_points ON task TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS time_estimate_seconds ON task TYPE int DEFAULT 0
+	MIGRATE EXISTING ROWS AS task_time_estimate_seconds_default_0 USING 0;
+DEFINE FIELD IF NOT EXISTS sprint_points ON task TYPE int DEFAULT 0
+	MIGRATE EXISTING ROWS AS task_sprint_points_default_0 USING 0;
 DEFINE FIELD IF NOT EXISTS tags_json ON task TYPE option<string> DEFAULT NONE;
 
 DEFINE TABLE IF NOT EXISTS task_comment SCHEMAFULL;
